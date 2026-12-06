@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+local.env
+workflow-local.json
+n8n-data/
+.venv/
+__pycache__/
+*.py[cod]
+logs/
+tmp/
+work/
+models/
+static/
+cloudflared.exe
+tools/
