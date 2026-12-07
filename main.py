@@ -41,7 +41,7 @@ class Config:
     @classmethod
     def from_env(cls, live: bool) -> "Config":
         load_dotenv(BASE_DIR / ".env", override=False)
-        provider = (os.getenv("SWAP_PROVIDER") or "replicate").strip().lower()
+        provider = (os.getenv("SWAP_PROVIDER") or "local").strip().lower()
         c = cls(
             apify_token=os.getenv("APIFY_TOKEN", "").strip(),
             actor_id=(os.getenv("APIFY_ACTOR_ID") or "nologin~instagram-scraper").strip(),
@@ -64,8 +64,8 @@ class Config:
             raise PipelineError("APIFY_KEYWORDS must contain at least one term.")
         if not 1 <= c.result_limit <= 100:
             raise PipelineError("APIFY_RESULT_LIMIT must be between 1 and 100.")
-        if c.swap_provider not in {"fal", "replicate", "custom"}:
-            raise PipelineError("SWAP_PROVIDER must be fal, replicate, or custom.")
+        if c.swap_provider not in {"fal", "replicate", "custom", "local"}:
+            raise PipelineError("SWAP_PROVIDER must be fal, replicate, custom, or local.")
         if live:
             values = {
                 "APIFY_TOKEN": c.apify_token, "SWAP_API_KEY": c.swap_api_key,
@@ -187,7 +187,12 @@ def replicate_input(video: str, face: str) -> dict[str, Any]:
     # xrunda/hello extracts all source frames, keeps the input FPS, then reattaches source audio.
     return {"source": video, "target": face, "keep_fps": True, "keep_frames": False}
 
-def swap_payload(c: Config, video: str, face: str) -> dict[str, Any]:
+def swap_payload(c: Config, video: str, face: str, caption: str = "") -> dict[str, Any]:
+    if c.swap_provider == "local":
+        public_base_url = os.getenv("SWAP_PUBLIC_BASE_URL", "").strip()
+        validate_https(public_base_url, "SWAP_PUBLIC_BASE_URL")
+        return {"video_url": video, "image_url": face,
+                "public_base_url": public_base_url, "caption": caption}
     if not c.swap_input_json:
         return {"video_url": video, "image_url": face}
     try:
@@ -242,7 +247,8 @@ def swap_replicate(c: Config, video: str, face: str) -> str:
         job = r.json()
     raise PipelineError("Replicate face-swap job timed out.")
 
-def swap_face(video_url: str, face_image_url: str, c: Config | None = None) -> str:
+def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
+              caption: str = "") -> str:
     c = c or Config.from_env(live=True)
     validate_https(video_url, "source video URL")
     validate_https(face_image_url, "face image URL")
@@ -250,8 +256,13 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None) -> s
         return swap_replicate(c, video_url, face_image_url)
     if not c.swap_api_key or not c.swap_api_url:
         raise PipelineError("SWAP_API_KEY and SWAP_API_URL are required.")
+    if c.swap_provider == "local":
+        endpoint = urlparse(c.swap_api_url)
+        if (endpoint.scheme, endpoint.hostname, endpoint.port, endpoint.path) != ("http", "127.0.0.1", 8000, "/swap"):
+            raise PipelineError("Local swap endpoint must be http://127.0.0.1:8000/swap.")
     r = requests.post(c.swap_api_url, headers=swap_headers(c, c.swap_provider),
-        json=swap_payload(c, video_url, face_image_url), timeout=HTTP_TIMEOUT)
+        json=swap_payload(c, video_url, face_image_url, caption),
+        timeout=(20, 3600) if c.swap_provider == "local" else HTTP_TIMEOUT)
     r.raise_for_status()
     payload = r.json()
     if c.swap_provider == "fal":
@@ -381,7 +392,7 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
         if isinstance(x, dict) and x.get("source_id")}
     reel = choose_reel(fetch_trending_reels(c), posted)
     log.info("Selected reel %s (%.2f seconds).", reel["id"], reel["duration"])
-    swapped_url = swap_face(reel["url"], c.face_image_url, c)
+    swapped_url = swap_face(reel["url"], c.face_image_url, c, reel["caption"])
     container_id = create_ig_reel_container(c, swapped_url, reel["caption"])
     log.info("Container created. Waiting at least 75 seconds.")
     wait_for_ig_container(c, container_id)

@@ -1,0 +1,160 @@
+from __future__ import annotations
+import hashlib, ipaddress, os, shutil, socket, subprocess, tempfile, threading, zipfile
+from pathlib import Path
+from urllib.parse import urlparse
+import cv2, imageio_ffmpeg, insightface, requests
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.staticfiles import StaticFiles
+from insightface.app import FaceAnalysis
+from pydantic import BaseModel, HttpUrl
+
+BASE = Path(__file__).resolve().parent
+MODELS, STATIC, WORK = BASE / 'models', BASE / 'static', BASE / 'work'
+for d in (MODELS, STATIC, WORK): d.mkdir(parents=True, exist_ok=True)
+API_KEY = os.environ.get('REEL_API_KEY', '').strip()
+if not API_KEY: raise RuntimeError('Set REEL_API_KEY before starting the server.')
+SWAP_URL = 'https://github.com/deepinsight/insightface/releases/download/model-zoo/inswapper_128.onnx'
+SWAP_SHA = 'e4a3f08c753cb72d04e10aa0f7dbe3deebbf39567d4ead6dce08e98aa49e16af'
+BUFFALO_URL = 'https://github.com/deepinsight/insightface/releases/download/model-zoo/buffalo_l.zip'
+BUFFALO_SHA = '80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f'
+SWAPPER_FILE = MODELS / 'inswapper_128.onnx'
+MAX_VIDEO_BYTES, MAX_IMAGE_BYTES, MAX_SECONDS, MAX_LONG_EDGE = 400*1024**2, 30*1024**2, 45, 960
+lock, face_app, swapper = threading.Lock(), None, None
+
+class SwapRequest(BaseModel):
+    video_url: HttpUrl
+    image_url: HttpUrl
+    public_base_url: HttpUrl
+    caption: str = ''
+
+def public_ip(value):
+    return ipaddress.ip_address(value.split('%', 1)[0]).is_global
+
+def check_host(host):
+    addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    if not addresses or any(not public_ip(item[4][0]) for item in addresses):
+        raise ValueError('Input URL resolves to a non-public address.')
+
+def download(url, path, limit):
+    parsed = urlparse(url)
+    if parsed.scheme != 'https' or not parsed.hostname: raise ValueError('Only HTTPS URLs are accepted.')
+    check_host(parsed.hostname)
+    size = 0
+    with requests.get(url, stream=True, timeout=(20, 120), allow_redirects=True) as response:
+        response.raise_for_status()
+        final = urlparse(response.url)
+        if final.scheme != 'https' or not final.hostname: raise ValueError('Redirect must remain HTTPS.')
+        check_host(final.hostname)
+        with path.open('wb') as output:
+            for chunk in response.iter_content(1024*1024):
+                if chunk:
+                    size += len(chunk)
+                    if size > limit: raise ValueError(f'Input exceeds {limit//1024**2} MB.')
+                    output.write(chunk)
+    if not size: raise ValueError('Downloaded input was empty.')
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as source:
+        for chunk in iter(lambda: source.read(1024*1024), b''): h.update(chunk)
+    return h.hexdigest()
+
+def ensure_models():
+    pack = MODELS / 'buffalo_l'
+    if not (pack / 'det_10g.onnx').exists():
+        archive = WORK / 'buffalo_l.zip'
+        download(BUFFALO_URL, archive, 400*1024**2)
+        if digest(archive) != BUFFALO_SHA:
+            archive.unlink(missing_ok=True); raise RuntimeError('buffalo_l SHA-256 check failed.')
+        pack.mkdir(parents=True, exist_ok=True)
+        try:
+            with zipfile.ZipFile(archive) as z:
+                for item in z.infolist():
+                    name = Path(item.filename).name
+                    if name.endswith('.onnx'):
+                        with z.open(item) as source, (pack/name).open('wb') as target: shutil.copyfileobj(source, target)
+        finally: archive.unlink(missing_ok=True)
+    if not SWAPPER_FILE.exists():
+        tmp = WORK / 'inswapper_128.onnx.download'
+        download(SWAP_URL, tmp, 700*1024**2)
+        if digest(tmp) != SWAP_SHA:
+            tmp.unlink(missing_ok=True); raise RuntimeError('inswapper SHA-256 check failed.')
+        tmp.replace(SWAPPER_FILE)
+
+def load_models():
+    global face_app, swapper
+    if face_app is None:
+        ensure_models()
+        face_app = FaceAnalysis(name='buffalo_l', root=str(BASE), providers=['CPUExecutionProvider'])
+        face_app.prepare(ctx_id=-1, det_size=(320, 320))
+        swapper = insightface.model_zoo.get_model(str(SWAPPER_FILE), providers=['CPUExecutionProvider'])
+    return face_app, swapper
+
+def swap_video(source, image_file, silent, final):
+    image = cv2.imread(str(image_file))
+    if image is None: raise ValueError('Character image could not be decoded.')
+    analysis, model = load_models()
+    refs = analysis.get(image)
+    if not refs: raise ValueError('No face found in the character image.')
+    source_face = max(refs, key=lambda f: (f.bbox[2]-f.bbox[0])*(f.bbox[3]-f.bbox[1]))
+    cap = cv2.VideoCapture(str(source))
+    if not cap.isOpened(): raise ValueError('Source video could not be decoded.')
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
+    reported = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    width, height = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    if not 0 < fps <= 120 or not width or not height:
+        cap.release(); raise ValueError('Source video has invalid FPS or dimensions.')
+    if reported and reported/fps > MAX_SECONDS+0.1:
+        cap.release(); raise ValueError('Source exceeds 45 seconds; no trimming was performed.')
+    if max(width, height) > MAX_LONG_EDGE:
+        scale = MAX_LONG_EDGE/max(width, height)
+        width, height = round(width*scale/2)*2, round(height*scale/2)*2
+    width, height = max(2, width), max(2, height)
+    writer = cv2.VideoWriter(str(silent), cv2.VideoWriter_fourcc(*'mp4v'), fps, (width, height))
+    if not writer.isOpened(): cap.release(); raise RuntimeError('Could not create intermediate MP4.')
+    frames = 0
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok: break
+            if frames/fps >= MAX_SECONDS: raise ValueError('Source exceeds 45 seconds; no trimming was performed.')
+            if frame.shape[1] != width or frame.shape[0] != height:
+                frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
+            for target_face in analysis.get(frame): frame = model.get(frame, target_face, source_face, paste_back=True)
+            writer.write(frame); frames += 1
+    finally:
+        cap.release(); writer.release()
+    if not frames: raise ValueError('Source video contains no frames.')
+    duration = frames/fps
+    cmd = [imageio_ffmpeg.get_ffmpeg_exe(), '-y', '-hide_banner', '-loglevel', 'error', '-i', str(silent), '-i', str(source),
+           '-map', '0:v:0', '-map', '1:a?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
+           '-c:a', 'aac', '-b:a', '128k', '-t', f'{duration:.6f}', '-movflags', '+faststart', str(final)]
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if result.returncode or not final.exists() or not final.stat().st_size:
+        raise RuntimeError('Audio/video mux failed: '+result.stderr[-2000:])
+    return duration, frames
+
+app = FastAPI(title='Local Reel Face Swap', version='1.0')
+app.mount('/static', StaticFiles(directory=str(STATIC)), name='static')
+
+@app.get('/health')
+def health(): return {'status': 'ok', 'models_loaded': face_app is not None}
+
+@app.post('/swap')
+def swap(request: SwapRequest, authorization: str | None = Header(default=None)):
+    if authorization != f'Bearer {API_KEY}': raise HTTPException(status_code=401, detail='Invalid API key')
+    if not lock.acquire(blocking=False): raise HTTPException(status_code=429, detail='A swap is already running')
+    temp = Path(tempfile.mkdtemp(prefix='swap-', dir=WORK))
+    try:
+        video, image = temp/'source_video', temp/'character_image'
+        download(str(request.video_url), video, MAX_VIDEO_BYTES)
+        download(str(request.image_url), image, MAX_IMAGE_BYTES)
+        output = STATIC/'output.mp4'; output.unlink(missing_ok=True)
+        duration, frames = swap_video(video, image, temp/'swapped_silent.mp4', output)
+        base = str(request.public_base_url).rstrip('/')
+        return {'output': f'{base}/static/output.mp4', 'caption': request.caption, 'duration_seconds': round(duration, 3),
+                'frames_processed': frames, 'audio_muxed': True}
+    except HTTPException: raise
+    except Exception as exc: raise HTTPException(status_code=500, detail=f'Swap failed: {exc}') from exc
+    finally:
+        shutil.rmtree(temp, ignore_errors=True); lock.release()

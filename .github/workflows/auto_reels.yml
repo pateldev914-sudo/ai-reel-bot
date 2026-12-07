@@ -34,20 +34,98 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.10"
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            requirements-swap.txt
 
-      - name: Install dependencies
+      - name: Install pipeline dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Validate live-pipeline secrets before spending runner time
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+        env:
+          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          FACE_IMAGE_URL: ${{ secrets.FACE_IMAGE_URL }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          python - <<'PY'
+          import os, sys
+          required = ("APIFY_TOKEN", "FACE_IMAGE_URL", "IG_USER_ID", "IG_ACCESS_TOKEN")
+          missing = [name for name in required if not os.getenv(name, "").strip()]
+          if missing:
+              print("Missing GitHub Actions secrets: " + ", ".join(missing))
+              sys.exit(1)
+          print("Required live-pipeline secrets are present.")
+          PY
 
       - name: Manual dry-run
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run
         run: python main.py --dry-run
 
-      - name: Scheduled or requested live run
+      - name: Install open-source CPU face-swap dependencies
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+        run: |
+          python -m pip install -r requirements-swap.txt
+
+      - name: Restore face-swap model cache
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: insightface-models-v1
+
+      - name: Start protected local swap server
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, secrets
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              key = secrets.token_urlsafe(36)
+              f.write(f"REEL_API_KEY={key}\nSWAP_API_KEY={key}\n")
+          PY
+          nohup python -m uvicorn server:app --host 127.0.0.1 --port 8000 \
+            > "$RUNNER_TEMP/reel-api.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/reel-api.pid"
+          for i in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:8000/health >/dev/null; then
+              echo "Local swap API is ready."
+              exit 0
+            fi
+            sleep 2
+          done
+          cat "$RUNNER_TEMP/reel-api.log"
+          exit 1
+
+      - name: Start temporary public media tunnel
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --location \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            --output "$RUNNER_TEMP/cloudflared"
+          chmod +x "$RUNNER_TEMP/cloudflared"
+          nohup "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate --url http://127.0.0.1:8000 \
+            > "$RUNNER_TEMP/cloudflared.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/cloudflared.pid"
+          for i in $(seq 1 90); do
+            TUNNEL_URL=$(sed -nE 's#.*(https://[a-z0-9-]+\.trycloudflare\.com).*#\1#p' "$RUNNER_TEMP/cloudflared.log" | head -n 1)
+            if [ -n "$TUNNEL_URL" ]; then
+              echo "SWAP_PUBLIC_BASE_URL=$TUNNEL_URL" >> "$GITHUB_ENV"
+              echo "SWAP_API_URL=http://127.0.0.1:8000/swap" >> "$GITHUB_ENV"
+              echo "SWAP_PROVIDER=local" >> "$GITHUB_ENV"
+              echo "Temporary media URL is ready."
+              exit 0
+            fi
+            sleep 2
+          done
+          cat "$RUNNER_TEMP/cloudflared.log"
+          exit 1
+
+      - name: Run scheduled or requested live pipeline
         if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
         env:
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
@@ -55,16 +133,29 @@ jobs:
           APIFY_SEARCH_MODE: ${{ vars.APIFY_SEARCH_MODE || 'reel' }}
           APIFY_KEYWORDS: ${{ vars.APIFY_KEYWORDS || 'ootd,grwm' }}
           APIFY_RESULT_LIMIT: ${{ vars.APIFY_RESULT_LIMIT || '10' }}
-          SWAP_PROVIDER: ${{ secrets.SWAP_PROVIDER || vars.SWAP_PROVIDER || 'replicate' }}
-          SWAP_API_KEY: ${{ secrets.SWAP_API_KEY }}
-          SWAP_API_URL: ${{ secrets.SWAP_API_URL }}
-          SWAP_MODEL_VERSION: ${{ secrets.SWAP_MODEL_VERSION }}
-          SWAP_INPUT_JSON: ${{ secrets.SWAP_INPUT_JSON }}
           FACE_IMAGE_URL: ${{ secrets.FACE_IMAGE_URL }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
           IG_GRAPH_API_VERSION: "v27.0"
         run: python main.py
+
+      - name: Show local service logs on failure
+        if: failure()
+        shell: bash
+        run: |
+          for f in "$RUNNER_TEMP/reel-api.log" "$RUNNER_TEMP/cloudflared.log"; do
+            if [ -f "$f" ]; then tail -n 80 "$f"; fi
+          done
+
+      - name: Stop services and remove generated video
+        if: always()
+        shell: bash
+        run: |
+          for f in "$RUNNER_TEMP/reel-api.pid" "$RUNNER_TEMP/cloudflared.pid"; do
+            if [ -f "$f" ]; then kill "$(cat "$f")" 2>/dev/null || true; fi
+          done
+          rm -f static/output.mp4
+          find work -mindepth 1 -maxdepth 1 -type d -name 'swap-*' -exec rm -rf {} + 2>/dev/null || true
 
       - name: Commit reel history
         if: always()
