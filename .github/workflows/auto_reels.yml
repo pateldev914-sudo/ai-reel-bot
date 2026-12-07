@@ -50,19 +50,19 @@ jobs:
       - name: Scheduled or requested live run
         if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
         env:
-          APIFY_TOKEN: \${{ secrets.APIFY_TOKEN }}
-          APIFY_ACTOR_ID: \${{ vars.APIFY_ACTOR_ID || 'nologin~instagram-scraper' }}
-          APIFY_SEARCH_MODE: \${{ vars.APIFY_SEARCH_MODE || 'reel' }}
-          APIFY_KEYWORDS: \${{ vars.APIFY_KEYWORDS || 'ootd,grwm' }}
-          APIFY_RESULT_LIMIT: \${{ vars.APIFY_RESULT_LIMIT || '10' }}
-          SWAP_PROVIDER: \${{ secrets.SWAP_PROVIDER || vars.SWAP_PROVIDER || 'replicate' }}
-          SWAP_API_KEY: \${{ secrets.SWAP_API_KEY }}
-          SWAP_API_URL: \${{ secrets.SWAP_API_URL }}
-          SWAP_MODEL_VERSION: \${{ secrets.SWAP_MODEL_VERSION }}
-          SWAP_INPUT_JSON: \${{ secrets.SWAP_INPUT_JSON }}
-          FACE_IMAGE_URL: \${{ secrets.FACE_IMAGE_URL }}
-          IG_USER_ID: \${{ secrets.IG_USER_ID }}
-          IG_ACCESS_TOKEN: \${{ secrets.IG_ACCESS_TOKEN }}
+          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          APIFY_ACTOR_ID: ${{ vars.APIFY_ACTOR_ID || 'nologin~instagram-scraper' }}
+          APIFY_SEARCH_MODE: ${{ vars.APIFY_SEARCH_MODE || 'reel' }}
+          APIFY_KEYWORDS: ${{ vars.APIFY_KEYWORDS || 'ootd,grwm' }}
+          APIFY_RESULT_LIMIT: ${{ vars.APIFY_RESULT_LIMIT || '10' }}
+          SWAP_PROVIDER: ${{ secrets.SWAP_PROVIDER || vars.SWAP_PROVIDER || 'replicate' }}
+          SWAP_API_KEY: ${{ secrets.SWAP_API_KEY }}
+          SWAP_API_URL: ${{ secrets.SWAP_API_URL }}
+          SWAP_MODEL_VERSION: ${{ secrets.SWAP_MODEL_VERSION }}
+          SWAP_INPUT_JSON: ${{ secrets.SWAP_INPUT_JSON }}
+          FACE_IMAGE_URL: ${{ secrets.FACE_IMAGE_URL }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
           IG_GRAPH_API_VERSION: "v27.0"
         run: python main.py
 
