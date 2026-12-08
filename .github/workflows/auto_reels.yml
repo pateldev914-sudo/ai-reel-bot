@@ -107,12 +107,12 @@ jobs:
           # Pin the ED25519 key fingerprint published by localhost.run's security docs.
           expected_fingerprint='SHA256:pG6qrBxubYfWa1Zadu/V0NUgjEDiBds/7e2xzte/QNM'
           known_hosts="$RUNNER_TEMP/localhostrun_known_hosts"
-          key_file="$RUNNER_TEMP/localhostrun_hostkey"
           : > "$known_hosts"
           while IFS= read -r key_line; do
-            # ssh-keyscan includes the host name; ssh-keygen expects only key type + key.
-            printf '%s\n' "${key_line#* }" > "$key_file"
-            actual_fingerprint=$(ssh-keygen -lf "$key_file" -E sha256 | awk '{print $2}')
+            # ssh-keyscan emits host, key type, and base64 key. Hash the key blob directly.
+            read -r key_host key_type key_data _ <<< "$key_line"
+            [ "$key_type" = "ssh-ed25519" ] || continue
+            actual_fingerprint=$(python -c 'import base64,hashlib,sys; print("SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(sys.argv[1])).digest()).decode().rstrip("="))' "$key_data")
             if [ "$actual_fingerprint" = "$expected_fingerprint" ]; then
               printf '%s\n' "$key_line" >> "$known_hosts"
             fi
