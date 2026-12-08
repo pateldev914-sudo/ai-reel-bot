@@ -44,10 +44,10 @@ class Config:
         provider = (os.getenv("SWAP_PROVIDER") or "local").strip().lower()
         c = cls(
             apify_token=os.getenv("APIFY_TOKEN", "").strip(),
-            actor_id=(os.getenv("APIFY_ACTOR_ID") or "nologin~instagram-scraper").strip(),
+            actor_id=(os.getenv("APIFY_ACTOR_ID") or "apify~instagram-scraper").strip(),
             search_mode=(os.getenv("APIFY_SEARCH_MODE") or "reel").strip().lower(),
             keywords=tuple(x.strip().lstrip("#") for x in (os.getenv("APIFY_KEYWORDS") or "ootd,grwm").split(",") if x.strip()),
-            result_limit=int(os.getenv("APIFY_RESULT_LIMIT") or "10"),
+            result_limit=int(os.getenv("APIFY_RESULT_LIMIT") or "5"),
             swap_provider=provider,
             swap_api_key=os.getenv("SWAP_API_KEY", "").strip(),
             swap_api_url=(os.getenv("SWAP_API_URL") or ("https://api.replicate.com/v1/predictions" if provider == "replicate" else "")).strip(),
@@ -109,12 +109,12 @@ def extract_mp4_url(payload: Any) -> str:
     return unique[0]
 
 def apify_input(c: Config) -> dict[str, Any]:
-    if c.search_mode == "reel":
-        return {"search": ",".join(c.keywords), "searchType": "reel",
-                "searchLimit": c.result_limit, "resultsType": "reels",
-                "resultsLimit": c.result_limit}
-    return {"hashtags": list(c.keywords), "resultsType": "reels",
-            "resultsLimit": c.result_limit}
+    # Official apify/instagram-scraper accepts hashtag search and a reels feed.
+    # Bound the result count so each scheduled run uses minimal free-plan credit.
+    hashtag = "#" + c.keywords[0].lstrip("#")
+    return {"search": hashtag, "searchType": "hashtag",
+            "searchLimit": 1, "resultsType": "reels",
+            "resultsLimit": min(c.result_limit, 5)}
 
 def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
     if not c.apify_token:
