@@ -1,5 +1,5 @@
 from __future__ import annotations
-import argparse, hashlib, json, logging, os, sys, time
+import argparse, hashlib, json, logging, os, re, sys, time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -85,6 +85,18 @@ def validate_https(value: str, name: str) -> None:
     if p.scheme != "https" or not p.hostname:
         raise PipelineError(f"{name} must be a public HTTPS URL.")
 
+def response_detail(response: requests.Response) -> str:
+    """Surface bounded API error detail while redacting signed URLs."""
+    try:
+        payload = response.json()
+        detail = payload.get("detail") or payload.get("error") or payload.get("message") or payload
+        if isinstance(detail, (dict, list)):
+            detail = json.dumps(detail, ensure_ascii=False)
+    except (ValueError, AttributeError):
+        detail = response.text
+    text = re.sub(r"https?://\S+", "<url>", " ".join(str(detail).split()))
+    return text[:600] or "no error detail"
+
 def is_mp4_url(value: Any) -> bool:
     if not isinstance(value, str):
         return False
@@ -142,19 +154,29 @@ def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
         raise PipelineError("APIFY_TOKEN is required.")
     items = _run_apify(c, apify_input(c))
     log.info("Apify returned %d hashtag-feed candidates.", len(items))
-    if any(video_url(x) for x in items):
+    # Feed entries can include a playable CDN URL while omitting duration. The
+    # selector requires both fields, so fetch one Reel's detail record before
+    # giving up instead of prematurely accepting incomplete feed metadata.
+    if any(_has_eligible_video_metadata(x) for x in items):
         return items
-    candidate = next((x for x in items if str(x.get("type", "")).lower() == "video"
-                      and first(x, ("url", "permalink", "postUrl"))), None)
+    candidate = next((x for x in items if first(x, ("url", "permalink", "postUrl"))), None)
     if candidate:
         permalink = str(first(candidate, ("url", "permalink", "postUrl")))
         shortcode = str(first(candidate, ("shortCode", "shortcode")) or permalink.rstrip("/").split("/")[-1])
         direct_url = f"https://www.instagram.com/reel/{shortcode}/"
         details = _run_apify(c, apify_input(c, direct_url=direct_url))
         log.info("Direct Reel detail lookup returned %d item(s).", len(details))
-        # Preserve the original candidate if detail lookup returns partial data.
-        return details + [candidate]
+        # Keep the feed items as fallbacks; direct detail has priority in the
+        # selector when it supplies duration and a downloadable video URL.
+        return details + items
     return items
+
+def _has_eligible_video_metadata(item: dict[str, Any]) -> bool:
+    try:
+        duration = float(first(item, ("videoDuration", "video_duration", "duration")) or 0)
+    except (TypeError, ValueError):
+        return False
+    return bool(video_url(item)) and 0 < duration <= MAX_REEL_SECONDS
 
 def first(item: dict[str, Any], keys: tuple[str, ...]) -> Any:
     return next((item[k] for k in keys if item.get(k) not in (None, "")), None)
@@ -235,7 +257,7 @@ def poll_fal(c: Config, job: dict[str, Any]) -> Any:
     deadline = time.monotonic() + SWAP_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
         r = requests.get(status_url, headers=swap_headers(c, "fal"), timeout=HTTP_TIMEOUT)
-        if r.status_code >= 400: raise PipelineError(f"Face-swap API HTTP {r.status_code}: {r.text[:500]}")
+        r.raise_for_status()
         data = r.json()
         status = str(data.get("status") or data.get("status_code") or "").upper()
         if status in {"COMPLETED", "SUCCEEDED", "FINISHED"}:
@@ -251,7 +273,7 @@ def swap_replicate(c: Config, video: str, face: str) -> str:
     r = requests.post(c.swap_api_url, headers=swap_headers(c, "replicate"),
         json={"version": c.swap_model_version, "input": replicate_input(video, face)},
         timeout=HTTP_TIMEOUT)
-    if r.status_code >= 400: raise PipelineError(f"Face-swap API HTTP {r.status_code}: {r.text[:500]}")
+    r.raise_for_status()
     job = r.json()
     poll_url = (job.get("urls") or {}).get("get")
     if not poll_url:
@@ -265,7 +287,7 @@ def swap_replicate(c: Config, video: str, face: str) -> str:
             raise PipelineError(f"Replicate job {status}: {str(job.get('error', ''))[:500]}")
         time.sleep(8)
         r = requests.get(poll_url, headers=swap_headers(c, "replicate"), timeout=HTTP_TIMEOUT)
-        if r.status_code >= 400: raise PipelineError(f"Face-swap API HTTP {r.status_code}: {r.text[:500]}")
+        r.raise_for_status()
         job = r.json()
     raise PipelineError("Replicate face-swap job timed out.")
 
@@ -285,7 +307,8 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
     r = requests.post(c.swap_api_url, headers=swap_headers(c, c.swap_provider),
         json=swap_payload(c, video_url, face_image_url, caption),
         timeout=(20, 3600) if c.swap_provider == "local" else HTTP_TIMEOUT)
-    if r.status_code >= 400: raise PipelineError(f"Face-swap API HTTP {r.status_code}: {r.text[:500]}")
+    if r.status_code >= 400:
+        raise PipelineError(f"Face-swap API HTTP {r.status_code}: {response_detail(r)}")
     payload = r.json()
     if c.swap_provider == "fal":
         payload = poll_fal(c, payload)
@@ -377,6 +400,7 @@ def dry_run() -> None:
                 raise requests.HTTPError(f"mock HTTP {self.status_code}")
 
     real_post, real_get, real_sleep = requests.post, requests.get, time.sleep
+    real_run_apify = globals()["_run_apify"]
     def fake_post(url: str, **kwargs: Any) -> FakeResponse:
         if "run-sync-get-dataset-items" in url:
             return FakeResponse([sample])
@@ -389,8 +413,19 @@ def dry_run() -> None:
         raise PipelineError("Unexpected POST in dry-run.")
     def fake_get(url: str, **kwargs: Any) -> FakeResponse:
         return FakeResponse({"status_code": "FINISHED"})
+    def fake_run_apify(_cfg: Config, payload: dict[str, Any]) -> list[dict[str, Any]]:
+        if payload.get("directUrls", [""])[0].startswith("https://www.instagram.com/explore/tags/"):
+            # Simulate the live failure: feed has a video URL but omits duration.
+            return [{"type": "Video", "shortCode": "metadata-test",
+                     "url": "https://www.instagram.com/reel/metadata-test/",
+                     "videoUrl": sample["videoUrl"]}]
+        return [sample]
     requests.post, requests.get, time.sleep = fake_post, fake_get, lambda _seconds: None
+    globals()["_run_apify"] = fake_run_apify
     try:
+        fallback_items = fetch_trending_reels(cfg)
+        if not choose_reel(fallback_items, set())["url"].endswith("source.mp4"):
+            raise PipelineError("Direct Reel detail fallback did not recover the video candidate.")
         with tempfile.TemporaryDirectory(prefix="reels-dry-run-") as temp:
             history_path = Path(temp) / "history.json"
             post_id = run_pipeline(cfg, history_path)
@@ -405,6 +440,7 @@ def dry_run() -> None:
                 raise PipelineError("Duplicate source reel was not rejected.")
     finally:
         requests.post, requests.get, time.sleep = real_post, real_get, real_sleep
+        globals()["_run_apify"] = real_run_apify
     log.info("DRY RUN PASS: mocked Apify -> face-swap -> IG container -> 75s wait/status -> publish -> history, plus duplicate rejection.")
     log.info("All HTTP calls were mocked; nothing was posted and the real history.json was unchanged.")
 
