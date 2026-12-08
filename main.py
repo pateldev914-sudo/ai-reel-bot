@@ -124,7 +124,9 @@ def apify_input(c: Config, direct_url: str | None = None) -> dict[str, Any]:
     # Hashtag-feed discovery is capped at five results. If it yields only a
     # Video candidate without its CDN URL, fetch that one Reel directly.
     if direct_url:
-        return {"directUrls": [direct_url], "resultsType": "reels", "resultsLimit": 1}
+        # A permalink lookup needs the detail record to include its media URL
+        # and duration; the reels listing mode can return only sparse metadata.
+        return {"directUrls": [direct_url], "resultsType": "details", "resultsLimit": 1}
     hashtag = c.keywords[0].lstrip("#")
     return {"directUrls": [f"https://www.instagram.com/explore/tags/{hashtag}/"],
             "resultsType": "reels", "resultsLimit": min(c.result_limit, 5)}
@@ -166,6 +168,11 @@ def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
         direct_url = f"https://www.instagram.com/reel/{shortcode}/"
         details = _run_apify(c, apify_input(c, direct_url=direct_url))
         log.info("Direct Reel detail lookup returned %d item(s).", len(details))
+        for detail in details[:2]:
+            log.info("Direct detail fields=%s media_type=%r product_type=%r duration=%r video_url_present=%s",
+                sorted(detail.keys()), detail.get("type"), detail.get("productType"),
+                first(detail, ("videoDuration", "video_duration", "duration")),
+                bool(video_url(detail)))
         # Keep the feed items as fallbacks; direct detail has priority in the
         # selector when it supplies duration and a downloadable video URL.
         return details + items
