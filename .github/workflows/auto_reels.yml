@@ -104,8 +104,24 @@ jobs:
         shell: bash
         run: |
           # localhost.run offers temporary HTTPS tunnels over SSH with no paid API.
-          # Verify its SSHFP/DNSSEC host key; fail closed if runner DNS cannot validate it.
-          nohup ssh -o BatchMode=yes -o VerifyHostKeyDNS=yes \
+          # Pin the ED25519 key fingerprint published by localhost.run's security docs.
+          expected_fingerprint='SHA256:pG6qrBxubYfWa1Zadu/V0NUgjEDiBds/7e2xzte/QNM'
+          known_hosts="$RUNNER_TEMP/localhostrun_known_hosts"
+          key_file="$RUNNER_TEMP/localhostrun_hostkey"
+          : > "$known_hosts"
+          while IFS= read -r key_line; do
+            printf '%s\n' "$key_line" > "$key_file"
+            actual_fingerprint=$(ssh-keygen -lf "$key_file" -E sha256 | awk '{print $2}')
+            if [ "$actual_fingerprint" = "$expected_fingerprint" ]; then
+              printf '%s\n' "$key_line" >> "$known_hosts"
+            fi
+          done < <(ssh-keyscan -T 10 -t ed25519 localhost.run 2>/dev/null)
+          if [ ! -s "$known_hosts" ]; then
+            echo "Could not verify localhost.run ED25519 host key against its published fingerprint."
+            exit 1
+          fi
+          nohup ssh -o BatchMode=yes -o UserKnownHostsFile="$known_hosts" \
+            -o StrictHostKeyChecking=yes \
             -o ServerAliveInterval=60 -o ServerAliveCountMax=3 \
             -o ExitOnForwardFailure=yes -T -R 80:127.0.0.1:8000 \
             nokey@localhost.run > "$RUNNER_TEMP/localhostrun.log" 2>&1 &
