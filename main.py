@@ -125,7 +125,12 @@ def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
         headers={"Authorization": f"Bearer {c.apify_token}"},
         json=apify_input(c), timeout=(30, 330))
     if r.status_code >= 400:
-        raise PipelineError(f"Apify HTTP {r.status_code}.")
+        try:
+            error_data = r.json()
+            detail = error_data.get("error") or error_data.get("message") or error_data.get("type") or ""
+        except (ValueError, AttributeError):
+            detail = ""
+        raise PipelineError(f"Apify HTTP {r.status_code}: {str(detail)[:400] or 'no error detail'}.")
     data = r.json()
     if isinstance(data, dict):
         data = data.get("items") or data.get("data") or []
