@@ -120,13 +120,10 @@ def extract_mp4_url(payload: Any) -> str:
         raise PipelineError("Face-swap API response has no public HTTPS .mp4 URL.")
     return unique[0]
 
-def apify_input(c: Config, direct_url: str | None = None) -> dict[str, Any]:
-    # Hashtag-feed discovery is capped at five results. If it yields only a
-    # Video candidate without its CDN URL, fetch that one Reel directly.
-    if direct_url:
-        # A permalink lookup needs the detail record to include its media URL
-        # and duration; the reels listing mode can return only sparse metadata.
-        return {"directUrls": [direct_url], "resultsType": "details", "resultsLimit": 1}
+def apify_input(c: Config, direct_urls: list[str] | None = None) -> dict[str, Any]:
+    if direct_urls:
+        # A permalink lookup needs detail records with media URLs and duration.
+        return {"directUrls": direct_urls, "resultsType": "details", "resultsLimit": len(direct_urls)}
     hashtag = c.keywords[0].lstrip("#")
     return {"directUrls": [f"https://www.instagram.com/explore/tags/{hashtag}/"],
             "resultsType": "reels", "resultsLimit": min(c.result_limit, 5)}
@@ -156,25 +153,30 @@ def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
         raise PipelineError("APIFY_TOKEN is required.")
     items = _run_apify(c, apify_input(c))
     log.info("Apify returned %d hashtag-feed candidates.", len(items))
-    # Feed entries can include a playable CDN URL while omitting duration. The
-    # selector requires both fields, so fetch one Reel's detail record before
-    # giving up instead of prematurely accepting incomplete feed metadata.
     if any(_has_eligible_video_metadata(x) for x in items):
         return items
-    candidate = next((x for x in items if first(x, ("url", "permalink", "postUrl"))), None)
-    if candidate:
-        permalink = str(first(candidate, ("url", "permalink", "postUrl")))
-        shortcode = str(first(candidate, ("shortCode", "shortcode")) or permalink.rstrip("/").split("/")[-1])
-        direct_url = f"https://www.instagram.com/reel/{shortcode}/"
-        details = _run_apify(c, apify_input(c, direct_url=direct_url))
-        log.info("Direct Reel detail lookup returned %d item(s).", len(details))
-        for detail in details[:2]:
+    direct_urls = []
+    for item in items:
+        permalink = first(item, ("url", "permalink", "postUrl"))
+        if not permalink:
+            continue
+        url = str(permalink)
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or parsed.hostname not in {"instagram.com", "www.instagram.com"}:
+            continue
+        if url not in direct_urls:
+            direct_urls.append(url)
+        if len(direct_urls) >= min(c.result_limit, 5):
+            break
+    if direct_urls:
+        details = _run_apify(c, apify_input(c, direct_urls=direct_urls))
+        log.info("Direct Reel detail lookup returned %d item(s) for %d candidates.",
+            len(details), len(direct_urls))
+        for detail in details[:5]:
             log.info("Direct detail fields=%s media_type=%r product_type=%r duration=%r video_url_present=%s",
                 sorted(detail.keys()), detail.get("type"), detail.get("productType"),
                 first(detail, ("videoDuration", "video_duration", "duration")),
                 bool(video_url(detail)))
-        # Keep the feed items as fallbacks; direct detail has priority in the
-        # selector when it supplies duration and a downloadable video URL.
         return details + items
     return items
 
@@ -393,7 +395,7 @@ def dry_run() -> None:
     model_input = replicate_input("https://media.example.test/source.mp4", "https://media.example.test/face.jpg")
     if model_input["keep_fps"] is not True or model_input["keep_frames"] is not False:
         raise PipelineError("Replicate FPS/audio-preservation settings failed validation.")
-    cfg = Config("dry-token", "nologin~instagram-scraper", "reel", ("test",), 1,
+    cfg = Config("dry-token", "nologin~instagram-scraper", "reel", ("test",), 5,
         "custom", "dry-key", "https://swap.example.test/swap", "", "",
         "https://media.example.test/face.jpg", "123", "dry-token", "v27.0")
 
@@ -422,11 +424,22 @@ def dry_run() -> None:
         return FakeResponse({"status_code": "FINISHED"})
     def fake_run_apify(_cfg: Config, payload: dict[str, Any]) -> list[dict[str, Any]]:
         if payload.get("directUrls", [""])[0].startswith("https://www.instagram.com/explore/tags/"):
-            # Simulate the live failure: feed has a video URL but omits duration.
-            return [{"type": "Video", "shortCode": "metadata-test",
-                     "url": "https://www.instagram.com/reel/metadata-test/",
-                     "videoUrl": sample["videoUrl"]}]
-        return [sample]
+            return [
+                {"type": "Image", "shortCode": "image-test",
+                 "url": "https://www.instagram.com/p/image-test/"},
+                {"type": "Video", "shortCode": "metadata-test",
+                 "url": "https://www.instagram.com/reel/metadata-test/",
+                 "videoUrl": sample["videoUrl"]},
+            ]
+        if payload["directUrls"] != [
+            "https://www.instagram.com/p/image-test/",
+            "https://www.instagram.com/reel/metadata-test/",
+        ] or payload.get("resultsLimit") != 2:
+            raise PipelineError("Direct lookup did not include all bounded feed candidates.")
+        return [
+            {"type": "Image", "shortCode": "image-test"},
+            sample,
+        ]
     requests.post, requests.get, time.sleep = fake_post, fake_get, lambda _seconds: None
     globals()["_run_apify"] = fake_run_apify
     try:
