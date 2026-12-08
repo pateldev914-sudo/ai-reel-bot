@@ -235,7 +235,7 @@ def poll_fal(c: Config, job: dict[str, Any]) -> Any:
     deadline = time.monotonic() + SWAP_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
         r = requests.get(status_url, headers=swap_headers(c, "fal"), timeout=HTTP_TIMEOUT)
-        r.raise_for_status()
+        if r.status_code >= 400: raise PipelineError(f"Face-swap API HTTP {r.status_code}: {r.text[:500]}")
         data = r.json()
         status = str(data.get("status") or data.get("status_code") or "").upper()
         if status in {"COMPLETED", "SUCCEEDED", "FINISHED"}:
@@ -251,7 +251,7 @@ def swap_replicate(c: Config, video: str, face: str) -> str:
     r = requests.post(c.swap_api_url, headers=swap_headers(c, "replicate"),
         json={"version": c.swap_model_version, "input": replicate_input(video, face)},
         timeout=HTTP_TIMEOUT)
-    r.raise_for_status()
+    if r.status_code >= 400: raise PipelineError(f"Face-swap API HTTP {r.status_code}: {r.text[:500]}")
     job = r.json()
     poll_url = (job.get("urls") or {}).get("get")
     if not poll_url:
@@ -265,7 +265,7 @@ def swap_replicate(c: Config, video: str, face: str) -> str:
             raise PipelineError(f"Replicate job {status}: {str(job.get('error', ''))[:500]}")
         time.sleep(8)
         r = requests.get(poll_url, headers=swap_headers(c, "replicate"), timeout=HTTP_TIMEOUT)
-        r.raise_for_status()
+        if r.status_code >= 400: raise PipelineError(f"Face-swap API HTTP {r.status_code}: {r.text[:500]}")
         job = r.json()
     raise PipelineError("Replicate face-swap job timed out.")
 
@@ -285,7 +285,7 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
     r = requests.post(c.swap_api_url, headers=swap_headers(c, c.swap_provider),
         json=swap_payload(c, video_url, face_image_url, caption),
         timeout=(20, 3600) if c.swap_provider == "local" else HTTP_TIMEOUT)
-    r.raise_for_status()
+    if r.status_code >= 400: raise PipelineError(f"Face-swap API HTTP {r.status_code}: {r.text[:500]}")
     payload = r.json()
     if c.swap_provider == "fal":
         payload = poll_fal(c, payload)
