@@ -103,25 +103,29 @@ jobs:
         if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
         shell: bash
         run: |
-          curl --fail --silent --show-error --location \
-            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
-            --output "$RUNNER_TEMP/cloudflared"
-          chmod +x "$RUNNER_TEMP/cloudflared"
-          nohup "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate --url http://127.0.0.1:8000 \
-            > "$RUNNER_TEMP/cloudflared.log" 2>&1 &
-          echo $! > "$RUNNER_TEMP/cloudflared.pid"
+          # localhost.run offers temporary HTTPS tunnels over SSH with no paid API.
+          # Verify its SSHFP/DNSSEC host key; fail closed if runner DNS cannot validate it.
+          nohup ssh -o BatchMode=yes -o VerifyHostKeyDNS=yes \
+            -o ServerAliveInterval=60 -o ServerAliveCountMax=3 \
+            -o ExitOnForwardFailure=yes -T -R 80:127.0.0.1:8000 \
+            nokey@localhost.run > "$RUNNER_TEMP/localhostrun.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/localhostrun.pid"
           for i in $(seq 1 90); do
-            TUNNEL_URL=$(sed -nE 's#.*(https://[a-z0-9-]+\.trycloudflare\.com).*#\1#p' "$RUNNER_TEMP/cloudflared.log" | head -n 1)
-            if [ -n "$TUNNEL_URL" ]; then
+            TUNNEL_URL=$(grep -Eo 'https://[[:alnum:].-]+' "$RUNNER_TEMP/localhostrun.log" | head -n 1 || true)
+            if [[ "$TUNNEL_URL" =~ ^https://[[:alnum:]-]+\.(lhr\.life|localhost\.run)$ ]]; then
               echo "SWAP_PUBLIC_BASE_URL=$TUNNEL_URL" >> "$GITHUB_ENV"
               echo "SWAP_API_URL=http://127.0.0.1:8000/swap" >> "$GITHUB_ENV"
               echo "SWAP_PROVIDER=local" >> "$GITHUB_ENV"
               echo "Temporary media URL is ready."
               exit 0
             fi
+            if ! kill -0 "$(cat "$RUNNER_TEMP/localhostrun.pid")" 2>/dev/null; then
+              cat "$RUNNER_TEMP/localhostrun.log"
+              exit 1
+            fi
             sleep 2
           done
-          cat "$RUNNER_TEMP/cloudflared.log"
+          cat "$RUNNER_TEMP/localhostrun.log"
           exit 1
 
       - name: Run scheduled or requested live pipeline
@@ -142,7 +146,7 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          for f in "$RUNNER_TEMP/reel-api.log" "$RUNNER_TEMP/cloudflared.log"; do
+          for f in "$RUNNER_TEMP/reel-api.log" "$RUNNER_TEMP/localhostrun.log"; do
             if [ -f "$f" ]; then tail -n 80 "$f"; fi
           done
 
@@ -150,7 +154,7 @@ jobs:
         if: always()
         shell: bash
         run: |
-          for f in "$RUNNER_TEMP/reel-api.pid" "$RUNNER_TEMP/cloudflared.pid"; do
+          for f in "$RUNNER_TEMP/reel-api.pid" "$RUNNER_TEMP/localhostrun.pid"; do
             if [ -f "$f" ]; then kill "$(cat "$f")" 2>/dev/null || true; fi
           done
           rm -f static/output.mp4
