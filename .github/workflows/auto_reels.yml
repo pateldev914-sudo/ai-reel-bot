@@ -81,12 +81,11 @@ jobs:
         if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
         shell: bash
         run: |
-          python - <<'PY'
-          import os, secrets
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
-              key = secrets.token_urlsafe(36)
-              f.write(f"REEL_API_KEY={key}\nSWAP_API_KEY={key}\n")
-          PY
+          key="$(python -c 'import secrets; print(secrets.token_urlsafe(36))')"
+          echo "::add-mask::$key"
+          export REEL_API_KEY="$key"
+          export SWAP_API_KEY="$key"
+          printf 'REEL_API_KEY=%s\nSWAP_API_KEY=%s\n' "$key" "$key" >> "$GITHUB_ENV"
           nohup python -m uvicorn server:app --host 127.0.0.1 --port 8000 \
             > "$RUNNER_TEMP/reel-api.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/reel-api.pid"
