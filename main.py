@@ -109,12 +109,11 @@ def extract_mp4_url(payload: Any) -> str:
     return unique[0]
 
 def apify_input(c: Config) -> dict[str, Any]:
-    # Official apify/instagram-scraper accepts hashtag search and a reels feed.
-    # Bound the result count so each scheduled run uses minimal free-plan credit.
-    hashtag = "#" + c.keywords[0].lstrip("#")
-    return {"search": hashtag, "searchType": "hashtag",
-            "searchLimit": 1, "resultsType": "reels",
-            "resultsLimit": min(c.result_limit, 5)}
+    # Search results return hashtag metadata; directUrls scrapes the hashtag feed itself.
+    # Keep every run bounded to at most five reels.
+    hashtag = c.keywords[0].lstrip("#")
+    return {"directUrls": [f"https://www.instagram.com/explore/tags/{hashtag}/"],
+            "resultsType": "reels", "resultsLimit": min(c.result_limit, 5)}
 
 def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
     if not c.apify_token:
