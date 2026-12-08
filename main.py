@@ -108,21 +108,21 @@ def extract_mp4_url(payload: Any) -> str:
         raise PipelineError("Face-swap API response has no public HTTPS .mp4 URL.")
     return unique[0]
 
-def apify_input(c: Config) -> dict[str, Any]:
-    # Search results return hashtag metadata; directUrls scrapes the hashtag feed itself.
-    # Keep every run bounded to at most five reels.
+def apify_input(c: Config, direct_url: str | None = None) -> dict[str, Any]:
+    # Hashtag-feed discovery is capped at five results. If it yields only a
+    # Video candidate without its CDN URL, fetch that one Reel directly.
+    if direct_url:
+        return {"directUrls": [direct_url], "resultsType": "reels", "resultsLimit": 1}
     hashtag = c.keywords[0].lstrip("#")
     return {"directUrls": [f"https://www.instagram.com/explore/tags/{hashtag}/"],
             "resultsType": "reels", "resultsLimit": min(c.result_limit, 5)}
 
-def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
-    if not c.apify_token:
-        raise PipelineError("APIFY_TOKEN is required.")
+def _run_apify(c: Config, payload: dict[str, Any]) -> list[dict[str, Any]]:
     actor = quote(c.actor_id.replace("/", "~"), safe="~")
     url = f"https://api.apify.com/v2/acts/{actor}/run-sync-get-dataset-items"
     r = requests.post(url, params={"clean": "true", "format": "json"},
         headers={"Authorization": f"Bearer {c.apify_token}"},
-        json=apify_input(c), timeout=(30, 330))
+        json=payload, timeout=(30, 330))
     if r.status_code >= 400:
         try:
             error_data = r.json()
@@ -135,8 +135,26 @@ def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
         data = data.get("items") or data.get("data") or []
     if not isinstance(data, list):
         raise PipelineError("Apify response was not a list.")
-    log.info("Apify returned %d candidates.", len(data))
     return [x for x in data if isinstance(x, dict)]
+
+def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
+    if not c.apify_token:
+        raise PipelineError("APIFY_TOKEN is required.")
+    items = _run_apify(c, apify_input(c))
+    log.info("Apify returned %d hashtag-feed candidates.", len(items))
+    if any(video_url(x) for x in items):
+        return items
+    candidate = next((x for x in items if str(x.get("type", "")).lower() == "video"
+                      and first(x, ("url", "permalink", "postUrl"))), None)
+    if candidate:
+        permalink = str(first(candidate, ("url", "permalink", "postUrl")))
+        shortcode = str(first(candidate, ("shortCode", "shortcode")) or permalink.rstrip("/").split("/")[-1])
+        direct_url = f"https://www.instagram.com/reel/{shortcode}/"
+        details = _run_apify(c, apify_input(c, direct_url=direct_url))
+        log.info("Direct Reel detail lookup returned %d item(s).", len(details))
+        # Preserve the original candidate if detail lookup returns partial data.
+        return details + [candidate]
+    return items
 
 def first(item: dict[str, Any], keys: tuple[str, ...]) -> Any:
     return next((item[k] for k in keys if item.get(k) not in (None, "")), None)
