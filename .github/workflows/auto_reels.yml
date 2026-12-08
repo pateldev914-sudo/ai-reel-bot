@@ -110,7 +110,8 @@ jobs:
           key_file="$RUNNER_TEMP/localhostrun_hostkey"
           : > "$known_hosts"
           while IFS= read -r key_line; do
-            printf '%s\n' "$key_line" > "$key_file"
+            # ssh-keyscan includes the host name; ssh-keygen expects only key type + key.
+            printf '%s\n' "${key_line#* }" > "$key_file"
             actual_fingerprint=$(ssh-keygen -lf "$key_file" -E sha256 | awk '{print $2}')
             if [ "$actual_fingerprint" = "$expected_fingerprint" ]; then
               printf '%s\n' "$key_line" >> "$known_hosts"
