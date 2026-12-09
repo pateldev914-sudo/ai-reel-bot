@@ -332,7 +332,8 @@ def create_ig_reel_container(c: Config, output_url: str, caption: str) -> str:
               "caption": caption, "access_token": c.ig_access_token},
         timeout=HTTP_TIMEOUT)
     if r.status_code >= 400:
-        raise PipelineError(f"Instagram container HTTP {r.status_code}.")
+        detail = response_detail(r).replace(c.ig_access_token, "<redacted>")
+        raise PipelineError(f"Instagram container HTTP {r.status_code}: {detail}")
     cid = r.json().get("id")
     if not cid:
         raise PipelineError("Instagram did not return a container id.")
@@ -347,7 +348,8 @@ def wait_for_ig_container(c: Config, container_id: str) -> None:
             headers={"Authorization": f"Bearer {c.ig_access_token}"},
             timeout=HTTP_TIMEOUT)
         if r.status_code >= 400:
-            raise PipelineError(f"Instagram status HTTP {r.status_code}.")
+            detail = response_detail(r).replace(c.ig_access_token, "<redacted>")
+            raise PipelineError(f"Instagram status HTTP {r.status_code}: {detail}")
         data = r.json()
         status = str(data.get("status_code") or data.get("status") or "").upper()
         if status in {"FINISHED", "PUBLISHED"}:
@@ -363,7 +365,8 @@ def publish_ig_reel(c: Config, container_id: str) -> str:
         data={"creation_id": container_id, "access_token": c.ig_access_token},
         timeout=HTTP_TIMEOUT)
     if r.status_code >= 400:
-        raise PipelineError(f"Instagram publish HTTP {r.status_code}.")
+        detail = response_detail(r).replace(c.ig_access_token, "<redacted>")
+        raise PipelineError(f"Instagram publish HTTP {r.status_code}: {detail}")
     post_id = r.json().get("id")
     if not post_id:
         raise PipelineError("Instagram publish response did not contain a media id.")
