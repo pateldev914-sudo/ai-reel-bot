@@ -41,6 +41,17 @@ class SelectionTests(unittest.TestCase):
         self.assertTrue(get.call_args.kwargs["stream"])
 
     @patch.object(selector, "validate_public_mp4", return_value=True)
+    def test_rejects_out_of_range_duration_and_carousel(self, _validate):
+        base = {"is_video": True, "pk": "1", "video_url": "https://cdn.test/v.mp4"}
+        for bad_duration in (0.5, 46):
+            with self.assertRaises(ValueError):
+                selector.choose_reel([{**base, "duration": bad_duration}], set())
+        carousel = {"type": "carousel", "id": "c1",
+                    "videoUrl": "https://cdn.test/c.mp4", "duration": 10}
+        with self.assertRaises(ValueError):
+            selector.choose_reel([carousel], set())
+
+    @patch.object(selector, "validate_public_mp4", return_value=True)
     def test_duration_milliseconds(self, _validate):
         selected = selector.choose_reel([{"is_video": True, "pk": "42", "video_url": "https://cdn.test/v.mp4", "duration_ms": 15000}], set())
         self.assertEqual(selected["duration"], 15)

@@ -445,6 +445,26 @@ def dry_run() -> None:
     log.info("DRY RUN PASS: mocked Apify -> face-swap -> IG container -> 75s wait/status -> publish -> history, plus duplicate rejection.")
     log.info("All HTTP calls were mocked; nothing was posted and the real history.json was unchanged.")
 
+def selection_only(c: Config | None = None, history_path: Path = HISTORY_PATH) -> dict[str, Any]:
+    """Real Apify fetch + selection + public-MP4 reachability only.
+
+    No face-swap, Instagram container/publish, or history write. Logs only
+    reel id, duration, media domain and reachability (never a signed URL).
+    """
+    c = c or Config.from_env(live=False)
+    history = load_history(history_path)
+    posted = {str(x["source_id"]) for x in history["posted"]
+              if isinstance(x, dict) and x.get("source_id")}
+    try:
+        reel = choose_reel(fetch_trending_reels(c), posted)  # validate_url=True
+    except PipelineError:
+        log.info("selection_only reel_id=none duration=none domain=none reachable=false")
+        raise
+    domain = urlparse(reel["url"]).hostname or "unknown"
+    log.info("selection_only reel_id=%s duration=%.2f domain=%s reachable=true",
+             reel["id"], reel["duration"], domain)
+    return {"id": reel["id"], "duration": reel["duration"], "domain": domain, "reachable": True}
+
 def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     history = load_history(history_path)
     posted = {str(x["source_id"]) for x in history["posted"]
@@ -468,12 +488,17 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fetch, face-swap, and publish one Instagram Reel.")
-    parser.add_argument("--dry-run", action="store_true", help="Validate locally without APIs or publishing.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Validate locally without APIs or publishing.")
+    mode.add_argument("--selection-only", action="store_true",
+                      help="Real Apify fetch + selection + public MP4 reachability; no swap or publishing.")
     args = parser.parse_args()
     try:
         if args.dry_run:
             Config.from_env(live=False)
             dry_run()
+        elif args.selection_only:
+            selection_only()
         else:
             run_pipeline(Config.from_env(live=True))
         return 0

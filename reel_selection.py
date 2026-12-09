@@ -155,7 +155,7 @@ def choose_reel(items: list[dict[str, Any]], posted_ids: set[str], *, validate_u
             continue
         media_url = video_url(item)
         duration = _duration(item)
-        if not media_url or duration is None or not 0 < duration <= MAX_REEL_SECONDS:
+        if not media_url or duration is None or not 1 <= duration <= MAX_REEL_SECONDS:
             continue
         rid = reel_id(item, media_url)
         permalink = _permalink(item)

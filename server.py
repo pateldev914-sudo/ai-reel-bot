@@ -90,6 +90,11 @@ def load_models():
         swapper = insightface.model_zoo.get_model(str(SWAPPER_FILE), providers=['CPUExecutionProvider'])
     return face_app, swapper
 
+def _has_audio_stream(path):
+    result = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-i', str(path)],
+                            capture_output=True, text=True, timeout=60)
+    return 'Audio:' in (result.stderr or '')
+
 def swap_video(source, image_file, silent, final):
     image = cv2.imread(str(image_file))
     if image is None: raise ValueError('Character image could not be decoded.')
@@ -132,7 +137,7 @@ def swap_video(source, image_file, silent, final):
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if result.returncode or not final.exists() or not final.stat().st_size:
         raise RuntimeError('Audio/video mux failed: '+result.stderr[-2000:])
-    return duration, frames
+    return duration, frames, _has_audio_stream(source)
 
 app = FastAPI(title='Local Reel Face Swap', version='1.0')
 app.mount('/static', StaticFiles(directory=str(STATIC)), name='static')
@@ -150,10 +155,10 @@ def swap(request: SwapRequest, authorization: str | None = Header(default=None))
         download(str(request.video_url), video, MAX_VIDEO_BYTES)
         download(str(request.image_url), image, MAX_IMAGE_BYTES)
         output = STATIC/'output.mp4'; output.unlink(missing_ok=True)
-        duration, frames = swap_video(video, image, temp/'swapped_silent.mp4', output)
+        duration, frames, has_audio = swap_video(video, image, temp/'swapped_silent.mp4', output)
         base = str(request.public_base_url).rstrip('/')
         return {'output': f'{base}/static/output.mp4', 'caption': request.caption, 'duration_seconds': round(duration, 3),
-                'frames_processed': frames, 'audio_muxed': True}
+                'frames_processed': frames, 'audio_muxed': has_audio}
     except HTTPException: raise
     except Exception as exc: raise HTTPException(status_code=500, detail=f'Swap failed: {exc}') from exc
     finally:
