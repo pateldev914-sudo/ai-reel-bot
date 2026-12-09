@@ -1,5 +1,5 @@
 from __future__ import annotations
-import hashlib, ipaddress, os, shutil, socket, subprocess, tempfile, threading, zipfile
+import hashlib, ipaddress, os, shutil, socket, subprocess, tempfile, threading, time, zipfile
 from pathlib import Path
 from urllib.parse import urlparse
 import cv2, imageio_ffmpeg, insightface, requests
@@ -37,23 +37,47 @@ def check_host(host):
 
 DOWNLOAD_HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36', 'Accept': '*/*'}
 
-def download(url, path, limit):
+def download(url, path, limit, label='input'):
     parsed = urlparse(url)
     if parsed.scheme != 'https' or not parsed.hostname: raise ValueError('Only HTTPS URLs are accepted.')
     check_host(parsed.hostname)
-    size = 0
-    with requests.get(url, headers=DOWNLOAD_HEADERS, stream=True, timeout=(20, 120), allow_redirects=True) as response:
-        response.raise_for_status()
-        final = urlparse(response.url)
-        if final.scheme != 'https' or not final.hostname: raise ValueError('Redirect must remain HTTPS.')
-        check_host(final.hostname)
-        with path.open('wb') as output:
-            for chunk in response.iter_content(1024*1024):
-                if chunk:
-                    size += len(chunk)
-                    if size > limit: raise ValueError(f'Input exceeds {limit//1024**2} MB.')
-                    output.write(chunk)
-    if not size: raise ValueError('Downloaded input was empty.')
+    # Instagram/CDN and public model hosts occasionally return 429/5xx even
+    # after a successful URL probe. Retry those transient responses, but do
+    # not retry permanent 4xx errors or silently accept partial downloads.
+    last_failure = 'unknown error'
+    for attempt in range(4):
+        size = 0
+        path.unlink(missing_ok=True)
+        try:
+            with requests.get(url, headers=DOWNLOAD_HEADERS, stream=True, timeout=(20, 120), allow_redirects=True) as response:
+                final = urlparse(response.url)
+                if final.scheme != 'https' or not final.hostname: raise ValueError('Redirect must remain HTTPS.')
+                check_host(final.hostname)
+                if response.status_code in (408, 425, 429) or response.status_code >= 500:
+                    last_failure = f'HTTP {response.status_code}'
+                    if attempt < 3:
+                        time.sleep((2, 5, 12)[attempt])
+                        continue
+                response.raise_for_status()
+                with path.open('wb') as output:
+                    for chunk in response.iter_content(1024*1024):
+                        if chunk:
+                            size += len(chunk)
+                            if size > limit: raise ValueError(f'Input exceeds {limit//1024**2} MB.')
+                            output.write(chunk)
+            if not size: raise ValueError('Downloaded input was empty.')
+            return
+        except requests.RequestException as exc:
+            last_failure = type(exc).__name__
+            path.unlink(missing_ok=True)
+            if attempt < 3:
+                time.sleep((2, 5, 12)[attempt])
+                continue
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+    path.unlink(missing_ok=True)
+    raise RuntimeError(f'{label} download failed after 4 attempts ({last_failure}); host={parsed.hostname}.')
 
 def digest(path):
     h = hashlib.sha256()
@@ -65,7 +89,7 @@ def ensure_models():
     pack = MODELS / 'buffalo_l'
     if not (pack / 'det_10g.onnx').exists():
         archive = WORK / 'buffalo_l.zip'
-        download(BUFFALO_URL, archive, 400*1024**2)
+        download(BUFFALO_URL, archive, 400*1024**2, 'InsightFace buffalo_l model')
         if digest(archive) != BUFFALO_SHA:
             archive.unlink(missing_ok=True); raise RuntimeError('buffalo_l SHA-256 check failed.')
         pack.mkdir(parents=True, exist_ok=True)
@@ -78,7 +102,7 @@ def ensure_models():
         finally: archive.unlink(missing_ok=True)
     if not SWAPPER_FILE.exists():
         tmp = WORK / 'inswapper_128.onnx.download'
-        download(SWAP_URL, tmp, 700*1024**2)
+        download(SWAP_URL, tmp, 700*1024**2, 'InsightFace swapper model')
         if digest(tmp) != SWAP_SHA:
             tmp.unlink(missing_ok=True); raise RuntimeError('inswapper SHA-256 check failed.')
         tmp.replace(SWAPPER_FILE)
@@ -154,8 +178,8 @@ def swap(request: SwapRequest, authorization: str | None = Header(default=None))
     temp = Path(tempfile.mkdtemp(prefix='swap-', dir=WORK))
     try:
         video, image = temp/'source_video', temp/'character_image'
-        download(str(request.video_url), video, MAX_VIDEO_BYTES)
-        download(str(request.image_url), image, MAX_IMAGE_BYTES)
+        download(str(request.video_url), video, MAX_VIDEO_BYTES, 'Source video')
+        download(str(request.image_url), image, MAX_IMAGE_BYTES, 'Character image')
         output = STATIC/'output.mp4'; output.unlink(missing_ok=True)
         duration, frames, has_audio = swap_video(video, image, temp/'swapped_silent.mp4', output)
         base = str(request.public_base_url).rstrip('/')
