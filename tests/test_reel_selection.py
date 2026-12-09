@@ -1,0 +1,50 @@
+import unittest
+from unittest.mock import patch
+
+import reel_selection as selector
+
+
+class Response:
+    status_code = 206
+    url = "https://cdn.example.test/reel.mp4?signature=do-not-log"
+    headers = {"Content-Type": "video/mp4"}
+    def close(self):
+        pass
+
+
+class SelectionTests(unittest.TestCase):
+    @patch.object(selector, "validate_public_mp4", return_value=True)
+    def test_selects_nested_video_variants_and_duration(self, _validate):
+        item = {
+            "product_type": "clips",
+            "shortcode": "abc123",
+            "url": "https://www.instagram.com/reel/abc123/",
+            "video_versions": [{"url": "https://cdn.example.test/reel.mp4?sig=secret"}],
+            "video_duration": 12.5,
+        }
+        selected = selector.choose_reel([item], set())
+        self.assertEqual(selected["id"], "abc123")
+        self.assertEqual(selected["duration"], 12.5)
+        self.assertTrue(selected["url"].startswith("https://"))
+
+    @patch.object(selector, "validate_public_mp4", return_value=True)
+    def test_rejects_images_and_dedupes(self, _validate):
+        image = {"type": "Image", "shortCode": "image", "videoUrl": "https://cdn.test/a.mp4", "duration": 3}
+        video = {"type": "Video", "shortCode": "already", "videoUrl": "https://cdn.test/b.mp4", "duration": 3}
+        with self.assertRaises(ValueError):
+            selector.choose_reel([image, video], {"already"})
+
+    @patch.object(selector.requests, "get", return_value=Response())
+    def test_validates_with_range_and_does_not_read_body(self, get):
+        self.assertTrue(selector.validate_public_mp4("https://cdn.example.test/reel.mp4?signature=secret"))
+        self.assertEqual(get.call_args.kwargs["headers"]["Range"], "bytes=0-0")
+        self.assertTrue(get.call_args.kwargs["stream"])
+
+    @patch.object(selector, "validate_public_mp4", return_value=True)
+    def test_duration_milliseconds(self, _validate):
+        selected = selector.choose_reel([{"is_video": True, "pk": "42", "video_url": "https://cdn.test/v.mp4", "duration_ms": 15000}], set())
+        self.assertEqual(selected["duration"], 15)
+
+
+if __name__ == "__main__":
+    unittest.main()
