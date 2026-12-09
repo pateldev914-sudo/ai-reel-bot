@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import quote, urlparse
 import requests
 from dotenv import load_dotenv
+import reel_selection
 
 BASE_DIR = Path(__file__).resolve().parent
 HISTORY_PATH = BASE_DIR / "history.json"
@@ -182,24 +183,16 @@ def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
 
 def _has_eligible_video_metadata(item: dict[str, Any]) -> bool:
     try:
-        duration = float(first(item, ("videoDuration", "video_duration", "duration")) or 0)
-    except (TypeError, ValueError):
+        reel_selection.choose_reel([item], set(), validate_url=False)
+        return True
+    except ValueError:
         return False
-    return bool(video_url(item)) and 0 < duration <= MAX_REEL_SECONDS
 
 def first(item: dict[str, Any], keys: tuple[str, ...]) -> Any:
     return next((item[k] for k in keys if item.get(k) not in (None, "")), None)
 
 def video_url(item: dict[str, Any]) -> str:
-    for k in ("videoUrl", "video_url", "video_url_hd", "downloadUrl", "download_url"):
-        if is_mp4_url(item.get(k)):
-            return str(item[k])
-    nested = item.get("video")
-    if isinstance(nested, dict):
-        for k in ("url", "videoUrl", "video_url"):
-            if is_mp4_url(nested.get(k)):
-                return str(nested[k])
-    return ""
+    return reel_selection.video_url(item)
 
 def reel_id(item: dict[str, Any], url: str) -> str:
     key = first(item, ("shortCode", "shortcode", "id", "pk"))
@@ -210,27 +203,11 @@ def reel_id(item: dict[str, Any], url: str) -> str:
         return str(permalink).rstrip("/").split("/")[-1]
     return hashlib.sha256(urlparse(url).path.encode()).hexdigest()[:24]
 
-def choose_reel(items: list[dict[str, Any]], posted_ids: set[str]) -> dict[str, Any]:
-    choices = []
-    for item in items:
-        url = video_url(item)
-        try:
-            duration = float(first(item, ("videoDuration", "video_duration", "duration")) or 0)
-        except (TypeError, ValueError):
-            continue
-        if not url or not 0 < duration <= MAX_REEL_SECONDS:
-            continue
-        rid = reel_id(item, url)
-        if rid in posted_ids:
-            continue
-        score = float(first(item, ("videoPlayCount", "playsCount", "playCount", "viewsCount", "likesCount")) or 0)
-        choices.append((score, rid, item, duration, url))
-    if not choices:
-        raise PipelineError("No eligible, unposted reel (1-45 seconds) with an MP4 URL.")
-    choices.sort(key=lambda x: x[0], reverse=True)
-    _, rid, item, duration, url = choices[0]
-    return {"id": rid, "raw": item, "duration": duration, "url": url,
-            "caption": str(item.get("caption") or "Trending reels")}
+def choose_reel(items: list[dict[str, Any]], posted_ids: set[str], *, validate_url: bool = True) -> dict[str, Any]:
+    try:
+        return reel_selection.choose_reel(items, posted_ids, validate_url=validate_url)
+    except ValueError as exc:
+        raise PipelineError(str(exc)) from exc
 
 def swap_headers(c: Config, provider: str) -> dict[str, str]:
     scheme = "Key" if provider == "fal" else "Bearer"
@@ -304,7 +281,7 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
               caption: str = "") -> str:
     c = c or Config.from_env(live=True)
     validate_https(video_url, "source video URL")
-    validate_https(face_image_url, "face image URL")
+    validate_https(face_image_url, "FACE_IMAGE_URL")
     if c.swap_provider == "replicate":
         return swap_replicate(c, video_url, face_image_url)
     if not c.swap_api_key or not c.swap_api_url:
@@ -400,10 +377,14 @@ def dry_run() -> None:
         "https://media.example.test/face.jpg", "123", "dry-token", "v27.0")
 
     class FakeResponse:
-        def __init__(self, data: Any):
+        def __init__(self, data: Any, url: str = "https://media.example.test/source.mp4"):
             self.data, self.status_code, self.text = data, 200, ""
+            self.url = url
+            self.headers = {"Content-Type": "video/mp4"}
         def json(self) -> Any:
             return self.data
+        def close(self) -> None:
+            pass
         def raise_for_status(self) -> None:
             if self.status_code >= 400:
                 raise requests.HTTPError(f"mock HTTP {self.status_code}")
@@ -421,7 +402,7 @@ def dry_run() -> None:
             return FakeResponse({"id": "mock-container-id"})
         raise PipelineError("Unexpected POST in dry-run.")
     def fake_get(url: str, **kwargs: Any) -> FakeResponse:
-        return FakeResponse({"status_code": "FINISHED"})
+        return FakeResponse({"status_code": "FINISHED"}, url=url)
     def fake_run_apify(_cfg: Config, payload: dict[str, Any]) -> list[dict[str, Any]]:
         if payload.get("directUrls", [""])[0].startswith("https://www.instagram.com/explore/tags/"):
             return [
@@ -444,7 +425,7 @@ def dry_run() -> None:
     globals()["_run_apify"] = fake_run_apify
     try:
         fallback_items = fetch_trending_reels(cfg)
-        if not choose_reel(fallback_items, set())["url"].endswith("source.mp4"):
+        if not choose_reel(fallback_items, set(), validate_url=False)["url"].endswith("source.mp4"):
             raise PipelineError("Direct Reel detail fallback did not recover the video candidate.")
         with tempfile.TemporaryDirectory(prefix="reels-dry-run-") as temp:
             history_path = Path(temp) / "history.json"
@@ -453,7 +434,7 @@ def dry_run() -> None:
             if post_id != "mock-instagram-media-id" or len(saved["posted"]) != 1:
                 raise PipelineError("Dry-run did not complete the mocked pipeline.")
             try:
-                choose_reel([sample], {"dry-run-001"})
+                choose_reel([sample], {"dry-run-001"}, validate_url=False)
             except PipelineError:
                 pass
             else:
