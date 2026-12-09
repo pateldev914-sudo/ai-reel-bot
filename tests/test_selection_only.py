@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import tempfile
 import unittest
@@ -64,6 +65,29 @@ class SelectionOnlyTests(unittest.TestCase):
             ):
                 main.selection_only(make_config(), history_path)
             publish.assert_not_called()
+
+
+class ApifyInputTests(unittest.TestCase):
+    def test_reel_mode_uses_hashtag_search(self):
+        payload = main.apify_input(dataclasses.replace(make_config(), search_mode="reel"))
+        self.assertEqual(payload["searchType"], "hashtag")
+        self.assertEqual(payload["resultsType"], "reels")
+        self.assertNotIn("directUrls", payload)
+
+    def test_hashtag_mode_uses_hashtag_url(self):
+        payload = main.apify_input(make_config())
+        self.assertTrue(payload["directUrls"][0].startswith("https://www.instagram.com/explore/tags/"))
+        self.assertEqual(payload["resultsType"], "reels")
+
+    def test_feed_payloads_include_fallback_method(self):
+        primary, fallback = main._feed_payloads(make_config())
+        self.assertIn("directUrls", primary)
+        self.assertEqual(fallback["searchType"], "hashtag")
+
+    def test_direct_lookup_is_details_mode(self):
+        payload = main.apify_input(make_config(), direct_urls=["https://www.instagram.com/reel/x/"])
+        self.assertEqual(payload["resultsType"], "details")
+        self.assertEqual(payload["resultsLimit"], 1)
 
 
 if __name__ == "__main__":

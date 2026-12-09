@@ -38,7 +38,24 @@ class SelectionTests(unittest.TestCase):
     def test_validates_with_range_and_does_not_read_body(self, get):
         self.assertTrue(selector.validate_public_mp4("https://cdn.example.test/reel.mp4?signature=secret"))
         self.assertEqual(get.call_args.kwargs["headers"]["Range"], "bytes=0-0")
+        self.assertIn("User-Agent", get.call_args.kwargs["headers"])
         self.assertTrue(get.call_args.kwargs["stream"])
+
+    @patch.object(selector, "validate_public_mp4", side_effect=lambda url: url.endswith(".mp4"))
+    def test_thumbnail_src_does_not_outrank_nested_video(self, _validate):
+        item = {"type": "Video", "shortCode": "nested1", "duration": 10,
+                "src": "https://cdn.test/thumb.jpg",
+                "video_versions": [{"url": "https://cdn.test/real.mp4"}]}
+        selected = selector.choose_reel([item], set())
+        self.assertEqual(selected["url"], "https://cdn.test/real.mp4")
+
+    @patch.object(selector, "validate_public_mp4", side_effect=lambda url: "good" in url)
+    def test_tries_next_candidate_when_first_unreachable(self, _validate):
+        item = {"is_video": True, "pk": "77", "duration": 20,
+                "videoUrl": "https://cdn.test/bad.mp4",
+                "video_url_hd": "https://cdn.test/good.mp4"}
+        selected = selector.choose_reel([item], set())
+        self.assertTrue(selected["url"].endswith("good.mp4"))
 
     @patch.object(selector, "validate_public_mp4", return_value=True)
     def test_rejects_out_of_range_duration_and_carousel(self, _validate):

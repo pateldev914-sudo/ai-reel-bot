@@ -80,29 +80,60 @@ def _media_kind(item: dict[str, Any]) -> str:
     return "unknown"
 
 
-def _candidate_urls(item: dict[str, Any]):
-    preferred = ("videoUrl", "video_url", "video_url_hd", "videoUrlHd", "downloadUrl", "download_url", "src", "url")
-    for container in _walk(item):
-        for key in preferred:
-            value = container.get(key)
-            if isinstance(value, str):
-                parsed = urlparse(value.strip())
-                if parsed.scheme == "https" and parsed.hostname and (parsed.path.lower().endswith(".mp4") or key != "url"):
-                    yield value.strip()
+_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+)
+
+
+def video_urls(item: dict[str, Any]) -> list[str]:
+    """Video candidates in priority tiers, de-duplicated.
+
+    Tier 1: explicit video keys. Tier 2: nested video version lists.
+    Tier 3: src/url only when the path is an .mp4 (a bare ``src`` is often a
+    thumbnail and must never outrank a real nested video URL).
+    """
+    containers = list(_walk(item))
+    found: list[str] = []
+
+    def add(value: Any, *, require_mp4: bool = False) -> None:
+        if not isinstance(value, str):
+            return
+        url = value.strip()
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or not parsed.hostname:
+            return
+        if require_mp4 and not parsed.path.lower().endswith(".mp4"):
+            return
+        if url not in found:
+            found.append(url)
+
+    for container in containers:
+        for key in ("videoUrl", "video_url", "video_url_hd", "videoUrlHd",
+                    "downloadUrl", "download_url"):
+            add(container.get(key))
+    for container in containers:
         for key in ("videoVersions", "video_versions", "videos"):
             versions = container.get(key)
             if isinstance(versions, list):
                 for version in versions:
                     if isinstance(version, dict):
-                        value = _first(version, ("url", "videoUrl", "video_url", "src"))
-                        if isinstance(value, str):
-                            parsed = urlparse(value.strip())
-                            if parsed.scheme == "https" and parsed.hostname:
-                                yield value.strip()
+                        add(_first(version, ("url", "videoUrl", "video_url", "src")))
+                    else:
+                        add(version)
+    for container in containers:
+        for key in ("src", "url"):
+            add(container.get(key), require_mp4=True)
+    return found
+
+
+def _candidate_urls(item: dict[str, Any]):
+    yield from video_urls(item)
 
 
 def video_url(item: dict[str, Any]) -> str:
-    return next(iter(dict.fromkeys(_candidate_urls(item))), "")
+    urls = video_urls(item)
+    return urls[0] if urls else ""
 
 
 def _permalink(item: dict[str, Any]) -> str:
@@ -135,13 +166,15 @@ def validate_public_mp4(media_url: str) -> bool:
     if parsed.scheme != "https" or not parsed.hostname:
         return False
     try:
-        response = requests.get(media_url, headers={"Range": "bytes=0-0"}, stream=True,
-                                allow_redirects=True, timeout=TIMEOUT)
+        response = requests.get(media_url, headers={"Range": "bytes=0-0", "User-Agent": _USER_AGENT},
+                                stream=True, allow_redirects=True, timeout=TIMEOUT)
         try:
             if response.status_code not in (200, 206):
                 return False
             content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
-            return content_type == "video/mp4" or urlparse(response.url).path.lower().endswith(".mp4")
+            final_url = getattr(response, "url", "") or media_url
+            return (content_type in {"video/mp4", "application/octet-stream", "binary/octet-stream"}
+                    or urlparse(final_url).path.lower().endswith(".mp4"))
         finally:
             response.close()
     except requests.RequestException:
@@ -153,17 +186,24 @@ def choose_reel(items: list[dict[str, Any]], posted_ids: set[str], *, validate_u
     for item in items:
         if not isinstance(item, dict) or _media_kind(item) == "image":
             continue
-        media_url = video_url(item)
+        candidates = video_urls(item)
         duration = _duration(item)
-        if not media_url or duration is None or not 1 <= duration <= MAX_REEL_SECONDS:
+        if not candidates or duration is None or not 1 <= duration <= MAX_REEL_SECONDS:
             continue
-        rid = reel_id(item, media_url)
+        rid = reel_id(item, candidates[0])
         permalink = _permalink(item)
         if rid in posted_ids or (permalink and permalink in posted_ids):
             continue
         # When actor metadata is ambiguous, duration plus a direct video URL is
         # necessary evidence of a video; image records are still explicitly rejected.
-        if validate_url and not validate_public_mp4(media_url):
+        # Try every candidate: a thumbnail/dead first URL must not reject an
+        # item that has another reachable MP4 variant.
+        media_url = ""
+        for candidate in candidates:
+            if not validate_url or validate_public_mp4(candidate):
+                media_url = candidate
+                break
+        if not media_url:
             continue
         score_value = _first(item, ("videoPlayCount", "playsCount", "playCount", "viewsCount", "likesCount"))
         try:

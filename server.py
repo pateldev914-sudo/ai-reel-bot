@@ -35,12 +35,14 @@ def check_host(host):
     if not addresses or any(not public_ip(item[4][0]) for item in addresses):
         raise ValueError('Input URL resolves to a non-public address.')
 
+DOWNLOAD_HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36', 'Accept': '*/*'}
+
 def download(url, path, limit):
     parsed = urlparse(url)
     if parsed.scheme != 'https' or not parsed.hostname: raise ValueError('Only HTTPS URLs are accepted.')
     check_host(parsed.hostname)
     size = 0
-    with requests.get(url, stream=True, timeout=(20, 120), allow_redirects=True) as response:
+    with requests.get(url, headers=DOWNLOAD_HEADERS, stream=True, timeout=(20, 120), allow_redirects=True) as response:
         response.raise_for_status()
         final = urlparse(response.url)
         if final.scheme != 'https' or not final.hostname: raise ValueError('Redirect must remain HTTPS.')

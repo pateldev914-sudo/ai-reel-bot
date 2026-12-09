@@ -126,8 +126,25 @@ def apify_input(c: Config, direct_urls: list[str] | None = None) -> dict[str, An
         # A permalink lookup needs detail records with media URLs and duration.
         return {"directUrls": direct_urls, "resultsType": "details", "resultsLimit": len(direct_urls)}
     hashtag = c.keywords[0].lstrip("#")
+    limit = min(c.result_limit, 10)
+    if c.search_mode == "reel":
+        # Actor search mode: find reels by hashtag search term.
+        return {"search": hashtag, "searchType": "hashtag", "resultsType": "reels",
+                "resultsLimit": limit, "searchLimit": limit}
     return {"directUrls": [f"https://www.instagram.com/explore/tags/{hashtag}/"],
-            "resultsType": "reels", "resultsLimit": min(c.result_limit, 5)}
+            "resultsType": "reels", "resultsLimit": limit}
+
+def _feed_payloads(c: Config) -> list[dict[str, Any]]:
+    """Primary feed payload for the configured mode, plus the other method as fallback."""
+    primary = apify_input(c)
+    hashtag = c.keywords[0].lstrip("#")
+    if c.search_mode == "reel":
+        fallback = {"directUrls": [f"https://www.instagram.com/explore/tags/{hashtag}/"],
+                    "resultsType": "reels", "resultsLimit": min(c.result_limit, 10)}
+    else:
+        fallback = {"search": hashtag, "searchType": "hashtag", "resultsType": "reels",
+                    "resultsLimit": min(c.result_limit, 10), "searchLimit": min(c.result_limit, 10)}
+    return [primary, fallback]
 
 def _run_apify(c: Config, payload: dict[str, Any]) -> list[dict[str, Any]]:
     actor = quote(c.actor_id.replace("/", "~"), safe="~")
@@ -152,8 +169,12 @@ def _run_apify(c: Config, payload: dict[str, Any]) -> list[dict[str, Any]]:
 def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
     if not c.apify_token:
         raise PipelineError("APIFY_TOKEN is required.")
-    items = _run_apify(c, apify_input(c))
-    log.info("Apify returned %d hashtag-feed candidates.", len(items))
+    items: list[dict[str, Any]] = []
+    for payload in _feed_payloads(c):
+        items = _run_apify(c, payload)
+        log.info("Apify returned %d feed candidates (search_mode=%s).", len(items), c.search_mode)
+        if items:
+            break
     if any(_has_eligible_video_metadata(x) for x in items):
         return items
     direct_urls = []
@@ -167,13 +188,13 @@ def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
             continue
         if url not in direct_urls:
             direct_urls.append(url)
-        if len(direct_urls) >= min(c.result_limit, 5):
+        if len(direct_urls) >= min(c.result_limit, 10):
             break
     if direct_urls:
         details = _run_apify(c, apify_input(c, direct_urls=direct_urls))
         log.info("Direct Reel detail lookup returned %d item(s) for %d candidates.",
             len(details), len(direct_urls))
-        for detail in details[:5]:
+        for detail in details[:10]:
             log.info("Direct detail fields=%s media_type=%r product_type=%r duration=%r video_url_present=%s",
                 sorted(detail.keys()), detail.get("type"), detail.get("productType"),
                 first(detail, ("videoDuration", "video_duration", "duration")),
@@ -404,7 +425,7 @@ def dry_run() -> None:
     def fake_get(url: str, **kwargs: Any) -> FakeResponse:
         return FakeResponse({"status_code": "FINISHED"}, url=url)
     def fake_run_apify(_cfg: Config, payload: dict[str, Any]) -> list[dict[str, Any]]:
-        if payload.get("directUrls", [""])[0].startswith("https://www.instagram.com/explore/tags/"):
+        if payload.get("search") or payload.get("directUrls", [""])[0].startswith("https://www.instagram.com/explore/tags/"):
             return [
                 {"type": "Image", "shortCode": "image-test",
                  "url": "https://www.instagram.com/p/image-test/"},
