@@ -154,8 +154,8 @@ def _validate_instagram_login_token(token: str) -> dict[str, Any]:
     """Instagram Login tokens use graph.instagram.com, not Facebook debug_token."""
     try:
         response = requests.get(
-            f"https://graph.instagram.com/{_graph_version()}/me",
-            params={"fields": "id,username", "access_token": token},
+            "https://graph.instagram.com/me",
+            params={"fields": "id,user_id,username", "access_token": token},
             timeout=20,
         )
     except requests.RequestException as exc:
@@ -296,25 +296,20 @@ def refresh_instagram_token_for_actions() -> str:
         except PipelineError as exchange_error:
             # ig_exchange_token accepts short-lived Instagram Login tokens;
             # already-long-lived tokens instead use the refresh endpoint.
+            log.warning("Optional Instagram Login token exchange failed; trying refresh: %s", exchange_error)
             try:
                 effective_token, refreshed_lifetime = _refresh_instagram_login_token(token)
             except PipelineError as refresh_error:
-                message = str(refresh_error).lower()
-                too_new = any(term in message for term in (
-                    "24 hour", "24-hour", "24hours", "at least 24", "older than 24",
-                ))
-                if too_new:
-                    log.info("Instagram Login token is valid but not yet eligible for refresh; keeping it for this run.")
-                    effective_token = token
-                else:
-                    raise PipelineError(
-                        f"Instagram Login exchange failed: {exchange_error}; "
-                        f"Instagram Login refresh failed: {refresh_error}"
-                    ) from None
+                log.warning("Optional Instagram Login refresh failed; keeping the validated token for this run: %s", refresh_error)
+                effective_token = token
         if effective_token != token:
-            _validate_instagram_login_token(effective_token)
-            if refreshed_lifetime < 15 * 24 * 60 * 60:
-                raise PipelineError("Meta Instagram token response did not provide a 15-day-or-longer lifetime.")
+            try:
+                _validate_instagram_login_token(effective_token)
+                if refreshed_lifetime < 15 * 24 * 60 * 60:
+                    raise PipelineError("Meta Instagram token response did not provide a 15-day-or-longer lifetime.")
+            except PipelineError as refreshed_token_error:
+                log.warning("Optional refreshed Instagram token was unusable; keeping the validated token for this run: %s", refreshed_token_error)
+                effective_token = token
 
     if effective_token != token:
         print(f"::add-mask::{effective_token}", flush=True)
@@ -884,12 +879,10 @@ def _validate_instagram_token_at_start(c: Config) -> None:
     app_secret = os.getenv("IG_APP_SECRET", "").strip()
     user_id = c.ig_user_id.strip()
 
-    if not token or not user_id or not app_id or not app_secret:
+    if not token or not user_id:
         credentials = {
             "IG_ACCESS_TOKEN": token,
             "IG_USER_ID": user_id,
-            "IG_APP_ID": app_id,
-            "IG_APP_SECRET": app_secret,
         }
         missing = [name for name, value in credentials.items() if not value]
         raise PipelineError(f"Missing required Instagram credentials: {', '.join(missing)}")
