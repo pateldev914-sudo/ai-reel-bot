@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import requests
+
 import main
 
 
@@ -99,6 +101,46 @@ class ApifyInputTests(unittest.TestCase):
         payload = main.apify_input(make_config(), direct_urls=["https://www.instagram.com/reel/x/"])
         self.assertEqual(payload["resultsType"], "details")
         self.assertEqual(payload["resultsLimit"], 1)
+
+
+class ApifyRetryTests(unittest.TestCase):
+    def test_transient_http_408_is_retried(self):
+        class Response:
+            def __init__(self, status_code, data):
+                self.status_code = status_code
+                self._data = data
+
+            def json(self):
+                return self._data
+
+        config = make_config()
+        payload = main.apify_input(config)
+        responses = [
+            Response(408, {"type": "run-timeout-exceeded", "message": "Actor timed out"}),
+            Response(200, [ITEM]),
+        ]
+        with (
+            patch.object(main.requests, "post", side_effect=responses),
+            patch.object(main.time, "sleep") as sleep,
+        ):
+            result = main._run_apify(config, payload)
+
+        self.assertEqual(result, [ITEM])
+        sleep.assert_called_once()
+
+    def test_feed_fallback_is_used_after_primary_transient_error(self):
+        config = make_config()
+        with patch.object(
+            main,
+            "_run_apify",
+            side_effect=[
+                main.PipelineError("Apify HTTP 408: run-timeout-exceeded"),
+                [ITEM],
+            ],
+        ):
+            result = main.fetch_trending_reels(config)
+
+        self.assertEqual(result, [ITEM])
 
 
 if __name__ == "__main__":
