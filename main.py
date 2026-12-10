@@ -53,7 +53,7 @@ class Config:
             actor_id=(os.getenv("APIFY_ACTOR_ID") or "apify~instagram-scraper").strip(),
             search_mode=(os.getenv("APIFY_SEARCH_MODE") or "reel").strip().lower(),
             keywords=tuple(x.strip().lstrip("#") for x in (os.getenv("APIFY_KEYWORDS") or "ootd,grwm").split(",") if x.strip()),
-            result_limit=int(os.getenv("APIFY_RESULT_LIMIT") or "5"),
+            result_limit=int(os.getenv("APIFY_RESULT_LIMIT") or "20"),
             swap_provider=provider,
             swap_api_key=os.getenv("SWAP_API_KEY", "").strip(),
             swap_api_url=(os.getenv("SWAP_API_URL") or ("https://api.replicate.com/v1/predictions" if provider == "replicate" else "")).strip(),
@@ -616,24 +616,18 @@ def apify_input(c: Config, direct_urls: list[str] | None = None) -> dict[str, An
         # A permalink lookup needs detail records with media URLs and duration.
         return {"directUrls": direct_urls, "resultsType": "details", "resultsLimit": len(direct_urls)}
     hashtag = c.keywords[0].lstrip("#")
-    limit = min(c.result_limit, 10)
-    if c.search_mode == "reel":
-        # Actor search mode: find reels by hashtag search term.
-        return {"search": hashtag, "searchType": "hashtag", "resultsType": "reels",
-                "resultsLimit": limit, "searchLimit": limit}
-    return {"directUrls": [f"https://www.instagram.com/explore/tags/{hashtag}/"],
-            "resultsType": "reels", "resultsLimit": limit}
+    limit = c.result_limit
+    # Search by hashtag and request Reels explicitly instead of scraping the
+    # hashtag page, which can return static feed posts.
+    return {"search": hashtag, "searchType": "hashtag", "resultsType": "reels",
+            "resultsLimit": limit, "searchLimit": limit}
 
 def _feed_payloads(c: Config) -> list[dict[str, Any]]:
     """Primary feed payload for the configured mode, plus the other method as fallback."""
     primary = apify_input(c)
     hashtag = c.keywords[0].lstrip("#")
-    if c.search_mode == "reel":
-        fallback = {"directUrls": [f"https://www.instagram.com/explore/tags/{hashtag}/"],
-                    "resultsType": "reels", "resultsLimit": min(c.result_limit, 10)}
-    else:
-        fallback = {"search": hashtag, "searchType": "hashtag", "resultsType": "reels",
-                    "resultsLimit": min(c.result_limit, 10), "searchLimit": min(c.result_limit, 10)}
+    fallback = {"directUrls": [f"https://www.instagram.com/explore/tags/{hashtag}/"],
+                "resultsType": "reels", "resultsLimit": c.result_limit}
     return [primary, fallback]
 
 def _run_apify(c: Config, payload: dict[str, Any]) -> list[dict[str, Any]]:

@@ -74,15 +74,26 @@ class ApifyInputTests(unittest.TestCase):
         self.assertEqual(payload["resultsType"], "reels")
         self.assertNotIn("directUrls", payload)
 
-    def test_hashtag_mode_uses_hashtag_url(self):
+    def test_hashtag_mode_uses_reel_search(self):
         payload = main.apify_input(make_config())
-        self.assertTrue(payload["directUrls"][0].startswith("https://www.instagram.com/explore/tags/"))
+        self.assertEqual(payload["search"], "ootd")
+        self.assertEqual(payload["searchType"], "hashtag")
         self.assertEqual(payload["resultsType"], "reels")
+        self.assertNotIn("directUrls", payload)
 
     def test_feed_payloads_include_fallback_method(self):
         primary, fallback = main._feed_payloads(make_config())
-        self.assertIn("directUrls", primary)
-        self.assertEqual(fallback["searchType"], "hashtag")
+        self.assertEqual(primary["resultsType"], "reels")
+        self.assertEqual(primary["searchType"], "hashtag")
+        self.assertIn("directUrls", fallback)
+        self.assertEqual(fallback["resultsType"], "reels")
+
+    def test_result_limit_is_not_capped_below_configured_value(self):
+        config = dataclasses.replace(make_config(), result_limit=20)
+        primary, fallback = main._feed_payloads(config)
+        self.assertEqual(primary["resultsLimit"], 20)
+        self.assertEqual(primary["searchLimit"], 20)
+        self.assertEqual(fallback["resultsLimit"], 20)
 
     def test_direct_lookup_is_details_mode(self):
         payload = main.apify_input(make_config(), direct_urls=["https://www.instagram.com/reel/x/"])

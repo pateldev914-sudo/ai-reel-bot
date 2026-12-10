@@ -102,7 +102,7 @@ jobs:
           APIFY_ACTOR_ID: ${{ vars.APIFY_ACTOR_ID || 'apify~instagram-scraper' }}
           APIFY_SEARCH_MODE: ${{ vars.APIFY_SEARCH_MODE || 'hashtag' }}
           APIFY_KEYWORDS: ${{ vars.APIFY_KEYWORDS || 'ootd,grwm' }}
-          APIFY_RESULT_LIMIT: ${{ vars.APIFY_RESULT_LIMIT || '5' }}
+          APIFY_RESULT_LIMIT: ${{ vars.APIFY_RESULT_LIMIT || '20' }}
         run: python main.py --selection-only
 
       - name: Install open-source CPU face-swap dependencies
@@ -144,7 +144,7 @@ jobs:
           APIFY_ACTOR_ID: ${{ vars.APIFY_ACTOR_ID || 'apify~instagram-scraper' }}
           APIFY_SEARCH_MODE: ${{ vars.APIFY_SEARCH_MODE || 'hashtag' }}
           APIFY_KEYWORDS: ${{ vars.APIFY_KEYWORDS || 'ootd,grwm' }}
-          APIFY_RESULT_LIMIT: ${{ vars.APIFY_RESULT_LIMIT || '5' }}
+          APIFY_RESULT_LIMIT: ${{ vars.APIFY_RESULT_LIMIT || '20' }}
           FACE_IMAGE_URL: ${{ secrets.FACE_IMAGE_URL }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_APP_ID: ${{ secrets.IG_APP_ID }}
