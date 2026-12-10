@@ -163,12 +163,41 @@ def _validate_instagram_login_token(token: str) -> dict[str, Any]:
     if response.status_code != 200:
         raise _meta_failure("Meta Instagram token validation", response, (token,))
     try:
-        account = response.json()
+        payload = response.json()
     except (ValueError, AttributeError):
         raise PipelineError("Meta Instagram token validation returned invalid JSON.") from None
+    account: Any = payload
+    if isinstance(payload, dict) and "data" in payload:
+        account = payload.get("data")
+        if isinstance(account, list):
+            account = account[0] if account else {}
+    if isinstance(account, dict):
+        account = {**account, "id": account.get("id") or account.get("user_id")}
     if not isinstance(account, dict) or not account.get("id"):
         raise PipelineError("Meta Instagram token validation returned no account ID.")
     return account
+
+
+def _detect_and_validate_token(token: str, app_id: str, app_secret: str) -> str:
+    """Detect token family; EAA tokens can also be issued by Instagram Login."""
+    prefix = token.upper()
+    if prefix.startswith("IGAA"):
+        _validate_instagram_login_token(token)
+        return "instagram_login"
+    if prefix.startswith("EAA"):
+        try:
+            _validate_facebook_token(token, app_id, app_secret)
+            return "facebook"
+        except PipelineError as facebook_error:
+            try:
+                _validate_instagram_login_token(token)
+                return "instagram_login"
+            except PipelineError as instagram_error:
+                raise PipelineError(
+                    f"Facebook token validation failed: {facebook_error}; "
+                    f"Instagram Login token validation failed: {instagram_error}"
+                ) from None
+    raise PipelineError("Unsupported IG_ACCESS_TOKEN prefix; expected EAA... or IGAA....")
 
 
 def _token_response(response: requests.Response, operation: str, credentials: tuple[str, ...]) -> tuple[str, int]:
@@ -248,7 +277,8 @@ def refresh_instagram_token_for_actions() -> str:
     now = int(datetime.now(timezone.utc).timestamp())
     effective_token = token
     refreshed_lifetime = 0
-    family = "instagram_login" if token.upper().startswith("IGAA") else "facebook" if token.upper().startswith("EAA") else ""
+    family = _detect_and_validate_token(token, app_id, app_secret)
+    _write_github_env("IG_TOKEN_MODE", family)
     if family == "facebook":
         details = _validate_facebook_token(token, app_id, app_secret)
         expires_at = int(details.get("expires_at") or 0)
@@ -261,7 +291,6 @@ def refresh_instagram_token_for_actions() -> str:
             if refreshed_expiry and refreshed_expiry - now < 15 * 24 * 60 * 60:
                 raise PipelineError("Meta Facebook exchange did not produce a token with at least 15 days remaining.")
     elif family == "instagram_login":
-        _validate_instagram_login_token(token)
         try:
             effective_token, refreshed_lifetime = _exchange_instagram_login_token(token, app_secret)
         except PipelineError as exchange_error:
@@ -286,8 +315,6 @@ def refresh_instagram_token_for_actions() -> str:
             _validate_instagram_login_token(effective_token)
             if refreshed_lifetime < 15 * 24 * 60 * 60:
                 raise PipelineError("Meta Instagram token response did not provide a 15-day-or-longer lifetime.")
-    else:
-        raise PipelineError("Unsupported IG_ACCESS_TOKEN prefix; expected EAA... (Facebook Login) or IGAA... (Instagram Login).")
 
     if effective_token != token:
         print(f"::add-mask::{effective_token}", flush=True)
@@ -647,7 +674,9 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
     return extract_mp4_url(payload)
 
 def graph_url(c: Config, path: str) -> str:
-    host = "graph.instagram.com" if c.ig_access_token.strip().upper().startswith("IGAA") else "graph.facebook.com"
+    token_mode = (os.getenv("IG_TOKEN_MODE", "").strip()
+                  or ("instagram_login" if c.ig_access_token.strip().upper().startswith("IGAA") else "facebook"))
+    host = "graph.instagram.com" if token_mode == "instagram_login" else "graph.facebook.com"
     version = c.graph_version.strip() or GRAPH_VERSION_DEFAULT
     return f"https://{host}/{version}/{path.lstrip('/')}"
 
@@ -865,17 +894,17 @@ def _validate_instagram_token_at_start(c: Config) -> None:
         missing = [name for name, value in credentials.items() if not value]
         raise PipelineError(f"Missing required Instagram credentials: {', '.join(missing)}")
 
-    if token.upper().startswith("IGAA"):
+    family = _detect_and_validate_token(token, app_id, app_secret)
+    os.environ["IG_TOKEN_MODE"] = family
+    if family == "instagram_login":
         account = _validate_instagram_login_token(token)
         if str(account.get("id")) != user_id:
             raise PipelineError("IG_USER_ID does not match the Instagram Login token account ID.")
-    elif token.upper().startswith("EAA"):
+    else:
         details = _validate_facebook_token(token, app_id, app_secret)
         expires_at = int(details.get("expires_at") or 0)
         if expires_at and expires_at <= int(datetime.now(timezone.utc).timestamp()):
             raise PipelineError("Facebook access token is expired.")
-    else:
-        raise PipelineError("Unsupported IG_ACCESS_TOKEN prefix; expected EAA... or IGAA....")
 
 def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     # Pre-flight: validate Instagram token before any processing (fails fast if expired)
