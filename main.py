@@ -633,32 +633,62 @@ def _feed_payloads(c: Config) -> list[dict[str, Any]]:
 def _run_apify(c: Config, payload: dict[str, Any]) -> list[dict[str, Any]]:
     actor = quote(c.actor_id.replace("/", "~"), safe="~")
     url = f"https://api.apify.com/v2/acts/{actor}/run-sync-get-dataset-items"
-    r = requests.post(url, params={"clean": "true", "format": "json"},
-        headers={"Authorization": f"Bearer {c.apify_token}"},
-        json=payload, timeout=(30, 330))
-    if r.status_code >= 400:
+    for attempt in range(3):
         try:
-            error_data = r.json()
-            detail = error_data.get("error") or error_data.get("message") or error_data.get("type") or ""
-        except (ValueError, AttributeError):
-            detail = ""
-        raise PipelineError(f"Apify HTTP {r.status_code}: {str(detail)[:400] or 'no error detail'}.")
-    data = r.json()
-    if isinstance(data, dict):
-        data = data.get("items") or data.get("data") or []
-    if not isinstance(data, list):
-        raise PipelineError("Apify response was not a list.")
-    return [x for x in data if isinstance(x, dict)]
+            r = requests.post(url, params={"clean": "true", "format": "json"},
+                headers={"Authorization": f"Bearer {c.apify_token}"},
+                json=payload, timeout=(30, 360))
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            if attempt < 2:
+                delay = (5, 15)[attempt]
+                log.warning("Apify transport attempt %d/3 failed; retrying in %ds: %s",
+                            attempt + 1, delay, exc)
+                time.sleep(delay)
+                continue
+            raise PipelineError(f"Apify request timed out or lost its connection after 3 attempts: {exc}")
+
+        if r.status_code >= 400:
+            try:
+                error_data = r.json()
+                detail = error_data.get("error") or error_data.get("message") or error_data.get("type") or ""
+            except (ValueError, AttributeError):
+                detail = ""
+            transient = r.status_code in {408, 425, 429} or r.status_code >= 500
+            if transient and attempt < 2:
+                delay = (5, 15)[attempt]
+                log.warning("Apify HTTP %d attempt %d/3 failed; retrying in %ds: %s",
+                            r.status_code, attempt + 1, delay, detail)
+                time.sleep(delay)
+                continue
+            raise PipelineError(f"Apify HTTP {r.status_code}: {str(detail)[:400] or 'no error detail'}.")
+
+        data = r.json()
+        if isinstance(data, dict):
+            data = data.get("items") or data.get("data") or []
+        if not isinstance(data, list):
+            raise PipelineError("Apify response was not a list.")
+        return [x for x in data if isinstance(x, dict)]
 
 def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
     if not c.apify_token:
         raise PipelineError("APIFY_TOKEN is required.")
     items: list[dict[str, Any]] = []
+    last_transient_error: PipelineError | None = None
     for payload in _feed_payloads(c):
-        items = _run_apify(c, payload)
+        try:
+            items = _run_apify(c, payload)
+        except PipelineError as exc:
+            message = str(exc)
+            if "Apify HTTP 408" in message or "Apify HTTP 425" in message or "Apify HTTP 429" in message or "Apify HTTP 5" in message or "timed out" in message or "lost its connection" in message:
+                last_transient_error = exc
+                log.warning("Apify primary/fallback payload failed transiently; trying the next payload: %s", exc)
+                continue
+            raise
         log.info("Apify returned %d feed candidates (search_mode=%s).", len(items), c.search_mode)
         if items:
             break
+    if not items and last_transient_error is not None:
+        raise last_transient_error
     if any(_has_eligible_video_metadata(x) for x in items):
         return items
     direct_urls = []
