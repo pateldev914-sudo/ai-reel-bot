@@ -56,6 +56,7 @@ jobs:
           IG_APP_ID: ${{ secrets.IG_APP_ID }}
           IG_APP_SECRET: ${{ secrets.IG_APP_SECRET }}
           REPO_PAT: ${{ secrets.REPO_PAT }}
+          IG_GRAPH_API_VERSION: ${{ vars.IG_GRAPH_API_VERSION || 'v27.0' }}
         run: python main.py --refresh-instagram-token
 
 
@@ -148,7 +149,7 @@ jobs:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_APP_ID: ${{ secrets.IG_APP_ID }}
           IG_APP_SECRET: ${{ secrets.IG_APP_SECRET }}
-          IG_GRAPH_API_VERSION: "v27.0"
+          IG_GRAPH_API_VERSION: ${{ vars.IG_GRAPH_API_VERSION || 'v27.0' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python main.py
 
