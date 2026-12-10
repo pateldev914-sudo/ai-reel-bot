@@ -126,11 +126,87 @@ def _graph_version() -> str:
     return version if re.fullmatch(r"v\d+\.0", version) else GRAPH_VERSION_DEFAULT
 
 
+def _diagnostic_result(response: requests.Response) -> str:
+    """Return a diagnostic status with no token, app secret, or response body."""
+    try:
+        payload = response.json()
+    except (ValueError, AttributeError):
+        return f"HTTP {response.status_code}, invalid JSON"
+    if not isinstance(payload, dict):
+        return f"HTTP {response.status_code}, unexpected JSON"
+    error = payload.get("error")
+    if error:
+        if not isinstance(error, dict):
+            return f"HTTP {response.status_code}, Meta error"
+        kind = str(error.get("type") or "MetaError")
+        code = error.get("code")
+        return f"HTTP {response.status_code}, {kind}, code={code}"
+    if not response.ok:
+        return f"HTTP {response.status_code}"
+    return "valid"
+
+
+def _run_facebook_token_diagnostics(token: str, app_id: str, app_secret: str) -> str:
+    """Safely distinguish a bad user token from a bad app credential pair."""
+    raw_token = os.getenv("IG_ACCESS_TOKEN", "")
+    raw_app_id = os.getenv("IG_APP_ID", "")
+    raw_app_secret = os.getenv("IG_APP_SECRET", "")
+    token_family = "EAA" if token.upper().startswith("EAA") else "IGAA" if token.upper().startswith("IGAA") else "other"
+    app_id_mask = f"{app_id[:4]}…{app_id[-4:]}" if len(app_id) > 8 else "<short-or-empty>"
+    log.warning(
+        "Safe Meta credential diagnostics: IG_ACCESS_TOKEN length=%d family=%s "
+        "raw_boundary_whitespace=%s internal_whitespace=%s non_ascii=%s; "
+        "IG_APP_ID length=%d masked=%s numeric=%s raw_boundary_whitespace=%s; "
+        "IG_APP_SECRET length=%d raw_boundary_whitespace=%s",
+        len(token), token_family,
+        bool(raw_token and raw_token != raw_token.strip()),
+        any(char.isspace() for char in token),
+        not token.isascii(),
+        len(app_id), app_id_mask, app_id.isdigit(),
+        bool(raw_app_id and raw_app_id != raw_app_id.strip()),
+        len(app_secret), bool(raw_app_secret and raw_app_secret != raw_app_secret.strip()),
+    )
+
+    user_token_status = "not checked"
+    try:
+        user_response = requests.get(
+            "https://graph.facebook.com/me",
+            params={"access_token": token},
+            timeout=20,
+        )
+        user_token_status = _diagnostic_result(user_response)
+    except requests.RequestException as exc:
+        user_token_status = f"request failed ({type(exc).__name__})"
+
+    app_token_status = "skipped (IG_APP_ID must contain only digits)"
+    if app_id.isascii() and app_id.isdigit() and app_secret:
+        try:
+            app_response = requests.get(
+                f"https://graph.facebook.com/{app_id}",
+                params={"access_token": f"{app_id}|{app_secret}"},
+                timeout=20,
+            )
+            app_token_status = _diagnostic_result(app_response)
+            if app_response.ok:
+                try:
+                    app_data = app_response.json()
+                    app_token_status += f", app_id_matches={str(app_data.get('id', '')) == app_id}"
+                except (ValueError, AttributeError):
+                    pass
+        except requests.RequestException as exc:
+            app_token_status = f"request failed ({type(exc).__name__})"
+
+    summary = f"diagnostics: user_token_me={user_token_status}; app_access_token={app_token_status}"
+    log.warning("Meta Facebook token diagnostic checks: %s", summary)
+    return summary
+
+
 def _validate_facebook_token(token: str, app_id: str, app_secret: str) -> dict[str, Any]:
     if not token or not app_id or not app_secret:
         raise PipelineError("IG_ACCESS_TOKEN, IG_APP_ID, and IG_APP_SECRET are required.")
     credentials = (token, app_secret, f"{app_id}|{app_secret}")
     url = f"https://graph.facebook.com/{_graph_version()}/debug_token"
+    failure: PipelineError | None = None
     try:
         response = requests.get(
             url,
@@ -138,16 +214,22 @@ def _validate_facebook_token(token: str, app_id: str, app_secret: str) -> dict[s
             timeout=20,
         )
     except requests.RequestException as exc:
-        raise PipelineError(f"Meta Facebook token validation request failed ({type(exc).__name__}).") from None
-    if response.status_code != 200:
-        raise _meta_failure("Meta Facebook token validation", response, credentials)
-    try:
-        details = response.json().get("data", {})
-    except (ValueError, AttributeError):
-        raise PipelineError("Meta Facebook token validation returned invalid JSON.") from None
-    if not isinstance(details, dict) or not details.get("is_valid"):
-        raise PipelineError("Instagram/Facebook access token is invalid or expired.")
-    return details
+        failure = PipelineError(f"Meta Facebook token validation request failed ({type(exc).__name__}).")
+    else:
+        if response.status_code != 200:
+            failure = _meta_failure("Meta Facebook token validation", response, credentials)
+        else:
+            try:
+                details = response.json().get("data", {})
+            except (ValueError, AttributeError):
+                failure = PipelineError("Meta Facebook token validation returned invalid JSON.")
+            else:
+                if isinstance(details, dict) and details.get("is_valid"):
+                    return details
+                failure = PipelineError("Instagram/Facebook access token is invalid or expired.")
+
+    diagnostic = _run_facebook_token_diagnostics(token, app_id, app_secret)
+    raise PipelineError(f"{failure} ({diagnostic}).") from None
 
 
 def _validate_instagram_login_token(token: str) -> dict[str, Any]:
