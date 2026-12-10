@@ -613,13 +613,13 @@ def extract_mp4_url(payload: Any) -> str:
 
 def apify_input(c: Config, direct_urls: list[str] | None = None) -> dict[str, Any]:
     if direct_urls:
-        # A permalink lookup needs detail records with media URLs and duration.
-        return {"directUrls": direct_urls, "resultsType": "details", "resultsLimit": len(direct_urls)}
+        # A post permalink lookup needs post records with media URLs and duration.
+        return {"directUrls": direct_urls, "resultsType": "posts", "resultsLimit": len(direct_urls)}
     hashtag = c.keywords[0].lstrip("#")
     limit = c.result_limit
-    # Search by hashtag and request Reels explicitly instead of scraping the
-    # hashtag page, which can return static feed posts.
-    return {"search": hashtag, "searchType": "hashtag", "resultsType": "reels",
+    # The Instagram scraper's documented post result type is "posts".
+    # Reel eligibility is filtered locally by media, duration, and URL metadata.
+    return {"search": hashtag, "searchType": "hashtag", "resultsType": "posts",
             "resultsLimit": limit, "searchLimit": limit}
 
 def _feed_payloads(c: Config) -> list[dict[str, Any]]:
@@ -627,7 +627,7 @@ def _feed_payloads(c: Config) -> list[dict[str, Any]]:
     primary = apify_input(c)
     hashtag = c.keywords[0].lstrip("#")
     fallback = {"directUrls": [f"https://www.instagram.com/explore/tags/{hashtag}/"],
-                "resultsType": "reels", "resultsLimit": c.result_limit}
+                "resultsType": "posts", "resultsLimit": c.result_limit}
     return [primary, fallback]
 
 def _run_apify(c: Config, payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -699,6 +699,9 @@ def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
         url = str(permalink)
         parsed = urlparse(url)
         if parsed.scheme != "https" or parsed.hostname not in {"instagram.com", "www.instagram.com"}:
+            continue
+        path = parsed.path.rstrip("/").lower()
+        if not any(path.startswith(prefix) for prefix in ("/p/", "/reel/", "/reels/", "/tv/")):
             continue
         if url not in direct_urls:
             direct_urls.append(url)
