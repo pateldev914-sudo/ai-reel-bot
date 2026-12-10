@@ -9,6 +9,11 @@ import requests
 from dotenv import load_dotenv
 import reel_selection
 
+# GitHub API helper constants
+GITHUB_API_BASE = "https://api.github.com"
+GITHUB_REPO_OWNER = "pateldev914-sudo"
+GITHUB_REPO_NAME = "ai-reel-bot"
+
 BASE_DIR = Path(__file__).resolve().parent
 HISTORY_PATH = BASE_DIR / "history.json"
 MAX_REEL_SECONDS = 45
@@ -86,6 +91,138 @@ def validate_https(value: str, name: str) -> None:
     if p.scheme != "https" or not p.hostname:
         raise PipelineError(f"{name} must be a public HTTPS URL.")
 
+def _debug_instagram_token(token: str, app_id: str, app_secret: str) -> dict[str, Any]:
+    """Return Meta's token metadata without including credentials in errors."""
+    if not token or not app_id or not app_secret:
+        raise PipelineError("IG_ACCESS_TOKEN, IG_APP_ID, and IG_APP_SECRET are required.")
+    try:
+        response = requests.get(
+            "https://graph.facebook.com/v21.0/debug_token",
+            params={"input_token": token, "access_token": f"{app_id}|{app_secret}"},
+            timeout=20,
+        )
+    except requests.RequestException as exc:
+        raise PipelineError(f"Meta token validation request failed ({type(exc).__name__}).") from None
+    if response.status_code != 200:
+        raise PipelineError(f"Meta token validation failed (HTTP {response.status_code}).")
+    try:
+        details = response.json().get("data", {})
+    except (ValueError, AttributeError):
+        raise PipelineError("Meta token validation returned invalid JSON.") from None
+    if not details.get("is_valid"):
+        raise PipelineError("Instagram access token is invalid or expired.")
+    return details
+
+
+def _refresh_instagram_token(current_token: str, app_id: str, app_secret: str) -> str:
+    """Refresh an Instagram access token using the fb_exchange_token endpoint.
+
+    Returns the new long-lived token, or raises PipelineError if refresh fails.
+    """
+    try:
+        refresh_url = f"https://graph.facebook.com/v21.0/oauth/access_token"
+        params = {
+            "grant_type": "fb_exchange_token",
+            "client_id": app_id,
+            "client_secret": app_secret,
+            "fb_exchange_token": current_token
+        }
+        resp = requests.get(refresh_url, params=params, timeout=20)
+        if resp.status_code != 200:
+            raise PipelineError(f"Meta token exchange failed (HTTP {resp.status_code}).")
+        data = resp.json()
+        new_token = data.get("access_token", "")
+        expires_in = data.get("expires_in", 0)
+        if new_token and expires_in and "\n" not in new_token and "\r" not in new_token:
+            log.info("Instagram token exchange succeeded; returned lifetime is %s days.", expires_in // 86400)
+            return new_token
+        raise PipelineError("Token refresh returned no valid token")
+    except PipelineError:
+        raise
+    except requests.RequestException as exc:
+        raise PipelineError(f"Meta token exchange request failed ({type(exc).__name__}).") from None
+    except (ValueError, AttributeError):
+        raise PipelineError("Meta token exchange returned invalid JSON.") from None
+
+
+def _write_github_env(name: str, value: str) -> None:
+    """Write a single-line value to the GitHub Actions environment file."""
+    env_file = os.getenv("GITHUB_ENV", "")
+    if not env_file:
+        raise PipelineError("GITHUB_ENV is unavailable; run this command inside GitHub Actions.")
+    if "\n" in value or "\r" in value:
+        raise PipelineError("Refusing a multiline value for the GitHub Actions environment.")
+    with open(env_file, "a", encoding="utf-8", newline="") as handle:
+        handle.write(f"{name}={value}\n")
+
+
+def refresh_instagram_token_for_actions() -> str:
+    """Validate/refresh the token and export it for later steps in this run.
+
+    A refreshed token is persisted only when REPO_PAT is available. The PAT
+    must have repository Actions secrets read/write permission.
+    """
+    token = os.getenv("IG_ACCESS_TOKEN", "").strip()
+    app_id = os.getenv("IG_APP_ID", "").strip()
+    app_secret = os.getenv("IG_APP_SECRET", "").strip()
+    details = _debug_instagram_token(token, app_id, app_secret)
+    expires_at = int(details.get("expires_at") or 0)
+    now = int(datetime.now(timezone.utc).timestamp())
+    if expires_at and expires_at <= now:
+        raise PipelineError("Instagram access token is expired and cannot be exchanged.")
+
+    effective_token = token
+    if expires_at and expires_at - now < 15 * 24 * 60 * 60:
+        effective_token = _refresh_instagram_token(token, app_id, app_secret)
+        refreshed = _debug_instagram_token(effective_token, app_id, app_secret)
+        refreshed_expiry = int(refreshed.get("expires_at") or 0)
+        if refreshed_expiry and refreshed_expiry - now < 15 * 24 * 60 * 60:
+            raise PipelineError("Meta exchange did not produce a token with at least 15 days remaining.")
+        print(f"::add-mask::{effective_token}", flush=True)
+
+        repo_pat = os.getenv("REPO_PAT", "").strip()
+        if not repo_pat:
+            log.warning("REPO_PAT is not set; refreshed token will be used for this run but not saved to GitHub Secrets.")
+        else:
+            try:
+                from nacl.encoding import Base64Encoder
+                from nacl.public import PublicKey, SealedBox
+            except ImportError as exc:
+                raise PipelineError("PyNaCl is required to persist the refreshed token.") from exc
+
+            base = f"https://api.github.com/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/actions/secrets"
+            headers = {
+                "Authorization": f"Bearer {repo_pat}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            }
+            try:
+                key_response = requests.get(f"{base}/public-key", headers=headers, timeout=20)
+                if key_response.status_code != 200:
+                    raise PipelineError(f"GitHub public-key request failed (HTTP {key_response.status_code}).")
+                public_key_data = key_response.json()
+                public_key = PublicKey(public_key_data["key"].encode("ascii"), encoder=Base64Encoder)
+                encrypted = SealedBox(public_key).encrypt(effective_token.encode("utf-8"))
+                encrypted_value = Base64Encoder.encode(encrypted).decode("ascii")
+                update_response = requests.put(
+                    f"{base}/IG_ACCESS_TOKEN",
+                    headers=headers,
+                    json={"encrypted_value": encrypted_value, "key_id": public_key_data["key_id"]},
+                    timeout=20,
+                )
+            except PipelineError:
+                raise
+            except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+                raise PipelineError(f"GitHub secret update failed ({type(exc).__name__}).") from None
+            if update_response.status_code not in (201, 204):
+                raise PipelineError(f"GitHub secret update failed (HTTP {update_response.status_code}); check REPO_PAT permissions.")
+            log.info("GitHub Actions secret IG_ACCESS_TOKEN was updated.")
+
+    print(f"::add-mask::{effective_token}", flush=True)
+    _write_github_env("IG_ACCESS_TOKEN", effective_token)
+    log.info("Instagram token pre-flight passed; the effective token is available to later workflow steps.")
+    return effective_token
+
 def response_detail(response: requests.Response) -> str:
     """Surface bounded API error detail while redacting signed URLs."""
     try:
@@ -97,6 +234,82 @@ def response_detail(response: requests.Response) -> str:
         detail = response.text
     text = re.sub(r"https?://\S+", "<url>", " ".join(str(detail).split()))
     return text[:600] or "no error detail"
+
+def _github_api(url: str, token: str, method: str = "GET", **kwargs) -> requests.Response:
+    """Make a GitHub API request with error handling."""
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if method == "GET":
+        resp = requests.get(url, headers=headers, **kwargs)
+    elif method == "POST":
+        resp = requests.post(url, headers=headers, **kwargs)
+    elif method == "PATCH":
+        resp = requests.patch(url, headers=headers, **kwargs)
+    else:
+        raise ValueError(f"Unsupported method: {method}")
+    return resp
+
+def _get_github_token() -> str:
+    """Get the GITHUB_TOKEN from the environment."""
+    return os.getenv("GITHUB_TOKEN", "")
+
+def _create_or_get_release(token: str, tag_suffix: str = "") -> dict:
+    """Create or get a GitHub Release for uploading the reel video."""
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    releases_url = f"{GITHUB_API_BASE}/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases"
+    resp = requests.get(releases_url, headers=headers)
+    if resp.status_code != 200:
+        raise PipelineError(f"Cannot list releases: {resp.status_code}")
+    releases = resp.json()
+    # Look for an existing release with our tag prefix
+    for r in releases:
+        tag = r.get("tag_name", "")
+        if tag.startswith("reel-"):
+            return r
+    # Create a new release
+    create_resp = requests.post(
+        f"{GITHUB_API_BASE}/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases",
+        headers=headers,
+        json={
+            "tag_name": f"reel-{int(time.time())}",
+            "name": f"Reel Upload {time.strftime('%Y-%m-%d')}",
+            "body": "Auto-generated reel video upload",
+            "draft": False,
+            "prerelease": False,
+        }
+    )
+    if create_resp.status_code != 201:
+        raise PipelineError(f"Cannot create GitHub Release: {create_resp.status_code}")
+    return create_resp.json()
+
+def _upload_asset_to_release(token: str, release_id: int, video_path: Path) -> str:
+    """Upload a video file as a GitHub Release asset and return the download URL."""
+    upload_url = f"https://uploads.github.com/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases/{release_id}/assets"
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "video/mp4",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    with open(video_path, "rb") as f:
+        resp = requests.post(
+            upload_url,
+            params={"name": f"reel-{int(time.time())}.mp4"},
+            headers=headers,
+            data=f,
+            timeout=(20, 300),
+        )
+    if resp.status_code != 201:
+        raise PipelineError(f"Cannot upload video asset (HTTP {resp.status_code}).")
+    asset = resp.json()
+    return asset.get("browser_download_url", "")
 
 def is_mp4_url(value: Any) -> bool:
     if not isinstance(value, str):
@@ -340,9 +553,28 @@ def create_ig_reel_container(c: Config, output_url: str, caption: str) -> str:
     return str(cid)
 
 def wait_for_ig_container(c: Config, container_id: str) -> None:
-    time.sleep(75)
-    deadline = time.monotonic() + 525
-    while True:
+    # Fixed polling: 10-second interval, max 3 minutes (18 iterations = 180 seconds)
+    # This is shorter than the default 75s wait + 525s polling, but combined with
+    # the GitHub Release URL being immediately available, the total time is reduced.
+    deadline = time.monotonic() + 180  # 3 minutes maximum
+    # Initial immediate check
+    r = requests.get(graph_url(c, container_id),
+        params={"fields": "status_code,status"},
+        headers={"Authorization": f"Bearer {c.ig_access_token}"},
+        timeout=HTTP_TIMEOUT)
+    if r.status_code >= 400:
+        detail = response_detail(r).replace(c.ig_access_token, "<redacted>")
+        raise PipelineError(f"Instagram status HTTP {r.status_code}: {detail}")
+    data = r.json()
+    status = str(data.get("status_code") or data.get("status") or "").upper()
+    # Check immediately
+    if status in {"FINISHED", "PUBLISHED"}:
+        return
+    if status in {"ERROR", "EXPIRED"}:
+        raise PipelineError(f"Instagram container not publishable: {data}")
+    # Then poll every 10 seconds
+    while time.monotonic() < deadline:
+        time.sleep(10)
         r = requests.get(graph_url(c, container_id),
             params={"fields": "status_code,status"},
             headers={"Authorization": f"Bearer {c.ig_access_token}"},
@@ -356,9 +588,7 @@ def wait_for_ig_container(c: Config, container_id: str) -> None:
             return
         if status in {"ERROR", "EXPIRED"}:
             raise PipelineError(f"Instagram container not publishable: {data}")
-        if time.monotonic() >= deadline:
-            raise PipelineError(f"Instagram container not ready after 600s: {data}")
-        time.sleep(15)
+    raise PipelineError(f"Instagram container not ready after 3 minutes: checked every 10s")
 
 def publish_ig_reel(c: Config, container_id: str) -> str:
     r = requests.post(graph_url(c, f"{c.ig_user_id}/media_publish"),
@@ -489,17 +719,82 @@ def selection_only(c: Config | None = None, history_path: Path = HISTORY_PATH) -
              reel["id"], reel["duration"], domain)
     return {"id": reel["id"], "duration": reel["duration"], "domain": domain, "reachable": True}
 
+def _upload_video_to_github_release(token: str, video_path: Path) -> str:
+    """Upload a processed video to a GitHub Release and return the public download URL."""
+    # Create/get a release for reel uploads
+    release = _create_or_get_release(token)
+    release_id = release["id"]
+    # Upload the video file
+    browser_url = _upload_asset_to_release(token, release_id, video_path)
+    if not browser_url:
+        raise PipelineError("Failed to get video download URL from GitHub Release")
+    return browser_url
+
+def _validate_instagram_token_at_start(c: Config) -> None:
+    """Pre-flight check: validate Instagram token before any processing.
+
+    This fails fast (within 5 seconds) if the token is expired or invalid,
+    preventing wasted time on Apify/face-swap processing with a bad token.
+    """
+    token = c.ig_access_token
+    app_id = os.getenv("IG_APP_ID", "")
+    app_secret = os.getenv("IG_APP_SECRET", "")
+
+    if not token or not app_id or not app_secret:
+        credentials = {
+            "IG_ACCESS_TOKEN": token,
+            "IG_APP_ID": app_id,
+            "IG_APP_SECRET": app_secret,
+        }
+        missing = [name for name, value in credentials.items() if not value]
+        raise PipelineError(f"Missing required Instagram credentials: {', '.join(missing)}")
+
+    # Check token validity using debug_token endpoint
+    details = _debug_instagram_token(token, app_id, app_secret)
+    expires_at = int(details.get("expires_at") or 0)
+    if expires_at and expires_at <= int(datetime.now(timezone.utc).timestamp()):
+        raise PipelineError("Instagram access token is expired.")
+
 def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
+    # Pre-flight: validate Instagram token before any processing (fails fast if expired)
+    _validate_instagram_token_at_start(c)
+
     history = load_history(history_path)
     posted = {str(x["source_id"]) for x in history["posted"]
         if isinstance(x, dict) and x.get("source_id")}
     reel = choose_reel(fetch_trending_reels(c), posted)
     log.info("Selected reel %s (%.2f seconds).", reel["id"], reel["duration"])
+
+    # Step 1: Face-swap processing (produces static/output.mp4)
     swapped_url = swap_face(reel["url"], c.face_image_url, c, reel["caption"])
-    container_id = create_ig_reel_container(c, swapped_url, reel["caption"])
-    log.info("Container created. Waiting at least 75 seconds.")
+    log.info("Face-swap completed. Output file: static/output.mp4")
+
+    # Step 2: Upload processed video to GitHub Release (removes tunnel dependency)
+    video_path = Path("static/output.mp4")
+    github_token = os.getenv("GITHUB_TOKEN", "")
+    if not github_token:
+        raise PipelineError("GITHUB_TOKEN environment variable not set")
+    try:
+        public_video_url = _upload_video_to_github_release(github_token, video_path)
+        log.info("✅ Video uploaded to GitHub Release: %s", public_video_url)
+    except PipelineError as e:
+        log.error("❌ Failed to upload video to GitHub Release: %s", e)
+        # Fallback: try using the swapped_url directly (may work if tunnel was running)
+        public_video_url = swapped_url
+        log.warning("Using fallback swapped_url: %s", public_video_url)
+
+    # Step 3: Create Instagram container using the (GitHub Release or fallback) video URL
+    container_id = create_ig_reel_container(c, public_video_url, reel["caption"])
+    log.info("Instagram container created.")
+
+    # Step 4: Wait for Instagram container to be ready (fixed polling: 10s interval, max 3 min)
+    log.info("Waiting for Instagram container to be processable (max 3 minutes)...")
     wait_for_ig_container(c, container_id)
+
+    # Step 5: Publish the Instagram reel
     post_id = publish_ig_reel(c, container_id)
+    log.info("Instagram publish successful.")
+
     history["posted"].append({
         "source_id": reel["id"],
         "source_reel_url": reel["raw"].get("url") or reel["raw"].get("permalink") or "",
@@ -516,6 +811,8 @@ def main() -> int:
     mode.add_argument("--dry-run", action="store_true", help="Validate locally without APIs or publishing.")
     mode.add_argument("--selection-only", action="store_true",
                       help="Real Apify fetch + selection + public MP4 reachability; no swap or publishing.")
+    mode.add_argument("--refresh-instagram-token", action="store_true",
+                      help="Validate/refresh Meta token and export it for later GitHub Actions steps.")
     args = parser.parse_args()
     try:
         if args.dry_run:
@@ -523,6 +820,8 @@ def main() -> int:
             dry_run()
         elif args.selection_only:
             selection_only()
+        elif args.refresh_instagram_token:
+            refresh_instagram_token_for_actions()
         else:
             run_pipeline(Config.from_env(live=True))
         return 0

@@ -37,12 +37,6 @@ jobs:
         with:
           persist-credentials: true
 
-      - name: Validate dispatch mode
-        if: github.event_name == 'workflow_dispatch' && inputs.dry_run && inputs.selection_only
-        run: |
-          echo "::error::dry_run and selection_only are mutually exclusive; uncheck dry_run for selection-only."
-          exit 1
-
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
@@ -54,6 +48,16 @@ jobs:
 
       - name: Install pipeline dependencies
         run: python -m pip install -r requirements.txt
+
+      - name: Pre-flight Instagram token validation & auto-refresh
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only)
+        env:
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_APP_ID: ${{ secrets.IG_APP_ID }}
+          IG_APP_SECRET: ${{ secrets.IG_APP_SECRET }}
+          REPO_PAT: ${{ secrets.REPO_PAT }}
+        run: python main.py --refresh-instagram-token
+
 
       - name: Validate live-pipeline secrets before spending runner time
         if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only)
@@ -70,7 +74,7 @@ jobs:
           if missing:
               print("Missing GitHub Actions secrets: " + ", ".join(missing))
               sys.exit(1)
-          print("Required live-pipeline secrets are present.")
+          print("Required live-pipeline secrets are present; Meta token pre-flight passed.")
           PY
 
       - name: Validate selection-only secret before spending runner time
@@ -118,10 +122,8 @@ jobs:
         run: |
           key="$(python -c 'import secrets; print(secrets.token_urlsafe(36))')"
           echo "::add-mask::$key"
-          export REEL_API_KEY="$key"
-          export SWAP_API_KEY="$key"
-          printf 'REEL_API_KEY=%s\nSWAP_API_KEY=%s\n' "$key" "$key" >> "$GITHUB_ENV"
-          nohup python -m uvicorn server:app --host 127.0.0.1 --port 8000 \
+          printf 'SWAP_API_KEY=%s\nSWAP_PROVIDER=local\nSWAP_API_URL=http://127.0.0.1:8000/swap\nSWAP_PUBLIC_BASE_URL=https://github.com/pateldev914-sudo/ai-reel-bot/releases/latest/download\n' "$key" >> "$GITHUB_ENV"
+          REEL_API_KEY="$key" SWAP_API_KEY="$key" nohup python -m uvicorn server:app --host 127.0.0.1 --port 8000 \
             > "$RUNNER_TEMP/reel-api.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/reel-api.pid"
           for i in $(seq 1 60); do
@@ -134,53 +136,7 @@ jobs:
           cat "$RUNNER_TEMP/reel-api.log"
           exit 1
 
-      - name: Start temporary public media tunnel
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only)
-        shell: bash
-        run: |
-          # localhost.run offers temporary HTTPS tunnels over SSH with no paid API.
-          # Pin the ED25519 key fingerprint published by localhost.run's security docs.
-          expected_fingerprint='SHA256:pG6qrBxubYfWa1Zadu/V0NUgjEDiBds/7e2xzte/QNM'
-          known_hosts="$RUNNER_TEMP/localhostrun_known_hosts"
-          : > "$known_hosts"
-          while IFS= read -r key_line; do
-            # ssh-keyscan emits host, key type, and base64 key. Hash the key blob directly.
-            read -r key_host key_type key_data _ <<< "$key_line"
-            [ "$key_type" = "ssh-ed25519" ] || continue
-            actual_fingerprint=$(python -c 'import base64,hashlib,sys; print("SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(sys.argv[1])).digest()).decode().rstrip("="))' "$key_data")
-            if [ "$actual_fingerprint" = "$expected_fingerprint" ]; then
-              printf '%s\n' "$key_line" >> "$known_hosts"
-            fi
-          done < <(ssh-keyscan -T 10 -t ed25519 localhost.run 2>/dev/null)
-          if [ ! -s "$known_hosts" ]; then
-            echo "Could not verify localhost.run ED25519 host key against its published fingerprint."
-            exit 1
-          fi
-          nohup ssh -o BatchMode=yes -o UserKnownHostsFile="$known_hosts" \
-            -o StrictHostKeyChecking=yes \
-            -o ServerAliveInterval=60 -o ServerAliveCountMax=3 \
-            -o ExitOnForwardFailure=yes -T -R 80:127.0.0.1:8000 \
-            nokey@localhost.run > "$RUNNER_TEMP/localhostrun.log" 2>&1 &
-          echo $! > "$RUNNER_TEMP/localhostrun.pid"
-          for i in $(seq 1 90); do
-            TUNNEL_URL=$(grep -Eo 'https://[[:alnum:].-]+' "$RUNNER_TEMP/localhostrun.log" | head -n 1 || true)
-            if [[ "$TUNNEL_URL" =~ ^https://[[:alnum:]-]+\.(lhr\.life|localhost\.run)$ ]]; then
-              echo "SWAP_PUBLIC_BASE_URL=$TUNNEL_URL" >> "$GITHUB_ENV"
-              echo "SWAP_API_URL=http://127.0.0.1:8000/swap" >> "$GITHUB_ENV"
-              echo "SWAP_PROVIDER=local" >> "$GITHUB_ENV"
-              echo "Temporary media URL is ready."
-              exit 0
-            fi
-            if ! kill -0 "$(cat "$RUNNER_TEMP/localhostrun.pid")" 2>/dev/null; then
-              cat "$RUNNER_TEMP/localhostrun.log"
-              exit 1
-            fi
-            sleep 2
-          done
-          cat "$RUNNER_TEMP/localhostrun.log"
-          exit 1
-
-      - name: Run scheduled or requested live pipeline
+      - name: Run live pipeline (Apify, face-swap, and Instagram)
         if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only)
         env:
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
@@ -190,8 +146,10 @@ jobs:
           APIFY_RESULT_LIMIT: ${{ vars.APIFY_RESULT_LIMIT || '5' }}
           FACE_IMAGE_URL: ${{ secrets.FACE_IMAGE_URL }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
-          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_APP_ID: ${{ secrets.IG_APP_ID }}
+          IG_APP_SECRET: ${{ secrets.IG_APP_SECRET }}
           IG_GRAPH_API_VERSION: "v27.0"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python main.py
 
       - name: Show local service logs on failure
