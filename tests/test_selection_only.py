@@ -69,6 +69,33 @@ class SelectionOnlyTests(unittest.TestCase):
             publish.assert_not_called()
 
 
+class InstagramTokenNormalizationTests(unittest.TestCase):
+    def test_config_removes_all_token_whitespace(self):
+        token = "EAAfirst\n wrapped\tpart "
+        with (
+            patch.dict("os.environ", {"IG_ACCESS_TOKEN": token}, clear=True),
+            patch.object(main, "load_dotenv"),
+        ):
+            config = main.Config.from_env(live=False)
+        self.assertEqual(config.ig_access_token, "EAAfirstwrappedpart")
+
+    def test_actions_refresh_uses_normalized_token(self):
+        token = "EAAfirst\n wrapped\tpart "
+        with (
+            patch.dict("os.environ", {
+                "IG_ACCESS_TOKEN": token,
+                "IG_APP_ID": "123456",
+                "IG_APP_SECRET": "secret",
+            }, clear=True),
+            patch.object(main, "_detect_and_validate_token", return_value="facebook") as detect,
+            patch.object(main, "_validate_facebook_token", return_value={"is_valid": True}),
+            patch.object(main, "_write_github_env"),
+        ):
+            refreshed = main.refresh_instagram_token_for_actions()
+        self.assertEqual(refreshed, "EAAfirstwrappedpart")
+        detect.assert_called_once_with("EAAfirstwrappedpart", "123456", "secret")
+
+
 class ApifyInputTests(unittest.TestCase):
     def test_reel_mode_uses_hashtag_search(self):
         payload = main.apify_input(dataclasses.replace(make_config(), search_mode="reel"))

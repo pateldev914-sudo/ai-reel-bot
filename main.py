@@ -64,7 +64,7 @@ class Config:
             swap_input_json=os.getenv("SWAP_INPUT_JSON", "").strip(),
             face_image_url=os.getenv("FACE_IMAGE_URL", "").strip(),
             ig_user_id=os.getenv("IG_USER_ID", "").strip(),
-            ig_access_token=os.getenv("IG_ACCESS_TOKEN", "").strip(),
+            ig_access_token=_normalize_access_token(os.getenv("IG_ACCESS_TOKEN", "")),
             graph_version=_graph_version(),
         )
         if c.search_mode not in {"reel", "hashtag"}:
@@ -129,6 +129,10 @@ def _graph_version() -> str:
     return version if re.fullmatch(r"v\d+\.0", version) else GRAPH_VERSION_DEFAULT
 
 
+def _normalize_access_token(value: str) -> str:
+    return "".join(value.split())
+
+
 def _diagnostic_result(response: requests.Response) -> str:
     """Return a diagnostic status with no token, app secret, or response body."""
     try:
@@ -163,7 +167,7 @@ def _run_facebook_token_diagnostics(token: str, app_id: str, app_secret: str) ->
         "IG_APP_SECRET length=%d raw_boundary_whitespace=%s",
         len(token), token_family,
         bool(raw_token and raw_token != raw_token.strip()),
-        any(char.isspace() for char in token),
+        any(char.isspace() for char in raw_token),
         not token.isascii(),
         len(app_id), app_id_mask, app_id.isdigit(),
         bool(raw_app_id and raw_app_id != raw_app_id.strip()),
@@ -404,7 +408,7 @@ def refresh_instagram_token_for_actions() -> str:
     A refreshed token is persisted only when REPO_PAT is available. The PAT
     must have repository Actions secrets read/write permission.
     """
-    token = os.getenv("IG_ACCESS_TOKEN", "").strip()
+    token = _normalize_access_token(os.getenv("IG_ACCESS_TOKEN", ""))
     app_id = os.getenv("IG_APP_ID", "").strip()
     app_secret = os.getenv("IG_APP_SECRET", "").strip()
     now = int(datetime.now(timezone.utc).timestamp())
