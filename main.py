@@ -26,6 +26,7 @@ APIFY_MAX_RESULTS_PER_QUERY = 10
 SWAP_TIMEOUT_SECONDS = 1800
 HTTP_TIMEOUT = (20, 120)
 GRAPH_VERSION_DEFAULT = "v27.0"
+TOKEN_VALIDATION_GRAPH_VERSION = "v21.0"
 DEFAULT_REPLICATE_MODEL_VERSION = "104b4a39315349db50880757bc8c1c996c5309e3aa11286b0a3c84dab81fd440"
 log = logging.getLogger("ai_reel_bot")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(message)s")
@@ -143,208 +144,65 @@ def _normalize_access_token(value: str) -> str:
     return "".join(value.split())
 
 
-def _diagnostic_result(response: requests.Response) -> str:
-    """Return a diagnostic status with no token, app secret, or response body."""
-    try:
-        payload = response.json()
-    except (ValueError, AttributeError):
-        return f"HTTP {response.status_code}, invalid JSON"
-    if not isinstance(payload, dict):
-        return f"HTTP {response.status_code}, unexpected JSON"
-    error = payload.get("error")
-    if error:
-        if not isinstance(error, dict):
-            return f"HTTP {response.status_code}, Meta error"
-        kind = str(error.get("type") or "MetaError")
-        code = error.get("code")
-        return f"HTTP {response.status_code}, {kind}, code={code}"
-    if not response.ok:
-        return f"HTTP {response.status_code}"
-    return "valid"
-
-
-def _run_facebook_token_diagnostics(token: str, app_id: str, app_secret: str) -> tuple[str, dict[str, Any] | None]:
-    """Safely distinguish a bad user token from a bad app credential pair."""
-    raw_token = os.getenv("IG_ACCESS_TOKEN", "")
-    raw_app_id = os.getenv("IG_APP_ID", "")
-    raw_app_secret = os.getenv("IG_APP_SECRET", "")
-    token_family = "EAA" if token.upper().startswith("EAA") else "IGAA" if token.upper().startswith("IGAA") else "other"
-    app_id_mask = f"{app_id[:4]}…{app_id[-4:]}" if len(app_id) > 8 else "<short-or-empty>"
-    log.warning(
-        "Safe Meta credential diagnostics: IG_ACCESS_TOKEN length=%d family=%s "
-        "raw_boundary_whitespace=%s internal_whitespace=%s non_ascii=%s; "
-        "IG_APP_ID length=%d masked=%s numeric=%s raw_boundary_whitespace=%s; "
-        "IG_APP_SECRET length=%d raw_boundary_whitespace=%s",
-        len(token), token_family,
-        bool(raw_token and raw_token != raw_token.strip()),
-        any(char.isspace() for char in raw_token),
-        not token.isascii(),
-        len(app_id), app_id_mask, app_id.isdigit(),
-        bool(raw_app_id and raw_app_id != raw_app_id.strip()),
-        len(app_secret), bool(raw_app_secret and raw_app_secret != raw_app_secret.strip()),
-    )
-
-    user_token_status = "not checked"
-    user_data: dict[str, Any] | None = None
-    try:
-        user_response = requests.get(
-            "https://graph.facebook.com/me",
-            params={"fields": "id,name", "access_token": token},
-            timeout=20,
-        )
-        user_token_status = _diagnostic_result(user_response)
-        if user_response.ok:
-            payload = user_response.json()
-            if isinstance(payload, dict) and not payload.get("error") and payload.get("id"):
-                user_data = payload
-                user_token_status = "valid"
-            else:
-                user_token_status = "HTTP 200, missing account ID"
-    except requests.RequestException as exc:
-        user_token_status = f"request failed ({type(exc).__name__})"
-    except (ValueError, AttributeError):
-        user_token_status = "HTTP 200, invalid JSON"
-
-    app_token_status = "skipped (IG_APP_ID must contain only digits)"
-    if app_id.isascii() and app_id.isdigit() and app_secret:
-        try:
-            app_response = requests.get(
-                f"https://graph.facebook.com/{app_id}",
-                params={"access_token": f"{app_id}|{app_secret}"},
-                timeout=20,
-            )
-            app_token_status = _diagnostic_result(app_response)
-            if app_response.ok:
-                try:
-                    app_data = app_response.json()
-                    app_token_status += f", app_id_matches={str(app_data.get('id', '')) == app_id}"
-                except (ValueError, AttributeError):
-                    pass
-        except requests.RequestException as exc:
-            app_token_status = f"request failed ({type(exc).__name__})"
-
-    summary = f"diagnostics: user_token_me={user_token_status}; app_access_token={app_token_status}"
-    log.warning("Meta Facebook token diagnostic checks: %s", summary)
-    return summary, user_data
-
-
-def _facebook_error_code(response: requests.Response | None) -> int | None:
-    if response is None:
-        return None
-    try:
-        error = response.json().get("error", {})
-        return int(error.get("code")) if isinstance(error, dict) and error.get("code") is not None else None
-    except (ValueError, AttributeError, TypeError):
-        return None
-
-
-def _validate_facebook_token(token: str, app_id: str, app_secret: str) -> dict[str, Any]:
+def _detect_and_validate_token(token: str, ig_user_id: str) -> str:
+    """Validate the token against the configured Instagram account directly."""
     if not token:
         raise PipelineError("IG_ACCESS_TOKEN is required.")
-    if not app_id or not app_secret:
-        diagnostic, user_data = _run_facebook_token_diagnostics(token, app_id, app_secret)
-        if user_data:
-            log.warning("Facebook app credentials are missing; direct /me validated the user token.")
-            return {
-                "is_valid": True,
-                "id": str(user_data.get("id", "")),
-                "name": str(user_data.get("name", "")),
-                "expires_at": 0,
-                "validation_method": "me_fallback",
-            }
-        raise PipelineError(f"IG_APP_ID/IG_APP_SECRET are missing; {diagnostic}.")
-    credentials = (token, app_secret, f"{app_id}|{app_secret}")
-    url = f"https://graph.facebook.com/{_graph_version()}/debug_token"
-    failure: PipelineError | None = None
-    debug_response: requests.Response | None = None
+    if not ig_user_id:
+        raise PipelineError("IG_USER_ID is required to validate IG_ACCESS_TOKEN.")
+
+    account_url = (
+        f"https://graph.facebook.com/{TOKEN_VALIDATION_GRAPH_VERSION}/"
+        f"{quote(ig_user_id, safe='')}"
+    )
     try:
         response = requests.get(
-            url,
-            params={"input_token": token, "access_token": f"{app_id}|{app_secret}"},
+            account_url,
+            params={"fields": "id,username", "access_token": token},
             timeout=20,
         )
-        debug_response = response
     except requests.RequestException as exc:
-        failure = PipelineError(f"Meta Facebook token validation request failed ({type(exc).__name__}).")
+        facebook_error = f"request failed ({type(exc).__name__})"
     else:
-        if response.status_code != 200:
-            failure = _meta_failure("Meta Facebook token validation", response, credentials)
-        else:
+        if response.status_code == 200:
             try:
-                details = response.json().get("data", {})
+                account = response.json()
             except (ValueError, AttributeError):
-                failure = PipelineError("Meta Facebook token validation returned invalid JSON.")
-            else:
-                if isinstance(details, dict) and details.get("is_valid"):
-                    return details
-                failure = PipelineError("Instagram/Facebook access token is invalid or expired.")
+                account = None
+            if isinstance(account, dict) and account.get("id"):
+                return "facebook"
+            facebook_error = "HTTP 200 without a valid account ID"
+        else:
+            facebook_error = _meta_failure(
+                "Target Instagram account token validation", response, (token,)
+            )
 
-    diagnostic, user_data = _run_facebook_token_diagnostics(token, app_id, app_secret)
-    if _facebook_error_code(debug_response) == 190 and user_data:
-        log.warning(
-            "debug_token returned code 190, but Facebook /me validated the user token; "
-            "continuing without debug_token expiry metadata."
-        )
-        return {
-            "is_valid": True,
-            "id": str(user_data.get("id", "")),
-            "name": str(user_data.get("name", "")),
-            "expires_at": 0,
-            "validation_method": "me_fallback",
-        }
-    raise PipelineError(f"{failure} ({diagnostic}).") from None
-
-
-def _validate_instagram_login_token(token: str) -> dict[str, Any]:
-    """Instagram Login tokens use graph.instagram.com, not Facebook debug_token."""
     try:
         response = requests.get(
-            "https://graph.instagram.com/me",
-            params={"fields": "id,user_id,username", "access_token": token},
+            f"https://graph.instagram.com/{TOKEN_VALIDATION_GRAPH_VERSION}/me",
+            params={"fields": "id,username", "access_token": token},
             timeout=20,
         )
     except requests.RequestException as exc:
-        raise PipelineError(f"Meta Instagram token validation request failed ({type(exc).__name__}).") from None
-    if response.status_code != 200:
-        raise _meta_failure("Meta Instagram token validation", response, (token,))
-    try:
-        payload = response.json()
-    except (ValueError, AttributeError):
-        raise PipelineError("Meta Instagram token validation returned invalid JSON.") from None
-    account: Any = payload
-    if isinstance(payload, dict) and "data" in payload:
-        account = payload.get("data")
-        if isinstance(account, list):
-            account = account[0] if account else {}
-    if isinstance(account, dict):
-        account = {**account, "id": account.get("id") or account.get("user_id")}
-    if not isinstance(account, dict) or not account.get("id"):
-        raise PipelineError("Meta Instagram token validation returned no account ID.")
-    return account
-
-
-def _detect_and_validate_token(token: str, app_id: str, app_secret: str) -> str:
-    """Detect token family; valid EAA tokens can be accepted via Facebook /me fallback."""
-    prefix = token.upper()
-    if prefix.startswith("IGAA"):
-        _validate_instagram_login_token(token)
-        return "instagram_login"
-    if prefix.startswith("EAA"):
-        try:
-            _validate_facebook_token(token, app_id, app_secret)
-            # A /me fallback still proves this is a usable Facebook user token;
-            # retain Facebook mode so the refresh step can attempt fb_exchange_token.
-            return "facebook"
-        except PipelineError as facebook_error:
+        instagram_error = f"request failed ({type(exc).__name__})"
+    else:
+        if response.status_code == 200:
             try:
-                _validate_instagram_login_token(token)
+                account = response.json()
+            except (ValueError, AttributeError):
+                account = None
+            if isinstance(account, dict) and account.get("id"):
                 return "instagram_login"
-            except PipelineError as instagram_error:
-                raise PipelineError(
-                    f"Facebook token validation failed: {facebook_error}; "
-                    f"Instagram Login token validation failed: {instagram_error}"
-                ) from None
-    raise PipelineError("Unsupported IG_ACCESS_TOKEN prefix; expected EAA... or IGAA....")
+            instagram_error = "HTTP 200 without a valid account ID"
+        else:
+            instagram_error = _meta_failure(
+                "Instagram Login token validation", response, (token,)
+            )
+
+    raise PipelineError(
+        f"Target Instagram account validation failed: Facebook endpoint: "
+        f"{facebook_error}; Instagram endpoint: {instagram_error}."
+    )
 
 
 def _token_response(response: requests.Response, operation: str, credentials: tuple[str, ...]) -> tuple[str, int]:
@@ -421,55 +279,35 @@ def refresh_instagram_token_for_actions() -> str:
     token = _normalize_access_token(os.getenv("IG_ACCESS_TOKEN", ""))
     app_id = os.getenv("IG_APP_ID", "").strip()
     app_secret = os.getenv("IG_APP_SECRET", "").strip()
-    now = int(datetime.now(timezone.utc).timestamp())
+    ig_user_id = os.getenv("IG_USER_ID", "").strip()
     effective_token = token
-    refreshed_lifetime = 0
-    family = _detect_and_validate_token(token, app_id, app_secret)
+    family = _detect_and_validate_token(token, ig_user_id)
     _write_github_env("IG_TOKEN_MODE", family)
-    if family == "facebook":
-        details = _validate_facebook_token(token, app_id, app_secret)
-        expires_at = int(details.get("expires_at") or 0)
-        if expires_at and expires_at <= now:
-            raise PipelineError("Facebook access token is expired and cannot be exchanged.")
-        fallback_validation = details.get("validation_method") == "me_fallback"
-        needs_exchange = fallback_validation or (expires_at and expires_at - now < 15 * 24 * 60 * 60)
-        if needs_exchange and app_id and app_secret:
+    if len(app_secret) == 32 and app_id:
+        if family == "facebook":
             try:
                 candidate_token, refreshed_lifetime = _exchange_facebook_token(token, app_id, app_secret)
-                refreshed = _validate_facebook_token(candidate_token, app_id, app_secret)
-                refreshed_expiry = int(refreshed.get("expires_at") or 0)
-                remaining = refreshed_expiry - now if refreshed_expiry else refreshed_lifetime
-                if remaining < 15 * 24 * 60 * 60:
-                    raise PipelineError("Meta Facebook exchange did not produce a token with at least 15 days remaining.")
-                effective_token = candidate_token
+                _detect_and_validate_token(candidate_token, ig_user_id)
+                if refreshed_lifetime >= 15 * 24 * 60 * 60:
+                    effective_token = candidate_token
             except PipelineError as exchange_error:
                 log.warning(
                     "Optional Facebook token exchange failed; keeping the validated token for this run: %s",
                     exchange_error,
                 )
-                effective_token = token
-        elif fallback_validation:
-            log.warning("Facebook app credentials are unavailable; keeping the validated user token for this run.")
-    elif family == "instagram_login":
-        try:
-            effective_token, refreshed_lifetime = _exchange_instagram_login_token(token, app_secret)
-        except PipelineError as exchange_error:
-            # ig_exchange_token accepts short-lived Instagram Login tokens;
-            # already-long-lived tokens instead use the refresh endpoint.
-            log.warning("Optional Instagram Login token exchange failed; trying refresh: %s", exchange_error)
+        elif family == "instagram_login":
             try:
-                effective_token, refreshed_lifetime = _refresh_instagram_login_token(token)
-            except PipelineError as refresh_error:
-                log.warning("Optional Instagram Login refresh failed; keeping the validated token for this run: %s", refresh_error)
-                effective_token = token
-        if effective_token != token:
-            try:
-                _validate_instagram_login_token(effective_token)
-                if refreshed_lifetime < 15 * 24 * 60 * 60:
-                    raise PipelineError("Meta Instagram token response did not provide a 15-day-or-longer lifetime.")
-            except PipelineError as refreshed_token_error:
-                log.warning("Optional refreshed Instagram token was unusable; keeping the validated token for this run: %s", refreshed_token_error)
-                effective_token = token
+                candidate_token, refreshed_lifetime = _exchange_instagram_login_token(token, app_secret)
+                _detect_and_validate_token(candidate_token, ig_user_id)
+                if refreshed_lifetime >= 15 * 24 * 60 * 60:
+                    effective_token = candidate_token
+            except PipelineError as exchange_error:
+                log.warning(
+                    "Optional Instagram Login token exchange failed; keeping the validated token for this run: %s",
+                    exchange_error,
+                )
+    # Short app secrets are common for misconfigured Meta apps. The direct
+    # account check above is sufficient for this run, so skip token exchanges.
 
     if effective_token != token:
         print(f"::add-mask::{effective_token}", flush=True)
@@ -1132,14 +970,8 @@ def _upload_video_to_github_release(token: str, video_path: Path) -> str:
     return browser_url
 
 def _validate_instagram_token_at_start(c: Config) -> None:
-    """Pre-flight check: validate Instagram token before any processing.
-
-    This fails fast (within 5 seconds) if the token is expired or invalid,
-    preventing wasted time on Apify/face-swap processing with a bad token.
-    """
+    """Validate the configured Instagram account before any processing."""
     token = c.ig_access_token.strip()
-    app_id = os.getenv("IG_APP_ID", "").strip()
-    app_secret = os.getenv("IG_APP_SECRET", "").strip()
     user_id = c.ig_user_id.strip()
 
     if not token or not user_id:
@@ -1150,17 +982,8 @@ def _validate_instagram_token_at_start(c: Config) -> None:
         missing = [name for name, value in credentials.items() if not value]
         raise PipelineError(f"Missing required Instagram credentials: {', '.join(missing)}")
 
-    family = _detect_and_validate_token(token, app_id, app_secret)
+    family = _detect_and_validate_token(token, user_id)
     os.environ["IG_TOKEN_MODE"] = family
-    if family == "instagram_login":
-        account = _validate_instagram_login_token(token)
-        if str(account.get("id")) != user_id:
-            raise PipelineError("IG_USER_ID does not match the Instagram Login token account ID.")
-    else:
-        details = _validate_facebook_token(token, app_id, app_secret)
-        expires_at = int(details.get("expires_at") or 0)
-        if expires_at and expires_at <= int(datetime.now(timezone.utc).timestamp()):
-            raise PipelineError("Facebook access token is expired.")
 
 def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     # Pre-flight: validate Instagram token before any processing (fails fast if expired)

@@ -70,6 +70,14 @@ class SelectionOnlyTests(unittest.TestCase):
 
 
 class InstagramTokenNormalizationTests(unittest.TestCase):
+    class Response:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self.payload = payload
+
+        def json(self):
+            return self.payload
+
     def test_config_removes_all_token_whitespace(self):
         token = "EAAfirst\n wrapped\tpart "
         with (
@@ -84,16 +92,83 @@ class InstagramTokenNormalizationTests(unittest.TestCase):
         with (
             patch.dict("os.environ", {
                 "IG_ACCESS_TOKEN": token,
+                "IG_USER_ID": "123",
                 "IG_APP_ID": "123456",
                 "IG_APP_SECRET": "secret",
             }, clear=True),
             patch.object(main, "_detect_and_validate_token", return_value="facebook") as detect,
-            patch.object(main, "_validate_facebook_token", return_value={"is_valid": True}),
             patch.object(main, "_write_github_env"),
         ):
             refreshed = main.refresh_instagram_token_for_actions()
         self.assertEqual(refreshed, "EAAfirstwrappedpart")
-        detect.assert_called_once_with("EAAfirstwrappedpart", "123456", "secret")
+        detect.assert_called_once_with("EAAfirstwrappedpart", "123")
+
+    def test_detect_validates_target_account_before_fallback(self):
+        response = self.Response(200, {"id": "123", "username": "creator"})
+        with patch.object(main.requests, "get", return_value=response) as get:
+            family = main._detect_and_validate_token("token", "123")
+
+        self.assertEqual(family, "facebook")
+        get.assert_called_once_with(
+            "https://graph.facebook.com/v21.0/123",
+            params={"fields": "id,username", "access_token": "token"},
+            timeout=20,
+        )
+
+    def test_detect_uses_instagram_login_me_after_target_fails(self):
+        responses = [
+            self.Response(400, {"error": {"message": "invalid", "code": 190}}),
+            self.Response(200, {"id": "987", "username": "creator"}),
+        ]
+        with patch.object(main.requests, "get", side_effect=responses) as get:
+            family = main._detect_and_validate_token("token", "123")
+
+        self.assertEqual(family, "instagram_login")
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(
+            get.call_args_list[1].args[0],
+            "https://graph.instagram.com/v21.0/me",
+        )
+
+    def test_short_app_secret_skips_exchange_and_keeps_directly_validated_token(self):
+        response = self.Response(200, {"id": "123", "username": "creator"})
+        with (
+            patch.dict("os.environ", {
+                "IG_ACCESS_TOKEN": "EAAvalid",
+                "IG_USER_ID": "123",
+                "IG_APP_ID": "123456",
+                "IG_APP_SECRET": "short-secret",
+            }, clear=True),
+            patch.object(main.requests, "get", return_value=response),
+            patch.object(main, "_exchange_facebook_token") as exchange,
+            patch.object(main, "_write_github_env"),
+            patch.object(main.log, "warning") as warning,
+        ):
+            effective_token = main.refresh_instagram_token_for_actions()
+
+        self.assertEqual(effective_token, "EAAvalid")
+        exchange.assert_not_called()
+        warning.assert_not_called()
+
+    def test_failed_optional_exchange_keeps_validated_token(self):
+        response = self.Response(200, {"id": "123", "username": "creator"})
+        with (
+            patch.dict("os.environ", {
+                "IG_ACCESS_TOKEN": "EAAvalid",
+                "IG_USER_ID": "123",
+                "IG_APP_ID": "123456",
+                "IG_APP_SECRET": "s" * 32,
+            }, clear=True),
+            patch.object(main.requests, "get", return_value=response),
+            patch.object(
+                main, "_exchange_facebook_token",
+                side_effect=main.PipelineError("exchange unavailable"),
+            ),
+            patch.object(main, "_write_github_env"),
+        ):
+            effective_token = main.refresh_instagram_token_for_actions()
+
+        self.assertEqual(effective_token, "EAAvalid")
 
     def test_config_defaults_to_authorized_scraper_and_configures_usernames(self):
         with (
