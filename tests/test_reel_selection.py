@@ -60,7 +60,7 @@ class SelectionTests(unittest.TestCase):
     @patch.object(selector, "validate_public_mp4", return_value=True)
     def test_rejects_out_of_range_duration_and_carousel(self, _validate):
         base = {"is_video": True, "pk": "1", "video_url": "https://cdn.test/v.mp4"}
-        for bad_duration in (0.5, 46):
+        for bad_duration in (0.5, 91):
             with self.assertRaises(ValueError):
                 selector.choose_reel([{**base, "duration": bad_duration}], set())
         carousel = {"type": "carousel", "id": "c1",
@@ -72,6 +72,36 @@ class SelectionTests(unittest.TestCase):
     def test_duration_milliseconds(self, _validate):
         selected = selector.choose_reel([{"is_video": True, "pk": "42", "video_url": "https://cdn.test/v.mp4", "duration_ms": 15000}], set())
         self.assertEqual(selected["duration"], 15)
+
+    @patch.object(selector, "validate_public_mp4", return_value=True)
+    def test_accepts_90_seconds_and_display_url_mp4(self, _validate):
+        selected = selector.choose_reel([{
+            "type": "Video", "shortCode": "ninety", "duration": 90,
+            "displayUrl": "https://cdn.test/reel.mp4",
+        }], set())
+        self.assertEqual(selected["duration"], 90)
+        self.assertEqual(selected["url"], "https://cdn.test/reel.mp4")
+
+    @patch.object(selector, "validate_public_mp4", return_value=True)
+    def test_selects_video_nested_in_sidecar_children(self, _validate):
+        selected = selector.choose_reel([{
+            "type": "Sidecar", "shortCode": "sidecar", "childPosts": [{
+                "type": "Video", "video_url": "https://cdn.test/child.mp4", "duration": 22,
+            }],
+        }], set())
+        self.assertEqual(selected["url"], "https://cdn.test/child.mp4")
+
+    @patch.object(selector, "validate_public_mp4", side_effect=[False, True])
+    def test_records_concise_rejection_reasons(self, _validate):
+        counts = {}
+        selected = selector.choose_reel([
+            {"type": "Image", "shortCode": "image"},
+            {"type": "Video", "shortCode": "long", "videoUrl": "https://cdn.test/long.mp4", "duration": 91},
+            {"type": "Video", "shortCode": "dead", "videoUrl": "https://cdn.test/dead.mp4", "duration": 10},
+            {"type": "Video", "shortCode": "good", "videoUrl": "https://cdn.test/good.mp4", "duration": 10},
+        ], set(), rejection_counts=counts)
+        self.assertEqual(selected["id"], "good")
+        self.assertEqual(counts, {"non_video": 1, "duration>90s": 1, "unreachable_url": 1})
 
 
 if __name__ == "__main__":

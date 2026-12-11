@@ -18,7 +18,7 @@ SWAP_SHA = 'e4a3f08c753cb72d04e10aa0f7dbe3deebbf39567d4ead6dce08e98aa49e16af'
 BUFFALO_URL = 'https://github.com/deepinsight/insightface/releases/download/model-zoo/buffalo_l.zip'
 BUFFALO_SHA = '80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f'
 SWAPPER_FILE = MODELS / 'inswapper_128.onnx'
-MAX_VIDEO_BYTES, MAX_IMAGE_BYTES, MAX_SECONDS, MAX_LONG_EDGE = 400*1024**2, 30*1024**2, 45, 960
+MAX_VIDEO_BYTES, MAX_IMAGE_BYTES, MAX_SECONDS, MAX_LONG_EDGE = 400*1024**2, 30*1024**2, 90, 960
 lock, face_app, swapper = threading.Lock(), None, None
 
 class SwapRequest(BaseModel):
@@ -136,7 +136,7 @@ def swap_video(source, image_file, silent, final):
     if not 0 < fps <= 120 or not width or not height:
         cap.release(); raise ValueError('Source video has invalid FPS or dimensions.')
     if reported and reported/fps > MAX_SECONDS+0.1:
-        cap.release(); raise ValueError('Source exceeds 45 seconds; no trimming was performed.')
+        cap.release(); raise ValueError('Source exceeds 90 seconds; no trimming was performed.')
     if max(width, height) > MAX_LONG_EDGE:
         scale = MAX_LONG_EDGE/max(width, height)
         width, height = round(width*scale/2)*2, round(height*scale/2)*2
@@ -148,7 +148,7 @@ def swap_video(source, image_file, silent, final):
         while True:
             ok, frame = cap.read()
             if not ok: break
-            if frames/fps >= MAX_SECONDS: raise ValueError('Source exceeds 45 seconds; no trimming was performed.')
+            if frames/fps >= MAX_SECONDS: raise ValueError('Source exceeds 90 seconds; no trimming was performed.')
             if frame.shape[1] != width or frame.shape[0] != height:
                 frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
             for target_face in analysis.get(frame): frame = model.get(frame, target_face, source_face, paste_back=True)

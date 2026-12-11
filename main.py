@@ -1,6 +1,6 @@
 from __future__ import annotations
 import argparse, hashlib, json, logging, os, re, sys, time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,7 +16,10 @@ GITHUB_REPO_NAME = "ai-reel-bot"
 
 BASE_DIR = Path(__file__).resolve().parent
 HISTORY_PATH = BASE_DIR / "history.json"
-MAX_REEL_SECONDS = 45
+MAX_REEL_SECONDS = 90
+APIFY_TIMEOUT_SECONDS = 180
+APIFY_MEMORY_MBYTES = 2048
+APIFY_MAX_RESULTS_PER_QUERY = 10
 SWAP_TIMEOUT_SECONDS = 1800
 HTTP_TIMEOUT = (20, 120)
 GRAPH_VERSION_DEFAULT = "v27.0"
@@ -52,8 +55,8 @@ class Config:
             apify_token=os.getenv("APIFY_TOKEN", "").strip(),
             actor_id=(os.getenv("APIFY_ACTOR_ID") or "apify~instagram-scraper").strip(),
             search_mode=(os.getenv("APIFY_SEARCH_MODE") or "reel").strip().lower(),
-            keywords=tuple(x.strip().lstrip("#") for x in (os.getenv("APIFY_KEYWORDS") or "ootd,grwm").split(",") if x.strip()),
-            result_limit=int(os.getenv("APIFY_RESULT_LIMIT") or "20"),
+            keywords=tuple(x.strip().lstrip("#") for x in (os.getenv("APIFY_KEYWORDS") or "reels,trending,ootd,grwm").split(",") if x.strip()),
+            result_limit=int(os.getenv("APIFY_RESULT_LIMIT") or "10"),
             swap_provider=provider,
             swap_api_key=os.getenv("SWAP_API_KEY", "").strip(),
             swap_api_url=(os.getenv("SWAP_API_URL") or ("https://api.replicate.com/v1/predictions" if provider == "replicate" else "")).strip(),
@@ -616,29 +619,35 @@ def apify_input(c: Config, direct_urls: list[str] | None = None) -> dict[str, An
         # A post permalink lookup needs post records with media URLs and duration.
         return {"directUrls": direct_urls, "resultsType": "posts", "resultsLimit": len(direct_urls)}
     hashtag = c.keywords[0].lstrip("#")
-    limit = c.result_limit
+    limit = min(c.result_limit, APIFY_MAX_RESULTS_PER_QUERY)
     # The Instagram scraper's documented post result type is "posts".
     # Reel eligibility is filtered locally by media, duration, and URL metadata.
     return {"search": hashtag, "searchType": "hashtag", "resultsType": "posts",
-            "resultsLimit": limit, "searchLimit": limit}
+            "resultsLimit": limit, "searchLimit": limit, "onlyPostsNewerThan": "7 days"}
 
 def _feed_payloads(c: Config) -> list[dict[str, Any]]:
-    """Primary feed payload for the configured mode, plus the other method as fallback."""
-    primary = apify_input(c)
-    hashtag = c.keywords[0].lstrip("#")
-    fallback = {"directUrls": [f"https://www.instagram.com/explore/tags/{hashtag}/"],
-                "resultsType": "posts", "resultsLimit": c.result_limit}
-    return [primary, fallback]
+    """Search recent posts with a small limit for each configured hashtag."""
+    return [
+        apify_input(dataclass_replace(c, keywords=(keyword,)))
+        for keyword in c.keywords
+    ]
 
 def _run_apify(c: Config, payload: dict[str, Any]) -> list[dict[str, Any]]:
     actor = quote(c.actor_id.replace("/", "~"), safe="~")
     url = f"https://api.apify.com/v2/acts/{actor}/run-sync-get-dataset-items"
     for attempt in range(3):
         try:
-            r = requests.post(url, params={"clean": "true", "format": "json"},
+            r = requests.post(url, params={
+                    "clean": "true",
+                    "format": "json",
+                    "timeout": APIFY_TIMEOUT_SECONDS,
+                    "memory": APIFY_MEMORY_MBYTES,
+                },
                 headers={"Authorization": f"Bearer {c.apify_token}"},
-                json=payload, timeout=(30, 360))
-        except (requests.Timeout, requests.ConnectionError) as exc:
+                json=payload, timeout=(30, APIFY_TIMEOUT_SECONDS + 30))
+        except requests.Timeout as exc:
+            raise PipelineError(f"Apify request timed out after {APIFY_TIMEOUT_SECONDS} seconds: {exc}")
+        except requests.ConnectionError as exc:
             if attempt < 2:
                 delay = (5, 15)[attempt]
                 log.warning("Apify transport attempt %d/3 failed; retrying in %ds: %s",
@@ -653,7 +662,7 @@ def _run_apify(c: Config, payload: dict[str, Any]) -> list[dict[str, Any]]:
                 detail = error_data.get("error") or error_data.get("message") or error_data.get("type") or ""
             except (ValueError, AttributeError):
                 detail = ""
-            transient = r.status_code in {408, 425, 429} or r.status_code >= 500
+            transient = r.status_code in {425, 429} or r.status_code >= 500
             if transient and attempt < 2:
                 delay = (5, 15)[attempt]
                 log.warning("Apify HTTP %d attempt %d/3 failed; retrying in %ds: %s",
@@ -676,17 +685,16 @@ def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
     last_transient_error: PipelineError | None = None
     for payload in _feed_payloads(c):
         try:
-            items = _run_apify(c, payload)
+            results = _run_apify(c, payload)
         except PipelineError as exc:
             message = str(exc)
             if "Apify HTTP 408" in message or "Apify HTTP 425" in message or "Apify HTTP 429" in message or "Apify HTTP 5" in message or "timed out" in message or "lost its connection" in message:
                 last_transient_error = exc
-                log.warning("Apify primary/fallback payload failed transiently; trying the next payload: %s", exc)
+                log.warning("Apify keyword search failed transiently; trying the next keyword: %s", exc)
                 continue
             raise
-        log.info("Apify returned %d feed candidates (search_mode=%s).", len(items), c.search_mode)
-        if items:
-            break
+        items.extend(results)
+        log.info("Apify returned %d candidates for hashtag %s.", len(results), payload["search"])
     if not items and last_transient_error is not None:
         raise last_transient_error
     if any(_has_eligible_video_metadata(x) for x in items):
@@ -742,10 +750,21 @@ def reel_id(item: dict[str, Any], url: str) -> str:
     return hashlib.sha256(urlparse(url).path.encode()).hexdigest()[:24]
 
 def choose_reel(items: list[dict[str, Any]], posted_ids: set[str], *, validate_url: bool = True) -> dict[str, Any]:
+    rejection_counts: dict[str, int] = {}
     try:
-        return reel_selection.choose_reel(items, posted_ids, validate_url=validate_url)
+        selected = reel_selection.choose_reel(
+            items, posted_ids, validate_url=validate_url,
+            rejection_counts=rejection_counts,
+        )
     except ValueError as exc:
-        raise PipelineError(str(exc)) from exc
+        summary = ", ".join(f"{reason}={count}" for reason, count in sorted(rejection_counts.items()))
+        log.warning("Reel candidate rejections: candidates=%d skipped: %s",
+                    len(items), summary or "none")
+        raise PipelineError(f"{exc} (candidate rejections: {summary or 'none'})") from exc
+    if rejection_counts:
+        summary = ", ".join(f"{reason}={count}" for reason, count in sorted(rejection_counts.items()))
+        log.info("Reel candidate rejections: candidates=%d skipped: %s", len(items), summary)
+    return selected
 
 def swap_headers(c: Config, provider: str) -> dict[str, str]:
     scheme = "Key" if provider == "fal" else "Bearer"

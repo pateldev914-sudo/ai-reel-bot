@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 
 import requests
 
-MAX_REEL_SECONDS = 45
+MAX_REEL_SECONDS = 90
 TIMEOUT = (10, 30)
 
 
@@ -63,20 +63,20 @@ def _duration(item: dict[str, Any]) -> float | None:
 
 def _media_kind(item: dict[str, Any]) -> str:
     values = []
+    explicit_video = False
     for container in _walk(item):
         for key in ("type", "mediaType", "media_type", "productType", "product_type"):
             value = container.get(key)
             if value is not None:
                 values.append(str(value).strip().lower())
         for key in ("isVideo", "is_video", "is_video_post"):
-            if container.get(key) is False:
-                return "image"
             if container.get(key) is True:
+                explicit_video = True
                 values.append("video")
+    if explicit_video or any("video" in v or "reel" in v for v in values):
+        return "video"
     if any(v in {"image", "photo", "carousel", "sidecar"} for v in values):
         return "image"
-    if any("video" in v or "reel" in v for v in values):
-        return "video"
     return "unknown"
 
 
@@ -90,8 +90,8 @@ def video_urls(item: dict[str, Any]) -> list[str]:
     """Video candidates in priority tiers, de-duplicated.
 
     Tier 1: explicit video keys. Tier 2: nested video version lists.
-    Tier 3: src/url only when the path is an .mp4 (a bare ``src`` is often a
-    thumbnail and must never outrank a real nested video URL).
+    Tier 3: src/url/displayUrl only when the path is an .mp4 (these often
+    identify thumbnails and must never outrank a real nested video URL).
     """
     containers = list(_walk(item))
     found: list[str] = []
@@ -122,7 +122,7 @@ def video_urls(item: dict[str, Any]) -> list[str]:
                     else:
                         add(version)
     for container in containers:
-        for key in ("src", "url"):
+        for key in ("src", "url", "displayUrl", "display_url"):
             add(container.get(key), require_mp4=True)
     return found
 
@@ -181,18 +181,41 @@ def validate_public_mp4(media_url: str) -> bool:
         return False
 
 
-def choose_reel(items: list[dict[str, Any]], posted_ids: set[str], *, validate_url: bool = True) -> dict[str, Any]:
+def choose_reel(
+    items: list[dict[str, Any]],
+    posted_ids: set[str],
+    *,
+    validate_url: bool = True,
+    rejection_counts: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    counts = rejection_counts if rejection_counts is not None else {}
+
+    def reject(reason: str) -> None:
+        counts[reason] = counts.get(reason, 0) + 1
+
     choices = []
     for item in items:
         if not isinstance(item, dict) or _media_kind(item) == "image":
+            reject("non_video")
             continue
         candidates = video_urls(item)
         duration = _duration(item)
-        if not candidates or duration is None or not 1 <= duration <= MAX_REEL_SECONDS:
+        if not candidates:
+            reject("non_video")
+            continue
+        if duration is None:
+            reject("missing_duration")
+            continue
+        if duration < 1:
+            reject("duration<1s")
+            continue
+        if duration > MAX_REEL_SECONDS:
+            reject("duration>90s")
             continue
         rid = reel_id(item, candidates[0])
         permalink = _permalink(item)
         if rid in posted_ids or (permalink and permalink in posted_ids):
+            reject("already_posted")
             continue
         # When actor metadata is ambiguous, duration plus a direct video URL is
         # necessary evidence of a video; image records are still explicitly rejected.
@@ -204,6 +227,7 @@ def choose_reel(items: list[dict[str, Any]], posted_ids: set[str], *, validate_u
                 media_url = candidate
                 break
         if not media_url:
+            reject("unreachable_url")
             continue
         score_value = _first(item, ("videoPlayCount", "playsCount", "playCount", "viewsCount", "likesCount"))
         try:
@@ -212,7 +236,7 @@ def choose_reel(items: list[dict[str, Any]], posted_ids: set[str], *, validate_u
             score = 0
         choices.append((score, rid, item, duration, media_url, permalink))
     if not choices:
-        raise ValueError("No eligible, unposted reel (1-45 seconds) with a reachable public MP4 URL.")
+        raise ValueError("No eligible, unposted reel (1-90 seconds) with a reachable public MP4 URL.")
     choices.sort(key=lambda row: row[0], reverse=True)
     _, rid, item, duration, media_url, permalink = choices[0]
     return {"id": rid, "raw": item, "duration": duration, "url": media_url,

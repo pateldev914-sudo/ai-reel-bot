@@ -83,19 +83,21 @@ class ApifyInputTests(unittest.TestCase):
         self.assertEqual(payload["resultsType"], "posts")
         self.assertNotIn("directUrls", payload)
 
-    def test_feed_payloads_include_fallback_method(self):
-        primary, fallback = main._feed_payloads(make_config())
-        self.assertEqual(primary["resultsType"], "posts")
-        self.assertEqual(primary["searchType"], "hashtag")
-        self.assertIn("directUrls", fallback)
-        self.assertEqual(fallback["resultsType"], "posts")
+    def test_feed_payloads_search_each_keyword_with_recent_post_limit(self):
+        config = dataclasses.replace(make_config(), keywords=("ootd", "grwm"))
+        payloads = main._feed_payloads(config)
+        self.assertEqual([payload["search"] for payload in payloads], ["ootd", "grwm"])
+        for payload in payloads:
+            self.assertEqual(payload["searchType"], "hashtag")
+            self.assertEqual(payload["resultsType"], "posts")
+            self.assertEqual(payload["onlyPostsNewerThan"], "7 days")
+            self.assertEqual(payload["resultsLimit"], 5)
 
-    def test_result_limit_is_not_capped_below_configured_value(self):
+    def test_result_limit_is_capped_at_ten_per_keyword(self):
         config = dataclasses.replace(make_config(), result_limit=20)
-        primary, fallback = main._feed_payloads(config)
-        self.assertEqual(primary["resultsLimit"], 20)
-        self.assertEqual(primary["searchLimit"], 20)
-        self.assertEqual(fallback["resultsLimit"], 20)
+        payload = main._feed_payloads(config)[0]
+        self.assertEqual(payload["resultsLimit"], 10)
+        self.assertEqual(payload["searchLimit"], 10)
 
     def test_direct_lookup_uses_post_mode(self):
         payload = main.apify_input(make_config(), direct_urls=["https://www.instagram.com/reel/x/"])
@@ -104,7 +106,7 @@ class ApifyInputTests(unittest.TestCase):
 
 
 class ApifyRetryTests(unittest.TestCase):
-    def test_transient_http_408_is_retried(self):
+    def test_http_408_is_not_retried_for_the_same_slow_query(self):
         class Response:
             def __init__(self, status_code, data):
                 self.status_code = status_code
@@ -115,21 +117,18 @@ class ApifyRetryTests(unittest.TestCase):
 
         config = make_config()
         payload = main.apify_input(config)
-        responses = [
-            Response(408, {"type": "run-timeout-exceeded", "message": "Actor timed out"}),
-            Response(200, [ITEM]),
-        ]
+        responses = [Response(408, {"type": "run-timeout-exceeded", "message": "Actor timed out"})]
         with (
-            patch.object(main.requests, "post", side_effect=responses),
+            patch.object(main.requests, "post", side_effect=responses) as post,
             patch.object(main.time, "sleep") as sleep,
+            self.assertRaisesRegex(main.PipelineError, "Apify HTTP 408"),
         ):
-            result = main._run_apify(config, payload)
+            main._run_apify(config, payload)
+        self.assertEqual(post.call_count, 1)
+        sleep.assert_not_called()
 
-        self.assertEqual(result, [ITEM])
-        sleep.assert_called_once()
-
-    def test_feed_fallback_is_used_after_primary_transient_error(self):
-        config = make_config()
+    def test_next_keyword_is_used_after_primary_timeout(self):
+        config = dataclasses.replace(make_config(), keywords=("ootd", "grwm"))
         with patch.object(
             main,
             "_run_apify",
@@ -137,10 +136,23 @@ class ApifyRetryTests(unittest.TestCase):
                 main.PipelineError("Apify HTTP 408: run-timeout-exceeded"),
                 [ITEM],
             ],
-        ):
+        ) as run:
             result = main.fetch_trending_reels(config)
 
         self.assertEqual(result, [ITEM])
+        self.assertEqual(run.call_count, 2)
+
+    def test_apify_request_sets_bounded_runtime_and_memory(self):
+        class Response:
+            status_code = 200
+            def json(self):
+                return [ITEM]
+
+        with patch.object(main.requests, "post", return_value=Response()) as post:
+            main._run_apify(make_config(), main.apify_input(make_config()))
+        self.assertEqual(post.call_args.kwargs["params"]["timeout"], 180)
+        self.assertEqual(post.call_args.kwargs["params"]["memory"], 2048)
+        self.assertEqual(post.call_args.kwargs["timeout"], (30, 210))
 
 
 if __name__ == "__main__":
