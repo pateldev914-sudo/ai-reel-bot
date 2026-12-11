@@ -169,6 +169,22 @@ class ApifyRetryTests(unittest.TestCase):
         self.assertEqual(result, [ITEM])
         self.assertEqual(run.call_count, 2)
 
+    def test_next_keyword_is_used_after_http400_actor_timeout(self):
+        config = dataclasses.replace(make_config(), keywords=("ootd", "grwm"))
+        timeout_message = (
+            "Apify HTTP 400: {'type': 'run-failed', "
+            "'message': 'Actor run did not succeed (status: TIMED-OUT).'}"
+        )
+        with patch.object(
+            main,
+            "_run_apify",
+            side_effect=[main.PipelineError(timeout_message), [ITEM]],
+        ) as run:
+            result = main.fetch_trending_reels(config)
+
+        self.assertEqual(result, [ITEM])
+        self.assertEqual(run.call_count, 2)
+
     def test_apify_request_sets_bounded_runtime_and_memory(self):
         class Response:
             status_code = 200

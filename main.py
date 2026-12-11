@@ -692,7 +692,11 @@ def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
             results = _run_apify(c, payload)
         except PipelineError as exc:
             message = str(exc)
-            if "Apify HTTP 408" in message or "Apify HTTP 425" in message or "Apify HTTP 429" in message or "Apify HTTP 5" in message or "timed out" in message or "lost its connection" in message:
+            transient_actor_timeout = (
+                "Apify HTTP 400" in message
+                and ("TIMED-OUT" in message or "timed out" in message or "run-failed" in message)
+            )
+            if transient_actor_timeout or "Apify HTTP 408" in message or "Apify HTTP 425" in message or "Apify HTTP 429" in message or "Apify HTTP 5" in message or "timed out" in message or "lost its connection" in message:
                 last_transient_error = exc
                 log.warning("Apify keyword search failed transiently; trying the next keyword: %s", exc)
                 continue
