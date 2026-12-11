@@ -7,6 +7,7 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.staticfiles import StaticFiles
 from insightface.app import FaceAnalysis
 from pydantic import BaseModel, HttpUrl
+from swap_quality import require_face_swap_coverage
 
 BASE = Path(__file__).resolve().parent
 MODELS, STATIC, WORK = BASE / 'models', BASE / 'static', BASE / 'work'
@@ -122,6 +123,7 @@ def _has_audio_stream(path):
     return 'Audio:' in (result.stderr or '')
 
 def swap_video(source, image_file, silent, final):
+    final.unlink(missing_ok=True)
     image = cv2.imread(str(image_file))
     if image is None: raise ValueError('Character image could not be decoded.')
     analysis, model = load_models()
@@ -143,27 +145,44 @@ def swap_video(source, image_file, silent, final):
     width, height = max(2, width), max(2, height)
     writer = cv2.VideoWriter(str(silent), cv2.VideoWriter_fourcc(*'mp4v'), fps, (width, height))
     if not writer.isOpened(): cap.release(); raise RuntimeError('Could not create intermediate MP4.')
-    frames = 0
+    total_frames = 0
+    swapped_frames = 0
     try:
         while True:
             ok, frame = cap.read()
             if not ok: break
-            if frames/fps >= MAX_SECONDS: raise ValueError('Source exceeds 90 seconds; no trimming was performed.')
+            if total_frames/fps >= MAX_SECONDS: raise ValueError('Source exceeds 90 seconds; no trimming was performed.')
             if frame.shape[1] != width or frame.shape[0] != height:
                 frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
-            for target_face in analysis.get(frame): frame = model.get(frame, target_face, source_face, paste_back=True)
-            writer.write(frame); frames += 1
+            frame_swapped = False
+            for target_face in analysis.get(frame) or []:
+                swapped_frame = model.get(frame, target_face, source_face, paste_back=True)
+                if swapped_frame is not None:
+                    frame = swapped_frame
+                    frame_swapped = True
+            if frame_swapped: swapped_frames += 1
+            writer.write(frame); total_frames += 1
     finally:
         cap.release(); writer.release()
-    if not frames: raise ValueError('Source video contains no frames.')
-    duration = frames/fps
+    try:
+        require_face_swap_coverage(total_frames, swapped_frames)
+    except ValueError:
+        silent.unlink(missing_ok=True); final.unlink(missing_ok=True)
+        raise
+    duration = total_frames/fps
+    source_has_audio = _has_audio_stream(source)
     cmd = [imageio_ffmpeg.get_ffmpeg_exe(), '-y', '-hide_banner', '-loglevel', 'error', '-i', str(silent), '-i', str(source),
            '-map', '0:v:0', '-map', '1:a?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
            '-c:a', 'aac', '-b:a', '128k', '-t', f'{duration:.6f}', '-movflags', '+faststart', str(final)]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if result.returncode or not final.exists() or not final.stat().st_size:
+        final.unlink(missing_ok=True)
         raise RuntimeError('Audio/video mux failed: '+result.stderr[-2000:])
-    return duration, frames, _has_audio_stream(source)
+    final_has_audio = _has_audio_stream(final)
+    if source_has_audio and not final_has_audio:
+        final.unlink(missing_ok=True)
+        raise RuntimeError('Original audio track could not be preserved in the swapped MP4.')
+    return duration, total_frames, swapped_frames, source_has_audio and final_has_audio
 
 app = FastAPI(title='Local Reel Face Swap', version='1.0')
 app.mount('/static', StaticFiles(directory=str(STATIC)), name='static')
@@ -181,10 +200,11 @@ def swap(request: SwapRequest, authorization: str | None = Header(default=None))
         download(str(request.video_url), video, MAX_VIDEO_BYTES, 'Source video')
         download(str(request.image_url), image, MAX_IMAGE_BYTES, 'Character image')
         output = STATIC/'output.mp4'; output.unlink(missing_ok=True)
-        duration, frames, has_audio = swap_video(video, image, temp/'swapped_silent.mp4', output)
+        duration, frames, swapped_frames, has_audio = swap_video(video, image, temp/'swapped_silent.mp4', output)
         base = str(request.public_base_url).rstrip('/')
         return {'output': f'{base}/static/output.mp4', 'caption': request.caption, 'duration_seconds': round(duration, 3),
-                'frames_processed': frames, 'audio_muxed': has_audio}
+                'frames_processed': frames, 'swapped_frames': swapped_frames,
+                'swapped_ratio': round(swapped_frames/max(frames, 1), 4), 'audio_muxed': has_audio}
     except HTTPException: raise
     except Exception as exc: raise HTTPException(status_code=500, detail=f'Swap failed: {exc}') from exc
     finally:

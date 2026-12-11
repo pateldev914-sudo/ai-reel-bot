@@ -1,6 +1,6 @@
 from __future__ import annotations
 import argparse, hashlib, json, logging, os, re, sys, time
-from dataclasses import dataclass, replace as dataclass_replace
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -18,11 +18,15 @@ BASE_DIR = Path(__file__).resolve().parent
 HISTORY_PATH = BASE_DIR / "history.json"
 MAX_REEL_SECONDS = 90
 DEFAULT_APIFY_ACTOR_ID = "apify~instagram-scraper"
-FALLBACK_APIFY_ACTOR_ID = "apify~instagram-scraper"
-DEFAULT_REEL_USERNAMES = ("instagram", "creators", "9gag", "pubity", "fashion")
+FALLBACK_APIFY_ACTOR_ID = DEFAULT_APIFY_ACTOR_ID
+DEFAULT_REEL_USERNAMES = (
+    "_.ri.ti.ka._", "only_nijuuu", "__kashafk", "nishh.versee",
+    "tarusheerai", "gaurikakhuranaa", "__vaishhnavi_", "shagunvermaaa_",
+)
+MAX_SWAP_CANDIDATES = 5
+FACE_SWAP_FAILURE_STATUS = "skipped_no_face"
 APIFY_TIMEOUT_SECONDS = 60
 APIFY_MEMORY_MBYTES = 2048
-APIFY_MAX_RESULTS_PER_QUERY = 10
 SWAP_TIMEOUT_SECONDS = 1800
 HTTP_TIMEOUT = (20, 120)
 GRAPH_VERSION_DEFAULT = "v27.0"
@@ -52,21 +56,26 @@ class Config:
     graph_version: str
     reel_usernames: tuple[str, ...] = DEFAULT_REEL_USERNAMES
 
+    def __post_init__(self) -> None:
+        if len(self.reel_usernames) != 8 or {x.casefold() for x in self.reel_usernames} != {x.casefold() for x in DEFAULT_REEL_USERNAMES}:
+            raise PipelineError("Reel discovery is restricted to the configured eight creators.")
+
     @classmethod
     def from_env(cls, live: bool) -> "Config":
         load_dotenv(BASE_DIR / ".env", override=False)
         provider = (os.getenv("SWAP_PROVIDER") or "local").strip().lower()
-        reel_usernames = tuple(
-            name.strip().lstrip("@")
-            for name in (os.getenv("APIFY_REEL_USERNAMES") or "").split(",")
-            if name.strip().lstrip("@")
-        ) or DEFAULT_REEL_USERNAMES
+        raw_usernames = os.getenv("APIFY_REEL_USERNAMES", "").strip()
+        reel_usernames = DEFAULT_REEL_USERNAMES
+        if raw_usernames:
+            requested = tuple(name.strip().lstrip("@") for name in raw_usernames.split(",") if name.strip())
+            if len(requested) != len(DEFAULT_REEL_USERNAMES) or {x.casefold() for x in requested} != {x.casefold() for x in DEFAULT_REEL_USERNAMES}:
+                raise PipelineError("APIFY_REEL_USERNAMES must match the exact eight-creator allowlist.")
         c = cls(
             apify_token=os.getenv("APIFY_TOKEN", "").strip(),
             actor_id=(os.getenv("APIFY_ACTOR_ID") or DEFAULT_APIFY_ACTOR_ID).strip(),
-            search_mode=(os.getenv("APIFY_SEARCH_MODE") or "reel").strip().lower(),
-            keywords=tuple(x.strip().lstrip("#") for x in (os.getenv("APIFY_KEYWORDS") or "reels,trending,ootd,grwm").split(",") if x.strip()),
-            result_limit=int(os.getenv("APIFY_RESULT_LIMIT") or "10"),
+            search_mode="reel",
+            keywords=(),
+            result_limit=5,
             swap_provider=provider,
             swap_api_key=os.getenv("SWAP_API_KEY", "").strip(),
             swap_api_url=(os.getenv("SWAP_API_URL") or ("https://api.replicate.com/v1/predictions" if provider == "replicate" else "")).strip(),
@@ -78,12 +87,6 @@ class Config:
             graph_version=_graph_version(),
             reel_usernames=reel_usernames,
         )
-        if c.search_mode not in {"reel", "hashtag"}:
-            raise PipelineError("APIFY_SEARCH_MODE must be reel or hashtag.")
-        if not c.keywords:
-            raise PipelineError("APIFY_KEYWORDS must contain at least one term.")
-        if not 1 <= c.result_limit <= 100:
-            raise PipelineError("APIFY_RESULT_LIMIT must be between 1 and 100.")
         if c.swap_provider not in {"fal", "replicate", "custom", "local"}:
             raise PipelineError("SWAP_PROVIDER must be fal, replicate, custom, or local.")
         if live:
@@ -466,38 +469,36 @@ def extract_mp4_url(payload: Any) -> str:
         raise PipelineError("Face-swap API response has no public HTTPS .mp4 URL.")
     return unique[0]
 
-def apify_input(c: Config, direct_urls: list[str] | None = None) -> dict[str, Any]:
+def apify_input(c: Config, direct_urls: list[str] | None = None, rotation_index: int = 0) -> dict[str, Any]:
     if direct_urls:
-        # A post permalink lookup needs post records with media URLs and duration.
+        # Detail lookups are only formed from Reels returned by an allowlisted creator profile.
         return {"directUrls": direct_urls, "resultsType": "posts", "resultsLimit": len(direct_urls)}
-    hashtag = c.keywords[0].lstrip("#")
-    limit = min(c.result_limit, APIFY_MAX_RESULTS_PER_QUERY)
-    # The Instagram scraper's documented post result type is "posts".
-    # Reel eligibility is filtered locally by media, duration, and URL metadata.
-    return {"search": hashtag, "searchType": "hashtag", "resultsType": "posts",
-            "resultsLimit": limit, "searchLimit": limit, "onlyPostsNewerThan": "3 days"}
+    names = c.reel_usernames
+    offset = rotation_index % len(names)
+    rotated = names[offset:] + names[:offset]
+    return {"directUrls": [f"https://www.instagram.com/{name}/reels/" for name in rotated],
+            "resultsType": "posts", "resultsLimit": 1}
 
-def _profile_payloads(c: Config) -> list[dict[str, Any]]:
+def _profile_payloads(c: Config, rotation_index: int = 0) -> list[dict[str, Any]]:
+    names = c.reel_usernames
+    offset = rotation_index % len(names)
+    rotated = names[offset:] + names[:offset]
     return [
         {
             "directUrls": [f"https://www.instagram.com/{username}/reels/"],
             "resultsType": "posts",
-            "resultsLimit": APIFY_MAX_RESULTS_PER_QUERY,
+            "resultsLimit": 1,
         }
-        for username in c.reel_usernames
+        for username in rotated
     ]
 
 def _hashtag_payloads(c: Config) -> list[dict[str, Any]]:
-    return [
-        apify_input(dataclass_replace(c, keywords=(keyword,)))
-        for keyword in c.keywords
-    ]
+    # Deliberately disabled: discovery must never fall back to hashtags.
+    return []
 
-def _feed_payloads(c: Config) -> list[dict[str, Any]]:
-    """Build primary profile sources or recent hashtag inputs for custom actors."""
-    if c.actor_id == DEFAULT_APIFY_ACTOR_ID:
-        return _profile_payloads(c)
-    return _hashtag_payloads(c)
+def _feed_payloads(c: Config, rotation_index: int = 0) -> list[dict[str, Any]]:
+    """Build only allowlisted creator-profile inputs, in fair rotating order."""
+    return _profile_payloads(c, rotation_index)
 
 def _run_apify(
     c: Config,
@@ -562,73 +563,51 @@ def _is_transient_apify_error(exc: PipelineError) -> bool:
         ))
     )
 
-def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
+def fetch_trending_reels(c: Config, rotation_index: int = 0) -> list[dict[str, Any]]:
     if not c.apify_token:
         raise PipelineError("APIFY_TOKEN is required.")
     items: list[dict[str, Any]] = []
     last_apify_error: PipelineError | None = None
-
-    for payload in _feed_payloads(c):
+    owner_by_permalink: dict[str, str] = {}
+    for payload in _feed_payloads(c, rotation_index):
+        source_url = payload["directUrls"][0]
+        username = source_url.rstrip("/").split("/")[-2].casefold()
         try:
-            results = _run_apify(
-                c, payload, actor_id=c.actor_id, timeout_seconds=APIFY_TIMEOUT_SECONDS
-            )
+            results = _run_apify(c, payload, actor_id=c.actor_id, timeout_seconds=APIFY_TIMEOUT_SECONDS)
         except PipelineError as exc:
             last_apify_error = exc
-            source = payload["directUrls"][0] if "directUrls" in payload else payload["search"]
-            log.warning("Apify source %s failed; trying the next source: %s", source, exc)
+            log.warning("Apify creator source %s failed; trying the next allowlisted creator: %s", username, exc)
             continue
-        if any(_has_eligible_video_metadata(item) for item in results):
-            source = payload["directUrls"][0] if "directUrls" in payload else payload["search"]
-            log.info("Apify returned %d candidates with an eligible Reel from %s.", len(results), source)
-            return results
-        items.extend(results)
-        source = payload["directUrls"][0] if "directUrls" in payload else payload["search"]
-        log.info("Apify returned %d candidates from %s; none were eligible Reels.", len(results), source)
+        for item in results:
+            if not first(item, ("ownerUsername", "owner_username", "username")):
+                item["ownerUsername"] = username
+            permalink = first(item, ("url", "permalink", "postUrl"))
+            if permalink:
+                owner_by_permalink[str(permalink)] = username
+            items.append(item)
+        log.info("Apify returned %d items from allowlisted creator %s.", len(results), username)
 
-    hashtag_config = dataclass_replace(c, actor_id=FALLBACK_APIFY_ACTOR_ID)
-    for payload in _hashtag_payloads(hashtag_config):
-        try:
-            results = _run_apify(
-                c, payload, actor_id=FALLBACK_APIFY_ACTOR_ID,
-                timeout_seconds=APIFY_TIMEOUT_SECONDS,
-            )
-        except PipelineError as exc:
-            if _is_transient_apify_error(exc):
-                last_apify_error = exc
-                log.warning("Apify hashtag fallback failed transiently; trying the next keyword: %s", exc)
-                continue
-            raise
-        if any(_has_eligible_video_metadata(item) for item in results):
-            log.info("Apify returned %d candidates with an eligible Reel for hashtag %s.",
-                     len(results), payload["search"])
-            return results
-        items.extend(results)
-        log.info("Apify returned %d candidates for hashtag %s; none were eligible Reels.",
-                 len(results), payload["search"])
     if not items and last_apify_error is not None:
         raise last_apify_error
+    if any(_has_eligible_video_metadata(item) for item in items):
+        allowlisted = {name.casefold() for name in c.reel_usernames}
+        return [item for item in items if _creator_username(item) in allowlisted]
     direct_urls = []
     for item in items:
         permalink = first(item, ("url", "permalink", "postUrl"))
-        if not permalink:
+        if not permalink or not _creator_username(item) in {x.casefold() for x in c.reel_usernames}:
             continue
         url = str(permalink)
         parsed = urlparse(url)
-        if parsed.scheme != "https" or parsed.hostname not in {"instagram.com", "www.instagram.com"}:
-            continue
-        path = parsed.path.rstrip("/").lower()
-        if not any(path.startswith(prefix) for prefix in ("/p/", "/reel/", "/reels/", "/tv/")):
-            continue
-        if url not in direct_urls:
+        if parsed.scheme == "https" and parsed.hostname in {"instagram.com", "www.instagram.com"} and any(
+            parsed.path.lower().startswith(prefix) for prefix in ("/p/", "/reel/", "/reels/", "/tv/")
+        ) and url not in direct_urls:
             direct_urls.append(url)
-        if len(direct_urls) >= min(c.result_limit, 10):
+        if len(direct_urls) >= MAX_SWAP_CANDIDATES:
             break
     if direct_urls:
-        details = _run_apify(
-            c, apify_input(hashtag_config, direct_urls=direct_urls),
-            actor_id=FALLBACK_APIFY_ACTOR_ID, timeout_seconds=APIFY_TIMEOUT_SECONDS,
-        )
+        details = _run_apify(c, apify_input(c, direct_urls=direct_urls), actor_id=c.actor_id,
+                             timeout_seconds=APIFY_TIMEOUT_SECONDS)
         log.info("Direct Reel detail lookup returned %d item(s) for %d candidates.",
             len(details), len(direct_urls))
         for detail in details[:10]:
@@ -636,8 +615,13 @@ def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
                 sorted(detail.keys()), detail.get("type"), detail.get("productType"),
                 first(detail, ("videoDuration", "video_duration", "duration")),
                 bool(video_url(detail)))
-        return details + items
-    return items
+        for detail in details:
+            permalink = first(detail, ("url", "permalink", "postUrl"))
+            if not _creator_username(detail) and permalink in owner_by_permalink:
+                detail["ownerUsername"] = owner_by_permalink[str(permalink)]
+        items = details + items
+    allowlisted = {name.casefold() for name in c.reel_usernames}
+    return [item for item in items if _creator_username(item) in allowlisted]
 
 def _has_eligible_video_metadata(item: dict[str, Any]) -> bool:
     try:
@@ -661,6 +645,22 @@ def reel_id(item: dict[str, Any], url: str) -> str:
         return str(permalink).rstrip("/").split("/")[-1]
     return hashlib.sha256(urlparse(url).path.encode()).hexdigest()[:24]
 
+def _creator_username(item: dict[str, Any]) -> str:
+    direct = item.get("ownerUsername") or item.get("owner_username")
+    if direct:
+        return str(direct).lstrip("@").casefold()
+    for key in ("owner", "user", "author"):
+        owner = item.get(key)
+        if isinstance(owner, dict):
+            direct = owner.get("username") or owner.get("userName")
+            if direct:
+                return str(direct).lstrip("@").casefold()
+    return str(item.get("username") or "").lstrip("@").casefold()
+
+def filter_creator_reels(items: list[dict[str, Any]], usernames: tuple[str, ...]) -> list[dict[str, Any]]:
+    allowed = {name.casefold() for name in usernames}
+    return [item for item in items if _creator_username(item) in allowed]
+
 def choose_reel(items: list[dict[str, Any]], posted_ids: set[str], *, validate_url: bool = True) -> dict[str, Any]:
     rejection_counts: dict[str, int] = {}
     try:
@@ -677,6 +677,47 @@ def choose_reel(items: list[dict[str, Any]], posted_ids: set[str], *, validate_u
         summary = ", ".join(f"{reason}={count}" for reason, count in sorted(rejection_counts.items()))
         log.info("Reel candidate rejections: candidates=%d skipped: %s", len(items), summary)
     return selected
+
+def choose_reel_candidates(items: list[dict[str, Any]], posted_ids: set[str], *,
+                           limit: int = MAX_SWAP_CANDIDATES, validate_url: bool = True) -> list[dict[str, Any]]:
+    rejection_counts: dict[str, int] = {}
+    try:
+        selected = reel_selection.choose_reels(items, posted_ids, limit=limit,
+                                               validate_url=validate_url,
+                                               rejection_counts=rejection_counts)
+    except ValueError as exc:
+        summary = ", ".join(f"{reason}={count}" for reason, count in sorted(rejection_counts.items()))
+        if "No eligible" in str(exc):
+            return []
+        raise PipelineError(f"{exc} (candidate rejections: {summary or 'none'})") from exc
+    return selected
+
+def clean_caption(caption: str, fallback: str = "New reel ✨ #reels") -> str:
+    cleaned = re.sub(r"(?<![\w.])@[A-Za-z0-9._]+[!?,;:]?", "", str(caption or ""))
+    cleaned = re.sub(r"\s+([,;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" \t\r\n,;|-")
+    return cleaned or fallback
+
+def _history_source_ids(history: dict[str, Any]) -> set[str]:
+    seen: set[str] = set()
+    for key in ("posted", "skipped"):
+        for row in history.get(key, []):
+            if isinstance(row, dict) and row.get("source_id"):
+                seen.add(str(row["source_id"]))
+    return seen
+
+def _record_swap_skip(history: dict[str, Any], reel: dict[str, Any], error: Exception) -> None:
+    rid = str(reel["id"])
+    if rid in _history_source_ids(history):
+        return
+    message = str(error).lower()
+    reason = "insufficient_face_detection" if "insufficient human face detection" in message else "swap_failure"
+    raw = reel.get("raw") if isinstance(reel.get("raw"), dict) else {}
+    history.setdefault("skipped", []).append({
+        "source_id": rid, "source_reel_url": raw.get("url") or raw.get("permalink") or "",
+        "status": FACE_SWAP_FAILURE_STATUS, "reason": reason,
+        "skipped_at": datetime.now(timezone.utc).isoformat(),
+    })
 
 def swap_headers(c: Config, provider: str) -> dict[str, str]:
     scheme = "Key" if provider == "fal" else "Bearer"
@@ -843,100 +884,34 @@ def publish_ig_reel(c: Config, container_id: str) -> str:
 
 def load_history(path: Path = HISTORY_PATH) -> dict[str, Any]:
     if not path.exists():
-        return {"version": 1, "posted": []}
+        return {"version": 1, "posted": [], "skipped": [], "creator_rotation_index": 0}
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as e:
         raise PipelineError(f"Could not read history.json: {e}") from e
-    if not isinstance(data, dict) or not isinstance(data.get("posted", []), list):
-        raise PipelineError("history.json must contain a posted array.")
+    if (not isinstance(data, dict) or not isinstance(data.get("posted", []), list)
+            or not isinstance(data.get("skipped", []), list)):
+        raise PipelineError("history.json must contain posted and skipped arrays.")
     data.setdefault("version", 1)
     data.setdefault("posted", [])
+    data.setdefault("skipped", [])
+    data.setdefault("creator_rotation_index", 0)
     return data
 
 def save_history(history: dict[str, Any], path: Path = HISTORY_PATH) -> None:
     path.write_text(json.dumps(history, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
 
 def dry_run() -> None:
-    import tempfile
-    sample = {"id": "dry-run-001", "shortCode": "dry-run-001",
-        "videoUrl": "https://media.example.test/source.mp4", "videoDuration": 11.0,
-        "caption": "Test caption", "videoPlayCount": 1200}
-    model_input = replicate_input("https://media.example.test/source.mp4", "https://media.example.test/face.jpg")
-    if model_input["keep_fps"] is not True or model_input["keep_frames"] is not False:
-        raise PipelineError("Replicate FPS/audio-preservation settings failed validation.")
-    cfg = Config("dry-token", "nologin~instagram-scraper", "reel", ("test",), 5,
-        "custom", "dry-key", "https://swap.example.test/swap", "", "",
-        "https://media.example.test/face.jpg", "123", "dry-token", "v27.0")
-
-    class FakeResponse:
-        def __init__(self, data: Any, url: str = "https://media.example.test/source.mp4"):
-            self.data, self.status_code, self.text = data, 200, ""
-            self.url = url
-            self.headers = {"Content-Type": "video/mp4"}
-        def json(self) -> Any:
-            return self.data
-        def close(self) -> None:
-            pass
-        def raise_for_status(self) -> None:
-            if self.status_code >= 400:
-                raise requests.HTTPError(f"mock HTTP {self.status_code}")
-
-    real_post, real_get, real_sleep = requests.post, requests.get, time.sleep
-    real_run_apify = globals()["_run_apify"]
-    def fake_post(url: str, **kwargs: Any) -> FakeResponse:
-        if "run-sync-get-dataset-items" in url:
-            return FakeResponse([sample])
-        if url == cfg.swap_api_url:
-            return FakeResponse({"output": "https://media.example.test/swapped.mp4"})
-        if url.endswith("/media_publish"):
-            return FakeResponse({"id": "mock-instagram-media-id"})
-        if url.endswith("/media"):
-            return FakeResponse({"id": "mock-container-id"})
-        raise PipelineError("Unexpected POST in dry-run.")
-    def fake_get(url: str, **kwargs: Any) -> FakeResponse:
-        return FakeResponse({"status_code": "FINISHED"}, url=url)
-    def fake_run_apify(_cfg: Config, payload: dict[str, Any]) -> list[dict[str, Any]]:
-        if payload.get("search") or payload.get("directUrls", [""])[0].startswith("https://www.instagram.com/explore/tags/"):
-            return [
-                {"type": "Image", "shortCode": "image-test",
-                 "url": "https://www.instagram.com/p/image-test/"},
-                {"type": "Video", "shortCode": "metadata-test",
-                 "url": "https://www.instagram.com/reel/metadata-test/",
-                 "videoUrl": sample["videoUrl"]},
-            ]
-        if payload["directUrls"] != [
-            "https://www.instagram.com/p/image-test/",
-            "https://www.instagram.com/reel/metadata-test/",
-        ] or payload.get("resultsLimit") != 2:
-            raise PipelineError("Direct lookup did not include all bounded feed candidates.")
-        return [
-            {"type": "Image", "shortCode": "image-test"},
-            sample,
-        ]
-    requests.post, requests.get, time.sleep = fake_post, fake_get, lambda _seconds: None
-    globals()["_run_apify"] = fake_run_apify
-    try:
-        fallback_items = fetch_trending_reels(cfg)
-        if not choose_reel(fallback_items, set(), validate_url=False)["url"].endswith("source.mp4"):
-            raise PipelineError("Direct Reel detail fallback did not recover the video candidate.")
-        with tempfile.TemporaryDirectory(prefix="reels-dry-run-") as temp:
-            history_path = Path(temp) / "history.json"
-            post_id = run_pipeline(cfg, history_path)
-            saved = load_history(history_path)
-            if post_id != "mock-instagram-media-id" or len(saved["posted"]) != 1:
-                raise PipelineError("Dry-run did not complete the mocked pipeline.")
-            try:
-                choose_reel([sample], {"dry-run-001"}, validate_url=False)
-            except PipelineError:
-                pass
-            else:
-                raise PipelineError("Duplicate source reel was not rejected.")
-    finally:
-        requests.post, requests.get, time.sleep = real_post, real_get, real_sleep
-        globals()["_run_apify"] = real_run_apify
-    log.info("DRY RUN PASS: mocked Apify -> face-swap -> IG container -> 75s wait/status -> publish -> history, plus duplicate rejection.")
-    log.info("All HTTP calls were mocked; nothing was posted and the real history.json was unchanged.")
+    """Validate the creator-only configuration and caption handling offline."""
+    payload = apify_input(Config.from_env(live=False))
+    expected = [f"https://www.instagram.com/{name}/reels/" for name in DEFAULT_REEL_USERNAMES]
+    if payload.get("directUrls") != expected:
+        raise PipelineError("Dry-run creator allowlist does not match the required eight accounts.")
+    if any(key in payload for key in ("search", "searchType", "searchLimit")):
+        raise PipelineError("Dry-run found a hashtag fallback; discovery must use allowlisted profiles only.")
+    if "@" in clean_caption("@creator Test caption"):
+        raise PipelineError("Dry-run caption sanitizer left an @mention in the caption.")
+    log.info("DRY RUN PASS: exact creator allowlist, no hashtag fallback, and safe caption cleanup; no network calls.")
 
 def selection_only(c: Config | None = None, history_path: Path = HISTORY_PATH) -> dict[str, Any]:
     """Real Apify fetch + selection + public-MP4 reachability only.
@@ -946,10 +921,11 @@ def selection_only(c: Config | None = None, history_path: Path = HISTORY_PATH) -
     """
     c = c or Config.from_env(live=False)
     history = load_history(history_path)
-    posted = {str(x["source_id"]) for x in history["posted"]
-              if isinstance(x, dict) and x.get("source_id")}
+    posted = _history_source_ids(history)
     try:
-        reel = choose_reel(fetch_trending_reels(c), posted)  # validate_url=True
+        reel = choose_reel(filter_creator_reels(
+            fetch_trending_reels(c, int(history.get("creator_rotation_index", 0))), c.reel_usernames
+        ), posted)  # validate_url=True
     except PipelineError:
         log.info("selection_only reel_id=none duration=none domain=none reachable=false")
         raise
@@ -990,14 +966,36 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     _validate_instagram_token_at_start(c)
 
     history = load_history(history_path)
-    posted = {str(x["source_id"]) for x in history["posted"]
-        if isinstance(x, dict) and x.get("source_id")}
-    reel = choose_reel(fetch_trending_reels(c), posted)
-    log.info("Selected reel %s (%.2f seconds).", reel["id"], reel["duration"])
+    rotation_index = int(history.get("creator_rotation_index", 0)) % len(c.reel_usernames)
+    history["creator_rotation_index"] = (rotation_index + 1) % len(c.reel_usernames)
+    save_history(history, history_path)
+    posted = _history_source_ids(history)
+    feed_items = filter_creator_reels(fetch_trending_reels(c, rotation_index), c.reel_usernames)
+    candidates = choose_reel_candidates(feed_items, posted, limit=MAX_SWAP_CANDIDATES)
+    if not candidates:
+        raise PipelineError("No eligible unposted Reel from the eight selected creators.")
 
-    # Step 1: Face-swap processing (produces static/output.mp4)
-    swapped_url = swap_face(reel["url"], c.face_image_url, c, reel["caption"])
-    log.info("Face-swap completed. Output file: static/output.mp4")
+    selected: dict[str, Any] | None = None
+    swapped_url = ""
+    caption = ""
+    for index, reel in enumerate(candidates, start=1):
+        caption = clean_caption(reel["caption"])
+        log.info("Face-swap candidate %d/%d: Reel %s (%.2f seconds).",
+                 index, len(candidates), reel["id"], reel["duration"])
+        try:
+            swapped_url = swap_face(reel["url"], c.face_image_url, c, caption)
+        except (PipelineError, ValueError, RuntimeError, requests.RequestException) as exc:
+            _record_swap_skip(history, reel, exc)
+            posted.add(str(reel["id"]))
+            save_history(history, history_path)
+            log.warning("Reel %s face-swap rejected; trying next candidate: %s", reel["id"], exc)
+            continue
+        selected = reel
+        break
+    if selected is None:
+        raise PipelineError(f"All {len(candidates)} eligible Reel candidates failed face-swap; nothing was published.")
+    reel = selected
+    log.info("Face-swap passed. Output file: static/output.mp4")
 
     # Step 2: Upload processed video to GitHub Release (removes tunnel dependency)
     video_path = Path("static/output.mp4")
@@ -1014,7 +1012,7 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
         log.warning("Using fallback swapped_url: %s", public_video_url)
 
     # Step 3: Create Instagram container using the (GitHub Release or fallback) video URL
-    container_id = create_ig_reel_container(c, public_video_url, reel["caption"])
+    container_id = create_ig_reel_container(c, public_video_url, caption)
     log.info("Instagram container created.")
 
     # Step 4: Wait for Instagram container to be ready (fixed polling: 10s interval, max 3 min)

@@ -1,0 +1,79 @@
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import main
+
+
+def config():
+    return main.Config(
+        "apify-test", "apify~instagram-scraper", "reel", (), 5,
+        "custom", "swap-key", "https://swap.example.test", "", "",
+        "https://face.example.test/image.jpg", "ig-user", "ig-token", "v21.0",
+        reel_usernames=main.DEFAULT_REEL_USERNAMES,
+    )
+
+
+def reel(code, plays, caption):
+    return {
+        "shortCode": code,
+        "ownerUsername": main.DEFAULT_REEL_USERNAMES[0],
+        "type": "Video",
+        "url": f"https://www.instagram.com/reel/{code}/",
+        "videoUrl": f"https://media.example.test/{code}.mp4",
+        "videoDuration": 12,
+        "caption": caption,
+        "videoPlayCount": plays,
+    }
+
+
+class RetryAndCaptionTests(unittest.TestCase):
+    def test_candidate_selection_is_bounded_to_five(self):
+        items = [reel(f"candidate-{index}", 100 - index, "caption") for index in range(6)]
+        with patch.object(main.reel_selection, "validate_public_mp4", return_value=True):
+            selected = main.choose_reel_candidates(items, set())
+        self.assertEqual(len(selected), 5)
+        self.assertEqual(selected[0]["id"], "candidate-0")
+
+    def test_swap_failure_is_recorded_and_next_candidate_is_published(self):
+        first = reel("face-fail", 100, "See @original.creator! #style")
+        second = reel("face-pass", 90, "Follow @another.creator for more #reels")
+        with tempfile.TemporaryDirectory() as temp:
+            history_path = Path(temp) / "history.json"
+            with (
+                patch.object(main, "_validate_instagram_token_at_start"),
+                patch.object(main, "fetch_trending_reels", return_value=[first, second]),
+                patch.object(main.reel_selection, "validate_public_mp4", return_value=True),
+                patch.object(main, "swap_face", side_effect=[
+                    ValueError("Insufficient human face detection in reel; refusing to publish unswapped video."),
+                    "https://swap.example.test/output.mp4",
+                ]) as swap,
+                patch.object(main, "_upload_video_to_github_release", return_value="https://cdn.example.test/final.mp4"),
+                patch.object(main, "create_ig_reel_container", return_value="container-id") as create,
+                patch.object(main, "wait_for_ig_container"),
+                patch.object(main, "publish_ig_reel", return_value="published-id"),
+                patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            ):
+                result = main.run_pipeline(config(), history_path)
+
+            self.assertEqual(result, "published-id")
+            self.assertEqual(swap.call_count, 2)
+            self.assertEqual(create.call_args.args[2], "Follow for more #reels")
+            history = json.loads(history_path.read_text(encoding="utf-8"))
+            self.assertEqual(history["skipped"][0]["source_id"], "face-fail")
+            self.assertEqual(history["skipped"][0]["status"], "skipped_no_face")
+            self.assertEqual(history["posted"][0]["source_id"], "face-pass")
+
+    def test_caption_strips_mentions_preserves_safe_hashtags_and_falls_back(self):
+        self.assertEqual(main.clean_caption("New look by @creator! #fashion #reels"),
+                         "New look by #fashion #reels")
+        self.assertEqual(main.clean_caption("@creator.one"), "New reel ✨ #reels")
+        self.assertEqual(main.clean_caption("Contact jane@example.com #style"),
+                         "Contact jane@example.com #style")
+
+
+if __name__ == "__main__":
+    unittest.main()

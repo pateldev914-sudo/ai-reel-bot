@@ -181,13 +181,16 @@ def validate_public_mp4(media_url: str) -> bool:
         return False
 
 
-def choose_reel(
+def choose_reels(
     items: list[dict[str, Any]],
     posted_ids: set[str],
     *,
+    limit: int = 5,
     validate_url: bool = True,
     rejection_counts: dict[str, int] | None = None,
-) -> dict[str, Any]:
+) -> list[dict[str, Any]]:
+    if limit < 1:
+        raise ValueError("Candidate limit must be at least one.")
     counts = rejection_counts if rejection_counts is not None else {}
 
     def reject(reason: str) -> None:
@@ -238,6 +241,16 @@ def choose_reel(
     if not choices:
         raise ValueError("No eligible, unposted reel (1-90 seconds) with a reachable public MP4 URL.")
     choices.sort(key=lambda row: row[0], reverse=True)
-    _, rid, item, duration, media_url, permalink = choices[0]
-    return {"id": rid, "raw": item, "duration": duration, "url": media_url,
-            "permalink": permalink, "caption": str(item.get("caption") or "Trending reels")}
+    return [
+        {"id": rid, "raw": item, "duration": duration, "url": media_url,
+         "permalink": permalink, "caption": str(item.get("caption") or "Trending reels")}
+        for _, rid, item, duration, media_url, permalink in choices[:limit]
+    ]
+
+
+def choose_reel(
+    items: list[dict[str, Any]], posted_ids: set[str], *, validate_url: bool = True,
+    rejection_counts: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    return choose_reels(items, posted_ids, limit=1, validate_url=validate_url,
+                        rejection_counts=rejection_counts)[0]
