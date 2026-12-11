@@ -95,6 +95,18 @@ class InstagramTokenNormalizationTests(unittest.TestCase):
         self.assertEqual(refreshed, "EAAfirstwrappedpart")
         detect.assert_called_once_with("EAAfirstwrappedpart", "123456", "secret")
 
+    def test_config_defaults_to_reel_scraper_and_configures_usernames(self):
+        with (
+            patch.dict("os.environ", {
+                "APIFY_REEL_USERNAMES": "@instagram, creators ,@voguemagazine",
+            }, clear=True),
+            patch.object(main, "load_dotenv"),
+        ):
+            config = main.Config.from_env(live=False)
+
+        self.assertEqual(config.actor_id, "apify~instagram-reel-scraper")
+        self.assertEqual(config.reel_usernames, ("instagram", "creators", "voguemagazine"))
+
 
 class ApifyInputTests(unittest.TestCase):
     def test_reel_mode_uses_hashtag_search(self):
@@ -117,8 +129,19 @@ class ApifyInputTests(unittest.TestCase):
         for payload in payloads:
             self.assertEqual(payload["searchType"], "hashtag")
             self.assertEqual(payload["resultsType"], "posts")
-            self.assertEqual(payload["onlyPostsNewerThan"], "7 days")
+            self.assertEqual(payload["onlyPostsNewerThan"], "3 days")
             self.assertEqual(payload["resultsLimit"], 5)
+
+    def test_dedicated_reel_actor_uses_configured_username_list(self):
+        config = dataclasses.replace(
+            make_config(),
+            actor_id=main.DEFAULT_APIFY_ACTOR_ID,
+            reel_usernames=("instagram", "creators"),
+        )
+        self.assertEqual(
+            main._feed_payloads(config),
+            [{"username": ["instagram", "creators"], "resultsLimit": 5}],
+        )
 
     def test_result_limit_is_capped_at_ten_per_keyword(self):
         config = dataclasses.replace(make_config(), result_limit=20)
@@ -185,6 +208,25 @@ class ApifyRetryTests(unittest.TestCase):
         self.assertEqual(result, [ITEM])
         self.assertEqual(run.call_count, 2)
 
+    def test_dedicated_actor_falls_back_to_hashtags_when_no_reels_found(self):
+        config = dataclasses.replace(make_config(), actor_id=main.DEFAULT_APIFY_ACTOR_ID)
+        with patch.object(main, "_run_apify", side_effect=[[], [ITEM]]) as run:
+            result = main.fetch_trending_reels(config)
+
+        self.assertEqual(result, [ITEM])
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[0].kwargs["actor_id"], main.DEFAULT_APIFY_ACTOR_ID)
+        self.assertEqual(run.call_args_list[0].args[1]["username"], list(config.reel_usernames))
+        self.assertEqual(run.call_args_list[1].kwargs["actor_id"], main.FALLBACK_APIFY_ACTOR_ID)
+
+    def test_stops_after_first_keyword_yields_an_eligible_reel(self):
+        config = dataclasses.replace(make_config(), keywords=("ootd", "grwm"))
+        with patch.object(main, "_run_apify", return_value=[ITEM]) as run:
+            result = main.fetch_trending_reels(config)
+
+        self.assertEqual(result, [ITEM])
+        self.assertEqual(run.call_count, 1)
+
     def test_apify_request_sets_bounded_runtime_and_memory(self):
         class Response:
             status_code = 200
@@ -193,9 +235,9 @@ class ApifyRetryTests(unittest.TestCase):
 
         with patch.object(main.requests, "post", return_value=Response()) as post:
             main._run_apify(make_config(), main.apify_input(make_config()))
-        self.assertEqual(post.call_args.kwargs["params"]["timeout"], 180)
+        self.assertEqual(post.call_args.kwargs["params"]["timeout"], 60)
         self.assertEqual(post.call_args.kwargs["params"]["memory"], 2048)
-        self.assertEqual(post.call_args.kwargs["timeout"], (30, 210))
+        self.assertEqual(post.call_args.kwargs["timeout"], (30, 90))
 
 
 if __name__ == "__main__":

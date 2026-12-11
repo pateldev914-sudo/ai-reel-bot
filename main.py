@@ -17,7 +17,10 @@ GITHUB_REPO_NAME = "ai-reel-bot"
 BASE_DIR = Path(__file__).resolve().parent
 HISTORY_PATH = BASE_DIR / "history.json"
 MAX_REEL_SECONDS = 90
-APIFY_TIMEOUT_SECONDS = 180
+DEFAULT_APIFY_ACTOR_ID = "apify~instagram-reel-scraper"
+FALLBACK_APIFY_ACTOR_ID = "apify~instagram-scraper"
+DEFAULT_REEL_USERNAMES = ("instagram", "creators", "voguemagazine")
+APIFY_TIMEOUT_SECONDS = 60
 APIFY_MEMORY_MBYTES = 2048
 APIFY_MAX_RESULTS_PER_QUERY = 10
 SWAP_TIMEOUT_SECONDS = 1800
@@ -46,14 +49,20 @@ class Config:
     ig_user_id: str
     ig_access_token: str
     graph_version: str
+    reel_usernames: tuple[str, ...] = DEFAULT_REEL_USERNAMES
 
     @classmethod
     def from_env(cls, live: bool) -> "Config":
         load_dotenv(BASE_DIR / ".env", override=False)
         provider = (os.getenv("SWAP_PROVIDER") or "local").strip().lower()
+        reel_usernames = tuple(
+            name.strip().lstrip("@")
+            for name in (os.getenv("APIFY_REEL_USERNAMES") or "").split(",")
+            if name.strip().lstrip("@")
+        ) or DEFAULT_REEL_USERNAMES
         c = cls(
             apify_token=os.getenv("APIFY_TOKEN", "").strip(),
-            actor_id=(os.getenv("APIFY_ACTOR_ID") or "apify~instagram-scraper").strip(),
+            actor_id=(os.getenv("APIFY_ACTOR_ID") or DEFAULT_APIFY_ACTOR_ID).strip(),
             search_mode=(os.getenv("APIFY_SEARCH_MODE") or "reel").strip().lower(),
             keywords=tuple(x.strip().lstrip("#") for x in (os.getenv("APIFY_KEYWORDS") or "reels,trending,ootd,grwm").split(",") if x.strip()),
             result_limit=int(os.getenv("APIFY_RESULT_LIMIT") or "10"),
@@ -66,6 +75,7 @@ class Config:
             ig_user_id=os.getenv("IG_USER_ID", "").strip(),
             ig_access_token=_normalize_access_token(os.getenv("IG_ACCESS_TOKEN", "")),
             graph_version=_graph_version(),
+            reel_usernames=reel_usernames,
         )
         if c.search_mode not in {"reel", "hashtag"}:
             raise PipelineError("APIFY_SEARCH_MODE must be reel or hashtag.")
@@ -627,30 +637,46 @@ def apify_input(c: Config, direct_urls: list[str] | None = None) -> dict[str, An
     # The Instagram scraper's documented post result type is "posts".
     # Reel eligibility is filtered locally by media, duration, and URL metadata.
     return {"search": hashtag, "searchType": "hashtag", "resultsType": "posts",
-            "resultsLimit": limit, "searchLimit": limit, "onlyPostsNewerThan": "7 days"}
+            "resultsLimit": limit, "searchLimit": limit, "onlyPostsNewerThan": "3 days"}
+
+def _reel_scraper_input(c: Config, direct_urls: list[str] | None = None) -> dict[str, Any]:
+    if direct_urls:
+        return {"directUrls": direct_urls}
+    return {
+        "username": list(c.reel_usernames),
+        "resultsLimit": min(c.result_limit, APIFY_MAX_RESULTS_PER_QUERY),
+    }
 
 def _feed_payloads(c: Config) -> list[dict[str, Any]]:
-    """Search recent posts with a small limit for each configured hashtag."""
+    """Build the primary actor input or recent hashtag fallback inputs."""
+    if c.actor_id == DEFAULT_APIFY_ACTOR_ID:
+        return [_reel_scraper_input(c)]
     return [
         apify_input(dataclass_replace(c, keywords=(keyword,)))
         for keyword in c.keywords
     ]
 
-def _run_apify(c: Config, payload: dict[str, Any]) -> list[dict[str, Any]]:
-    actor = quote(c.actor_id.replace("/", "~"), safe="~")
+def _run_apify(
+    c: Config,
+    payload: dict[str, Any],
+    *,
+    actor_id: str | None = None,
+    timeout_seconds: int = APIFY_TIMEOUT_SECONDS,
+) -> list[dict[str, Any]]:
+    actor = quote((actor_id or c.actor_id).replace("/", "~"), safe="~")
     url = f"https://api.apify.com/v2/acts/{actor}/run-sync-get-dataset-items"
     for attempt in range(3):
         try:
             r = requests.post(url, params={
                     "clean": "true",
                     "format": "json",
-                    "timeout": APIFY_TIMEOUT_SECONDS,
+                    "timeout": timeout_seconds,
                     "memory": APIFY_MEMORY_MBYTES,
                 },
                 headers={"Authorization": f"Bearer {c.apify_token}"},
-                json=payload, timeout=(30, APIFY_TIMEOUT_SECONDS + 30))
+                json=payload, timeout=(30, timeout_seconds + 30))
         except requests.Timeout as exc:
-            raise PipelineError(f"Apify request timed out after {APIFY_TIMEOUT_SECONDS} seconds: {exc}")
+            raise PipelineError(f"Apify request timed out after {timeout_seconds} seconds: {exc}")
         except requests.ConnectionError as exc:
             if attempt < 2:
                 delay = (5, 15)[attempt]
@@ -682,31 +708,66 @@ def _run_apify(c: Config, payload: dict[str, Any]) -> list[dict[str, Any]]:
             raise PipelineError("Apify response was not a list.")
         return [x for x in data if isinstance(x, dict)]
 
+def _is_transient_apify_error(exc: PipelineError) -> bool:
+    message = str(exc)
+    return (
+        ("Apify HTTP 400" in message and
+         any(value in message for value in ("TIMED-OUT", "timed out", "run-failed")))
+        or any(value in message for value in (
+            "Apify HTTP 408", "Apify HTTP 425", "Apify HTTP 429", "Apify HTTP 5",
+            "timed out", "lost its connection",
+        ))
+    )
+
 def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
     if not c.apify_token:
         raise PipelineError("APIFY_TOKEN is required.")
     items: list[dict[str, Any]] = []
     last_transient_error: PipelineError | None = None
-    for payload in _feed_payloads(c):
+
+    primary_actor = c.actor_id
+    fallback_actor = FALLBACK_APIFY_ACTOR_ID
+    if primary_actor != fallback_actor:
+        primary_payloads = _feed_payloads(c)
+        for payload in primary_payloads:
+            try:
+                results = _run_apify(
+                    c, payload, actor_id=primary_actor, timeout_seconds=APIFY_TIMEOUT_SECONDS
+                )
+            except PipelineError as exc:
+                log.warning("Primary Apify actor failed; trying hashtag fallback: %s", exc)
+                last_transient_error = exc
+                break
+            items.extend(results)
+            if any(_has_eligible_video_metadata(item) for item in results):
+                log.info("Primary Apify actor returned %d candidates with an eligible Reel.", len(results))
+                return results
+            log.warning("Primary Apify actor returned no eligible Reels; trying hashtag fallback.")
+
+    hashtag_config = dataclass_replace(c, actor_id=fallback_actor)
+    for payload in [
+        apify_input(dataclass_replace(hashtag_config, keywords=(keyword,)))
+        for keyword in c.keywords
+    ]:
         try:
-            results = _run_apify(c, payload)
-        except PipelineError as exc:
-            message = str(exc)
-            transient_actor_timeout = (
-                "Apify HTTP 400" in message
-                and ("TIMED-OUT" in message or "timed out" in message or "run-failed" in message)
+            results = _run_apify(
+                c, payload, actor_id=fallback_actor, timeout_seconds=APIFY_TIMEOUT_SECONDS
             )
-            if transient_actor_timeout or "Apify HTTP 408" in message or "Apify HTTP 425" in message or "Apify HTTP 429" in message or "Apify HTTP 5" in message or "timed out" in message or "lost its connection" in message:
+        except PipelineError as exc:
+            if _is_transient_apify_error(exc):
                 last_transient_error = exc
                 log.warning("Apify keyword search failed transiently; trying the next keyword: %s", exc)
                 continue
             raise
+        if any(_has_eligible_video_metadata(item) for item in results):
+            log.info("Apify returned %d candidates with an eligible Reel for hashtag %s.",
+                     len(results), payload["search"])
+            return results
         items.extend(results)
-        log.info("Apify returned %d candidates for hashtag %s.", len(results), payload["search"])
+        log.info("Apify returned %d candidates for hashtag %s; none were eligible Reels.",
+                 len(results), payload["search"])
     if not items and last_transient_error is not None:
         raise last_transient_error
-    if any(_has_eligible_video_metadata(x) for x in items):
-        return items
     direct_urls = []
     for item in items:
         permalink = first(item, ("url", "permalink", "postUrl"))
@@ -724,7 +785,10 @@ def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
         if len(direct_urls) >= min(c.result_limit, 10):
             break
     if direct_urls:
-        details = _run_apify(c, apify_input(c, direct_urls=direct_urls))
+        details = _run_apify(
+            c, apify_input(hashtag_config, direct_urls=direct_urls),
+            actor_id=fallback_actor, timeout_seconds=APIFY_TIMEOUT_SECONDS,
+        )
         log.info("Direct Reel detail lookup returned %d item(s) for %d candidates.",
             len(details), len(direct_urls))
         for detail in details[:10]:
