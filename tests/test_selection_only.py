@@ -95,7 +95,7 @@ class InstagramTokenNormalizationTests(unittest.TestCase):
         self.assertEqual(refreshed, "EAAfirstwrappedpart")
         detect.assert_called_once_with("EAAfirstwrappedpart", "123456", "secret")
 
-    def test_config_defaults_to_reel_scraper_and_configures_usernames(self):
+    def test_config_defaults_to_authorized_scraper_and_configures_usernames(self):
         with (
             patch.dict("os.environ", {
                 "APIFY_REEL_USERNAMES": "@instagram, creators ,@voguemagazine",
@@ -104,7 +104,7 @@ class InstagramTokenNormalizationTests(unittest.TestCase):
         ):
             config = main.Config.from_env(live=False)
 
-        self.assertEqual(config.actor_id, "apify~instagram-reel-scraper")
+        self.assertEqual(config.actor_id, "apify~instagram-scraper")
         self.assertEqual(config.reel_usernames, ("instagram", "creators", "voguemagazine"))
 
 
@@ -124,7 +124,7 @@ class ApifyInputTests(unittest.TestCase):
 
     def test_feed_payloads_search_each_keyword_with_recent_post_limit(self):
         config = dataclasses.replace(make_config(), keywords=("ootd", "grwm"))
-        payloads = main._feed_payloads(config)
+        payloads = main._hashtag_payloads(config)
         self.assertEqual([payload["search"] for payload in payloads], ["ootd", "grwm"])
         for payload in payloads:
             self.assertEqual(payload["searchType"], "hashtag")
@@ -132,20 +132,30 @@ class ApifyInputTests(unittest.TestCase):
             self.assertEqual(payload["onlyPostsNewerThan"], "3 days")
             self.assertEqual(payload["resultsLimit"], 5)
 
-    def test_dedicated_reel_actor_uses_configured_username_list(self):
+    def test_profile_payloads_use_reels_urls_for_configured_usernames(self):
         config = dataclasses.replace(
             make_config(),
-            actor_id=main.DEFAULT_APIFY_ACTOR_ID,
-            reel_usernames=("instagram", "creators"),
+            reel_usernames=("instagram", "9gag"),
         )
         self.assertEqual(
             main._feed_payloads(config),
-            [{"username": ["instagram", "creators"], "resultsLimit": 5}],
+            [
+                {
+                    "directUrls": ["https://www.instagram.com/instagram/reels/"],
+                    "resultsType": "posts",
+                    "resultsLimit": 10,
+                },
+                {
+                    "directUrls": ["https://www.instagram.com/9gag/reels/"],
+                    "resultsType": "posts",
+                    "resultsLimit": 10,
+                },
+            ],
         )
 
     def test_result_limit_is_capped_at_ten_per_keyword(self):
         config = dataclasses.replace(make_config(), result_limit=20)
-        payload = main._feed_payloads(config)[0]
+        payload = main._hashtag_payloads(config)[0]
         self.assertEqual(payload["resultsLimit"], 10)
         self.assertEqual(payload["searchLimit"], 10)
 
@@ -177,8 +187,8 @@ class ApifyRetryTests(unittest.TestCase):
         self.assertEqual(post.call_count, 1)
         sleep.assert_not_called()
 
-    def test_next_keyword_is_used_after_primary_timeout(self):
-        config = dataclasses.replace(make_config(), keywords=("ootd", "grwm"))
+    def test_next_profile_is_used_after_primary_timeout(self):
+        config = dataclasses.replace(make_config(), reel_usernames=("instagram", "creators"))
         with patch.object(
             main,
             "_run_apify",
@@ -192,8 +202,8 @@ class ApifyRetryTests(unittest.TestCase):
         self.assertEqual(result, [ITEM])
         self.assertEqual(run.call_count, 2)
 
-    def test_next_keyword_is_used_after_http400_actor_timeout(self):
-        config = dataclasses.replace(make_config(), keywords=("ootd", "grwm"))
+    def test_next_profile_is_used_after_http400_actor_timeout(self):
+        config = dataclasses.replace(make_config(), reel_usernames=("instagram", "creators"))
         timeout_message = (
             "Apify HTTP 400: {'type': 'run-failed', "
             "'message': 'Actor run did not succeed (status: TIMED-OUT).'}"
@@ -208,19 +218,29 @@ class ApifyRetryTests(unittest.TestCase):
         self.assertEqual(result, [ITEM])
         self.assertEqual(run.call_count, 2)
 
-    def test_dedicated_actor_falls_back_to_hashtags_when_no_reels_found(self):
-        config = dataclasses.replace(make_config(), actor_id=main.DEFAULT_APIFY_ACTOR_ID)
-        with patch.object(main, "_run_apify", side_effect=[[], [ITEM]]) as run:
+    def test_hashtag_fallback_runs_only_after_all_profiles_are_checked(self):
+        config = dataclasses.replace(
+            make_config(),
+            reel_usernames=("instagram", "creators"),
+            keywords=("ootd", "grwm"),
+        )
+        with patch.object(
+            main, "_run_apify",
+            side_effect=[[{"type": "Image"}], [{"type": "Image"}], [ITEM]],
+        ) as run:
             result = main.fetch_trending_reels(config)
 
         self.assertEqual(result, [ITEM])
-        self.assertEqual(run.call_count, 2)
-        self.assertEqual(run.call_args_list[0].kwargs["actor_id"], main.DEFAULT_APIFY_ACTOR_ID)
-        self.assertEqual(run.call_args_list[0].args[1]["username"], list(config.reel_usernames))
-        self.assertEqual(run.call_args_list[1].kwargs["actor_id"], main.FALLBACK_APIFY_ACTOR_ID)
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(run.call_args_list[0].args[1]["directUrls"],
+                         ["https://www.instagram.com/instagram/reels/"])
+        self.assertEqual(run.call_args_list[1].args[1]["directUrls"],
+                         ["https://www.instagram.com/creators/reels/"])
+        self.assertEqual(run.call_args_list[2].args[1]["search"], "ootd")
+        self.assertEqual(run.call_args_list[2].kwargs["actor_id"], main.FALLBACK_APIFY_ACTOR_ID)
 
-    def test_stops_after_first_keyword_yields_an_eligible_reel(self):
-        config = dataclasses.replace(make_config(), keywords=("ootd", "grwm"))
+    def test_stops_after_first_profile_yields_an_eligible_reel(self):
+        config = dataclasses.replace(make_config(), reel_usernames=("instagram", "creators"))
         with patch.object(main, "_run_apify", return_value=[ITEM]) as run:
             result = main.fetch_trending_reels(config)
 

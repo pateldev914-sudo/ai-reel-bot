@@ -99,11 +99,11 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.selection_only
         env:
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
-          APIFY_ACTOR_ID: ${{ vars.APIFY_ACTOR_ID || 'apify~instagram-reel-scraper' }}
+          APIFY_ACTOR_ID: ${{ vars.APIFY_ACTOR_ID || 'apify~instagram-scraper' }}
           APIFY_SEARCH_MODE: ${{ vars.APIFY_SEARCH_MODE || 'hashtag' }}
           APIFY_KEYWORDS: ${{ vars.APIFY_KEYWORDS || 'reels,trending,ootd,grwm' }}
           APIFY_RESULT_LIMIT: ${{ vars.APIFY_RESULT_LIMIT || '10' }}
-          APIFY_REEL_USERNAMES: ${{ vars.APIFY_REEL_USERNAMES || 'instagram,creators,voguemagazine' }}
+          APIFY_REEL_USERNAMES: ${{ vars.APIFY_REEL_USERNAMES || 'instagram,creators,9gag,pubity,fashion' }}
         run: python main.py --selection-only
 
       - name: Install open-source CPU face-swap dependencies
@@ -142,11 +142,11 @@ jobs:
         if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only)
         env:
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
-          APIFY_ACTOR_ID: ${{ vars.APIFY_ACTOR_ID || 'apify~instagram-reel-scraper' }}
+          APIFY_ACTOR_ID: ${{ vars.APIFY_ACTOR_ID || 'apify~instagram-scraper' }}
           APIFY_SEARCH_MODE: ${{ vars.APIFY_SEARCH_MODE || 'hashtag' }}
           APIFY_KEYWORDS: ${{ vars.APIFY_KEYWORDS || 'reels,trending,ootd,grwm' }}
           APIFY_RESULT_LIMIT: ${{ vars.APIFY_RESULT_LIMIT || '10' }}
-          APIFY_REEL_USERNAMES: ${{ vars.APIFY_REEL_USERNAMES || 'instagram,creators,voguemagazine' }}
+          APIFY_REEL_USERNAMES: ${{ vars.APIFY_REEL_USERNAMES || 'instagram,creators,9gag,pubity,fashion' }}
           FACE_IMAGE_URL: ${{ secrets.FACE_IMAGE_URL }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_APP_ID: ${{ secrets.IG_APP_ID }}

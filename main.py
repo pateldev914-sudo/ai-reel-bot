@@ -17,9 +17,9 @@ GITHUB_REPO_NAME = "ai-reel-bot"
 BASE_DIR = Path(__file__).resolve().parent
 HISTORY_PATH = BASE_DIR / "history.json"
 MAX_REEL_SECONDS = 90
-DEFAULT_APIFY_ACTOR_ID = "apify~instagram-reel-scraper"
+DEFAULT_APIFY_ACTOR_ID = "apify~instagram-scraper"
 FALLBACK_APIFY_ACTOR_ID = "apify~instagram-scraper"
-DEFAULT_REEL_USERNAMES = ("instagram", "creators", "voguemagazine")
+DEFAULT_REEL_USERNAMES = ("instagram", "creators", "9gag", "pubity", "fashion")
 APIFY_TIMEOUT_SECONDS = 60
 APIFY_MEMORY_MBYTES = 2048
 APIFY_MAX_RESULTS_PER_QUERY = 10
@@ -639,22 +639,27 @@ def apify_input(c: Config, direct_urls: list[str] | None = None) -> dict[str, An
     return {"search": hashtag, "searchType": "hashtag", "resultsType": "posts",
             "resultsLimit": limit, "searchLimit": limit, "onlyPostsNewerThan": "3 days"}
 
-def _reel_scraper_input(c: Config, direct_urls: list[str] | None = None) -> dict[str, Any]:
-    if direct_urls:
-        return {"directUrls": direct_urls}
-    return {
-        "username": list(c.reel_usernames),
-        "resultsLimit": min(c.result_limit, APIFY_MAX_RESULTS_PER_QUERY),
-    }
+def _profile_payloads(c: Config) -> list[dict[str, Any]]:
+    return [
+        {
+            "directUrls": [f"https://www.instagram.com/{username}/reels/"],
+            "resultsType": "posts",
+            "resultsLimit": APIFY_MAX_RESULTS_PER_QUERY,
+        }
+        for username in c.reel_usernames
+    ]
 
-def _feed_payloads(c: Config) -> list[dict[str, Any]]:
-    """Build the primary actor input or recent hashtag fallback inputs."""
-    if c.actor_id == DEFAULT_APIFY_ACTOR_ID:
-        return [_reel_scraper_input(c)]
+def _hashtag_payloads(c: Config) -> list[dict[str, Any]]:
     return [
         apify_input(dataclass_replace(c, keywords=(keyword,)))
         for keyword in c.keywords
     ]
+
+def _feed_payloads(c: Config) -> list[dict[str, Any]]:
+    """Build primary profile sources or recent hashtag inputs for custom actors."""
+    if c.actor_id == DEFAULT_APIFY_ACTOR_ID:
+        return _profile_payloads(c)
+    return _hashtag_payloads(c)
 
 def _run_apify(
     c: Config,
@@ -723,40 +728,37 @@ def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
     if not c.apify_token:
         raise PipelineError("APIFY_TOKEN is required.")
     items: list[dict[str, Any]] = []
-    last_transient_error: PipelineError | None = None
+    last_apify_error: PipelineError | None = None
 
-    primary_actor = c.actor_id
-    fallback_actor = FALLBACK_APIFY_ACTOR_ID
-    if primary_actor != fallback_actor:
-        primary_payloads = _feed_payloads(c)
-        for payload in primary_payloads:
-            try:
-                results = _run_apify(
-                    c, payload, actor_id=primary_actor, timeout_seconds=APIFY_TIMEOUT_SECONDS
-                )
-            except PipelineError as exc:
-                log.warning("Primary Apify actor failed; trying hashtag fallback: %s", exc)
-                last_transient_error = exc
-                break
-            items.extend(results)
-            if any(_has_eligible_video_metadata(item) for item in results):
-                log.info("Primary Apify actor returned %d candidates with an eligible Reel.", len(results))
-                return results
-            log.warning("Primary Apify actor returned no eligible Reels; trying hashtag fallback.")
-
-    hashtag_config = dataclass_replace(c, actor_id=fallback_actor)
-    for payload in [
-        apify_input(dataclass_replace(hashtag_config, keywords=(keyword,)))
-        for keyword in c.keywords
-    ]:
+    for payload in _feed_payloads(c):
         try:
             results = _run_apify(
-                c, payload, actor_id=fallback_actor, timeout_seconds=APIFY_TIMEOUT_SECONDS
+                c, payload, actor_id=c.actor_id, timeout_seconds=APIFY_TIMEOUT_SECONDS
+            )
+        except PipelineError as exc:
+            last_apify_error = exc
+            source = payload["directUrls"][0] if "directUrls" in payload else payload["search"]
+            log.warning("Apify source %s failed; trying the next source: %s", source, exc)
+            continue
+        if any(_has_eligible_video_metadata(item) for item in results):
+            source = payload["directUrls"][0] if "directUrls" in payload else payload["search"]
+            log.info("Apify returned %d candidates with an eligible Reel from %s.", len(results), source)
+            return results
+        items.extend(results)
+        source = payload["directUrls"][0] if "directUrls" in payload else payload["search"]
+        log.info("Apify returned %d candidates from %s; none were eligible Reels.", len(results), source)
+
+    hashtag_config = dataclass_replace(c, actor_id=FALLBACK_APIFY_ACTOR_ID)
+    for payload in _hashtag_payloads(hashtag_config):
+        try:
+            results = _run_apify(
+                c, payload, actor_id=FALLBACK_APIFY_ACTOR_ID,
+                timeout_seconds=APIFY_TIMEOUT_SECONDS,
             )
         except PipelineError as exc:
             if _is_transient_apify_error(exc):
-                last_transient_error = exc
-                log.warning("Apify keyword search failed transiently; trying the next keyword: %s", exc)
+                last_apify_error = exc
+                log.warning("Apify hashtag fallback failed transiently; trying the next keyword: %s", exc)
                 continue
             raise
         if any(_has_eligible_video_metadata(item) for item in results):
@@ -766,8 +768,8 @@ def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
         items.extend(results)
         log.info("Apify returned %d candidates for hashtag %s; none were eligible Reels.",
                  len(results), payload["search"])
-    if not items and last_transient_error is not None:
-        raise last_transient_error
+    if not items and last_apify_error is not None:
+        raise last_apify_error
     direct_urls = []
     for item in items:
         permalink = first(item, ("url", "permalink", "postUrl"))
@@ -787,7 +789,7 @@ def fetch_trending_reels(c: Config) -> list[dict[str, Any]]:
     if direct_urls:
         details = _run_apify(
             c, apify_input(hashtag_config, direct_urls=direct_urls),
-            actor_id=fallback_actor, timeout_seconds=APIFY_TIMEOUT_SECONDS,
+            actor_id=FALLBACK_APIFY_ACTOR_ID, timeout_seconds=APIFY_TIMEOUT_SECONDS,
         )
         log.info("Direct Reel detail lookup returned %d item(s) for %d candidates.",
             len(details), len(direct_urls))
