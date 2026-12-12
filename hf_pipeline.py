@@ -309,6 +309,12 @@ def _run_space(space_id: str, stage: str, *, image_path: Path,
                                     positive_prompt=positive_prompt, motion_prompt=motion_prompt)
             predict_kwargs = {"api_name": api_name} if api_name is not None else {"fn_index": fn_index}
             result = client.predict(*args, **predict_kwargs)
+            log.info(
+                "HF %s Space %s raw result shape: %s",
+                stage,
+                space_id,
+                repr(result)[:500].replace(token, "<redacted>") if token else repr(result)[:500],
+            )
             output_index = _output_component_index(schema, "video" if stage != "outfit" else "image")
             if isinstance(result, (tuple, list)):
                 candidates = []
