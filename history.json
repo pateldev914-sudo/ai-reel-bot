@@ -20,6 +20,35 @@
       "posted_at": "2026-12-11T20:47:28.854287+00:00"
     }
   ],
-  "skipped": [],
-  "creator_rotation_index": 1
+  "skipped": [
+    {
+      "source_id": "DgVapGdR-H1",
+      "source_reel_url": "https://www.instagram.com/p/DgVapGdR-H1/",
+      "status": "skipped_no_face",
+      "reason": "swap_failure",
+      "skipped_at": "2026-12-12T09:46:41.241145+00:00"
+    },
+    {
+      "source_id": "DgzvPxtTUVP",
+      "source_reel_url": "https://www.instagram.com/p/DgzvPxtTUVP/",
+      "status": "skipped_no_face",
+      "reason": "swap_failure",
+      "skipped_at": "2026-12-12T09:47:12.412639+00:00"
+    },
+    {
+      "source_id": "Dg0DuccyJ_o",
+      "source_reel_url": "https://www.instagram.com/p/Dg0DuccyJ_o/",
+      "status": "skipped_no_face",
+      "reason": "swap_failure",
+      "skipped_at": "2026-12-12T09:47:43.755208+00:00"
+    },
+    {
+      "source_id": "Dg18coeRACY",
+      "source_reel_url": "https://www.instagram.com/p/Dg18coeRACY/",
+      "status": "skipped_no_face",
+      "reason": "swap_failure",
+      "skipped_at": "2026-12-12T09:48:16.369203+00:00"
+    }
+  ],
+  "creator_rotation_index": 2
 }
