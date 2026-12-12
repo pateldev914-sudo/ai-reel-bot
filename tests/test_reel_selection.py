@@ -74,6 +74,22 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(selected["duration"], 15)
 
     @patch.object(selector, "validate_public_mp4", return_value=True)
+    def test_candidate_order_prioritizes_5_to_15_then_15_to_25_then_longer(self, _validate):
+        items = [
+            {"type": "Video", "shortCode": "long-high", "videoUrl": "https://cdn.test/long-high.mp4", "duration": 40, "videoPlayCount": 1000},
+            {"type": "Video", "shortCode": "mid-high", "videoUrl": "https://cdn.test/mid-high.mp4", "duration": 20, "videoPlayCount": 200},
+            {"type": "Video", "shortCode": "short-low", "videoUrl": "https://cdn.test/short-low.mp4", "duration": 12, "videoPlayCount": 1},
+            {"type": "Video", "shortCode": "mid-low", "videoUrl": "https://cdn.test/mid-low.mp4", "duration": 25, "videoPlayCount": 3},
+            {"type": "Video", "shortCode": "short-high", "videoUrl": "https://cdn.test/short-high.mp4", "duration": 15, "videoPlayCount": 20},
+            {"type": "Video", "shortCode": "tiny", "videoUrl": "https://cdn.test/tiny.mp4", "duration": 2, "videoPlayCount": 500},
+            {"type": "Video", "shortCode": "long-low", "videoUrl": "https://cdn.test/long-low.mp4", "duration": 30, "videoPlayCount": 1},
+        ]
+        selected = selector.choose_reels(items, set(), limit=7)
+        self.assertEqual([reel["id"] for reel in selected], [
+            "short-high", "short-low", "mid-high", "mid-low", "tiny", "long-high", "long-low",
+        ])
+
+    @patch.object(selector, "validate_public_mp4", return_value=True)
     def test_accepts_90_seconds_and_display_url_mp4(self, _validate):
         selected = selector.choose_reel([{
             "type": "Video", "shortCode": "ninety", "duration": 90,

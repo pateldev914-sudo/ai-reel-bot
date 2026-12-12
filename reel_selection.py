@@ -61,6 +61,17 @@ def _duration(item: dict[str, Any]) -> float | None:
     return None
 
 
+def duration_priority(duration: float) -> int:
+    """Prefer 5–15s Reels, then 15–25s, then sub-5s, then longer clips."""
+    if 5 <= duration <= 15:
+        return 0
+    if 15 < duration <= 25:
+        return 1
+    if duration < 5:
+        return 2
+    return 3
+
+
 def _media_kind(item: dict[str, Any]) -> str:
     values = []
     explicit_video = False
@@ -240,7 +251,10 @@ def choose_reels(
         choices.append((score, rid, item, duration, media_url, permalink))
     if not choices:
         raise ValueError("No eligible, unposted reel (1-90 seconds) with a reachable public MP4 URL.")
-    choices.sort(key=lambda row: row[0], reverse=True)
+    # Duration tier comes before popularity so expensive long clips cannot
+    # crowd short clips out of the bounded candidate list. Keep popularity
+    # ordering within each tier.
+    choices.sort(key=lambda row: (duration_priority(row[3]), -row[0]))
     return [
         {"id": rid, "raw": item, "duration": duration, "url": media_url,
          "permalink": permalink, "caption": str(item.get("caption") or "Trending reels")}

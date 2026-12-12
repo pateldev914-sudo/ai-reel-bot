@@ -773,6 +773,9 @@ def choose_reel_candidates(items: list[dict[str, Any]], posted_ids: set[str], *,
         if "No eligible" in str(exc):
             return []
         raise PipelineError(f"{exc} (candidate rejections: {summary or 'none'})") from exc
+    # Keep the run-level contract explicit: the five candidates sent into the
+    # costly generation stages start with the ZeroGPU-friendly duration tiers.
+    selected.sort(key=lambda reel: reel_selection.duration_priority(float(reel["duration"])))
     return selected
 
 def clean_caption(caption: str, fallback: str = "New reel ✨ #reels") -> str:

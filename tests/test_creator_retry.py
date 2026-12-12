@@ -38,6 +38,16 @@ class RetryAndCaptionTests(unittest.TestCase):
         self.assertEqual(len(selected), 5)
         self.assertEqual(selected[0]["id"], "candidate-0")
 
+    def test_main_candidate_picker_prioritizes_short_duration_tiers(self):
+        items = [
+            {**reel("long", 1000, "caption"), "videoDuration": 40},
+            {**reel("mid", 100, "caption"), "videoDuration": 20},
+            {**reel("short", 1, "caption"), "videoDuration": 12},
+        ]
+        with patch.object(main.reel_selection, "validate_public_mp4", return_value=True):
+            selected = main.choose_reel_candidates(items, set())
+        self.assertEqual([item["id"] for item in selected], ["short", "mid", "long"])
+
     def test_swap_failure_is_recorded_and_next_candidate_is_published(self):
         first = reel("face-fail", 100, "See @original.creator! #style")
         second = reel("face-pass", 90, "Follow @another.creator for more #reels")
