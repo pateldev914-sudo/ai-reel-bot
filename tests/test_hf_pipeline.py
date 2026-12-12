@@ -181,6 +181,29 @@ class HFStageTests(unittest.TestCase):
                     client_factory=factory, file_handler=lambda path: path, output_dir=Path(temp),
                 )
 
+    def test_motion_quota_error_is_classified_and_not_wrapped_as_transient(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source, identity, outfit, _motion, _face = self._make_files(temp)
+
+            class QuotaLimitedMotionClient(FakeClient):
+                def predict(self, *args, **kwargs):
+                    raise RuntimeError(
+                        "You have exceeded your free ZeroGPU quota (225s requested vs. 211s left)."
+                    )
+
+            def factory(space_id, **_kwargs):
+                if space_id == "outfit-space":
+                    return FakeClient(OUTFIT_API, (str(outfit), "seed", []), [])
+                return QuotaLimitedMotionClient(MOTION_API, None, [])
+
+            with self.assertRaises(hf_pipeline.HFSpaceQuotaError) as error:
+                hf_pipeline.run_space_pipeline(
+                    source, identity, outfit_space_id="outfit-space", motion_space_id="motion-space",
+                    face_space_id="face-space", local_cpu_fallback=lambda *_: self.fail("unsafe fallback"),
+                    client_factory=factory, file_handler=lambda path: path, output_dir=Path(temp),
+                )
+            self.assertIn("225s requested vs. 211s left", str(error.exception))
+
     def test_motion_503_retries_with_stage_details_then_fails_closed(self):
         with tempfile.TemporaryDirectory() as temp:
             source, identity, outfit, _motion, _face = self._make_files(temp)

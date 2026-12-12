@@ -1229,6 +1229,7 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
         raise PipelineError("No eligible unposted Reel from the eight selected creators.")
 
     selected: dict[str, Any] | None = None
+    quota_error: hf_pipeline.HFSpaceQuotaError | None = None
     swapped_url = ""
     caption = ""
     work_root = BASE_DIR / "work"
@@ -1245,6 +1246,13 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
                     reel["url"], c.face_image_url, c, caption, identity_image_path=identity_image
                 )
             except (PipelineError, ValueError, RuntimeError, requests.RequestException) as exc:
+                if isinstance(exc, hf_pipeline.HFSpaceQuotaError):
+                    quota_error = exc
+                    log.error(
+                        "Hugging Face ZeroGPU quota is insufficient; stopping candidate retries: %s",
+                        exc,
+                    )
+                    break
                 if _is_permanent_content_rejection(exc):
                     _record_swap_skip(history, reel, exc)
                     posted.add(str(reel["id"]))
@@ -1259,6 +1267,11 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
             selected = reel
             break
     if selected is None:
+        if quota_error is not None:
+            raise PipelineError(
+                f"{quota_error}. No Reel was published. Use an HF_TOKEN with enough ZeroGPU quota "
+                "for the motion Space, or configure HF_MOTION_SPACE_ID to a compatible Space."
+            ) from quota_error
         raise PipelineError(f"All {len(candidates)} eligible Reel candidates failed face-swap; nothing was published.")
     reel = selected
     log.info("Face-swap passed. Output file: static/output.mp4")

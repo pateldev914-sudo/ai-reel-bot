@@ -106,6 +106,29 @@ class RetryAndCaptionTests(unittest.TestCase):
                 eligible_again = main.choose_reel_candidates([candidate], main._history_source_ids(history))
             self.assertEqual([item["id"] for item in eligible_again], [candidate["shortCode"]])
 
+    def test_hugging_face_quota_stops_candidate_retries_and_is_not_blacklisted(self):
+        candidates = [reel(f"quota-{index}", 100 - index, "A reel #style") for index in range(3)]
+        quota_error = main.hf_pipeline.HFSpaceQuotaError(
+            "Hugging Face motion Space has insufficient ZeroGPU quota (225s requested vs. 211s left)"
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            history_path = Path(temp) / "history.json"
+            with (
+                patch.object(main, "_validate_instagram_token_at_start"),
+                patch.object(main, "fetch_trending_reels", return_value=candidates),
+                patch.object(main.reel_selection, "validate_public_mp4", return_value=True),
+                patch.object(main, "_prepare_identity_image", return_value=Path(temp) / "identity.png"),
+                patch.object(main, "swap_face", side_effect=quota_error) as swap,
+            ):
+                with self.assertRaisesRegex(
+                    main.PipelineError, "HF_TOKEN with enough ZeroGPU quota"
+                ):
+                    main.run_pipeline(config(), history_path)
+
+            swap.assert_called_once()
+            history = json.loads(history_path.read_text(encoding="utf-8"))
+            self.assertEqual(history["skipped"], [])
+
     def test_caption_strips_mentions_preserves_safe_hashtags_and_falls_back(self):
         self.assertEqual(main.clean_caption("New look by @creator! #fashion #reels"),
                          "New look by #fashion #reels")

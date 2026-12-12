@@ -33,6 +33,20 @@ class HFPipelineError(RuntimeError):
     """A required motion or output stage could not produce a usable video."""
 
 
+class HFSpaceQuotaError(HFPipelineError):
+    """A Space request cannot run with the configured Hugging Face quota."""
+
+
+def _is_space_quota_error(exc: Exception) -> bool:
+    message = str(exc).casefold()
+    return any(phrase in message for phrase in (
+        "zerogpu quota",
+        "zerogpu runs limit",
+        "gpu duration",
+        "gpu quota",
+    ))
+
+
 def _transient_space_error(exc: Exception) -> bool:
     response = getattr(exc, "response", None)
     status = getattr(response, "status_code", None) or getattr(exc, "status_code", None)
@@ -238,6 +252,11 @@ def _run_space(space_id: str, stage: str, *, image_path: Path,
             return _materialize_file(result, "video" if stage != "outfit" else "image",
                                      output_dir, index={"outfit": 0, "motion": 1, "face": 2}[stage])
         except Exception as exc:
+            if _is_space_quota_error(exc):
+                raise HFSpaceQuotaError(
+                    f"Hugging Face {stage} Space {space_id} has insufficient ZeroGPU quota: "
+                    f"{_safe_space_error(exc, token)}"
+                ) from exc
             if attempt >= 2 or not _transient_space_error(exc):
                 raise HFPipelineError(
                     f"Hugging Face {stage} Space {space_id} failed: {_safe_space_error(exc, token)}"
@@ -293,6 +312,8 @@ def run_space_pipeline(video_path: Path, face_path: Path, *,
             output_dir=output_dir, token=token, positive_prompt=positive_motion,
             motion_prompt=pose_prompt, client_factory=client_factory, file_handler=file_handler,
         )
+    except HFSpaceQuotaError:
+        raise
     except Exception as exc:
         log.warning("HF motion transfer failed in %s; source-body fallback is blocked to prevent overlap: %s",
                     motion_space_id, exc)
