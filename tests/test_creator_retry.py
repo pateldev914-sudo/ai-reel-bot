@@ -72,6 +72,30 @@ class RetryAndCaptionTests(unittest.TestCase):
             self.assertEqual(history["skipped"][0]["status"], "skipped_no_face")
             self.assertEqual(history["posted"][0]["source_id"], "face-pass")
 
+    def test_transient_503_does_not_blacklist_reel(self):
+        candidate = reel("temporary-503", 100, "A reel #style")
+        with tempfile.TemporaryDirectory() as temp:
+            history_path = Path(temp) / "history.json"
+            identity_path = Path(temp) / "identity.png"
+            with (
+                patch.object(main, "_validate_instagram_token_at_start"),
+                patch.object(main, "fetch_trending_reels", return_value=[candidate]),
+                patch.object(main.reel_selection, "validate_public_mp4", return_value=True),
+                patch.object(main, "_prepare_identity_image", return_value=identity_path),
+                patch.object(main, "swap_face", side_effect=main.PipelineError(
+                    "Identity image download failed: HTTP 503 Service Temporarily Unavailable"
+                )),
+            ):
+                with self.assertRaisesRegex(main.PipelineError, "All 1 eligible"):
+                    main.run_pipeline(config(), history_path)
+
+            history = json.loads(history_path.read_text(encoding="utf-8"))
+            self.assertEqual(history["skipped"], [])
+            self.assertNotIn(candidate["shortCode"], main._history_source_ids(history))
+            with patch.object(main.reel_selection, "validate_public_mp4", return_value=True):
+                eligible_again = main.choose_reel_candidates([candidate], main._history_source_ids(history))
+            self.assertEqual([item["id"] for item in eligible_again], [candidate["shortCode"]])
+
     def test_caption_strips_mentions_preserves_safe_hashtags_and_falls_back(self):
         self.assertEqual(main.clean_caption("New look by @creator! #fashion #reels"),
                          "New look by #fashion #reels")

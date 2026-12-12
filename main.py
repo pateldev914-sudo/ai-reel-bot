@@ -9,6 +9,7 @@ import requests
 from dotenv import load_dotenv
 import reel_selection
 import hf_pipeline
+from swap_quality import INSUFFICIENT_FACE_MESSAGE
 
 # GitHub API helper constants
 GITHUB_API_BASE = "https://api.github.com"
@@ -729,17 +730,27 @@ def _history_source_ids(history: dict[str, Any]) -> set[str]:
     return seen
 
 def _record_swap_skip(history: dict[str, Any], reel: dict[str, Any], error: Exception) -> None:
+    if not _is_permanent_content_rejection(error):
+        return
     rid = str(reel["id"])
     if rid in _history_source_ids(history):
         return
     message = str(error).lower()
-    reason = "insufficient_face_detection" if "insufficient human face detection" in message else "swap_failure"
+    reason = "insufficient_face_detection" if "insufficient human face detection" in message else "no_human_face_detected"
     raw = reel.get("raw") if isinstance(reel.get("raw"), dict) else {}
     history.setdefault("skipped", []).append({
         "source_id": rid, "source_reel_url": raw.get("url") or raw.get("permalink") or "",
         "status": FACE_SWAP_FAILURE_STATUS, "reason": reason,
         "skipped_at": datetime.now(timezone.utc).isoformat(),
     })
+
+
+def _is_permanent_content_rejection(error: Exception) -> bool:
+    """Only content-quality failures are permanent; service failures stay retryable."""
+    message = str(error).casefold()
+    if INSUFFICIENT_FACE_MESSAGE.casefold() in message:
+        return True
+    return "no human face" in message and any(word in message for word in ("reel", "video", "frames"))
 
 def swap_headers(c: Config, provider: str) -> dict[str, str]:
     scheme = "Key" if provider == "fal" else "Bearer"
@@ -1152,10 +1163,16 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
                     reel["url"], c.face_image_url, c, caption, identity_image_path=identity_image
                 )
             except (PipelineError, ValueError, RuntimeError, requests.RequestException) as exc:
-                _record_swap_skip(history, reel, exc)
-                posted.add(str(reel["id"]))
-                save_history(history, history_path)
-                log.warning("Reel %s face-swap rejected; trying next candidate: %s", reel["id"], exc)
+                if _is_permanent_content_rejection(exc):
+                    _record_swap_skip(history, reel, exc)
+                    posted.add(str(reel["id"]))
+                    save_history(history, history_path)
+                    log.warning("Reel %s permanently failed content quality; trying next candidate: %s",
+                                reel["id"], exc)
+                else:
+                    log.warning("Reel %s face-swap had a temporary processing/service failure; "
+                                "not recording it as skipped so it remains eligible next run: %s",
+                                reel["id"], exc)
                 continue
             selected = reel
             break
