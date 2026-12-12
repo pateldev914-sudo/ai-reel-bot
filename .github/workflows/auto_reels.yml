@@ -185,5 +185,13 @@ jobs:
             git commit -m "Update Instagram reel history"
             git fetch origin main
             git rebase origin/main
-            git push
+            for attempt in 1 2 3 4 5; do
+              if git push; then
+                exit 0
+              fi
+              git fetch origin main
+              git rebase origin/main
+            done
+            echo "Failed to push reel history after five retries."
+            exit 1
           fi
