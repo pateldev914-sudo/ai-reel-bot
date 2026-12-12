@@ -123,7 +123,7 @@ jobs:
         run: |
           key="$(python -c 'import secrets; print(secrets.token_urlsafe(36))')"
           echo "::add-mask::$key"
-          printf 'SWAP_API_KEY=%s\nSWAP_PROVIDER=local\nSWAP_API_URL=http://127.0.0.1:8000/swap\nSWAP_PUBLIC_BASE_URL=https://github.com/pateldev914-sudo/ai-reel-bot/releases/latest/download\n' "$key" >> "$GITHUB_ENV"
+          printf 'SWAP_API_KEY=%s\nSWAP_PROVIDER=local\nSWAP_API_URL=http://127.0.0.1:8000/swap\n' "$key" >> "$GITHUB_ENV"
           REEL_API_KEY="$key" SWAP_API_KEY="$key" nohup python -m uvicorn server:app --host 127.0.0.1 --port 8000 \
             > "$RUNNER_TEMP/reel-api.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/reel-api.pid"

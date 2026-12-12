@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import logging
+import re
 import shutil
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -29,6 +31,21 @@ MOTION_NEGATIVE_PROMPT = "original performer, original clothing, original backgr
 
 class HFPipelineError(RuntimeError):
     """A required motion or output stage could not produce a usable video."""
+
+
+def _transient_space_error(exc: Exception) -> bool:
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None) or getattr(exc, "status_code", None)
+    if status in {408, 425, 429, 500, 502, 503, 504}:
+        return True
+    return bool(re.search(r"\b(?:408|425|429|500|502|503|504)\b", str(exc)))
+
+
+def _safe_space_error(exc: Exception, token: str) -> str:
+    message = " ".join(str(exc).split())
+    if token:
+        message = message.replace(token, "<redacted>")
+    return message[:1000] or type(exc).__name__
 
 
 def _component(parameter: dict[str, Any]) -> str:
@@ -201,27 +218,38 @@ def _run_space(space_id: str, stage: str, *, image_path: Path,
         from gradio_client import Client, handle_file
         client_factory = client_factory or (lambda sid, **kwargs: Client(sid, **kwargs))
         file_handler = file_handler or handle_file
-    client = client_factory(space_id, token=token or None, verbose=False)
-    try:
-        api_info = client.view_api(return_format="dict", print_info=False)
-        api_name, fn_index, schema = _choose_endpoint(api_info, stage)
-        image_arg = file_handler(str(image_path))
-        video_arg = file_handler(str(video_path)) if video_path is not None else None
-        args = _build_arguments(schema, stage, image_file=image_arg, video_file=video_arg,
-                                positive_prompt=positive_prompt, motion_prompt=motion_prompt)
-        predict_kwargs = {"api_name": api_name} if api_name is not None else {"fn_index": fn_index}
-        result = client.predict(*args, **predict_kwargs)
-        output_index = _output_component_index(schema, "video" if stage != "outfit" else "image")
-        if isinstance(result, (tuple, list)):
-            if output_index >= len(result):
-                raise HFPipelineError(f"{stage} Space returned fewer outputs than its schema declared.")
-            result = result[output_index]
-        return _materialize_file(result, "video" if stage != "outfit" else "image",
-                                 output_dir, index={"outfit": 0, "motion": 1, "face": 2}[stage])
-    finally:
-        close = getattr(client, "close", None)
-        if callable(close):
-            close()
+    for attempt in range(3):
+        client = None
+        try:
+            client = client_factory(space_id, token=token or None, verbose=False)
+            api_info = client.view_api(return_format="dict", print_info=False)
+            api_name, fn_index, schema = _choose_endpoint(api_info, stage)
+            image_arg = file_handler(str(image_path))
+            video_arg = file_handler(str(video_path)) if video_path is not None else None
+            args = _build_arguments(schema, stage, image_file=image_arg, video_file=video_arg,
+                                    positive_prompt=positive_prompt, motion_prompt=motion_prompt)
+            predict_kwargs = {"api_name": api_name} if api_name is not None else {"fn_index": fn_index}
+            result = client.predict(*args, **predict_kwargs)
+            output_index = _output_component_index(schema, "video" if stage != "outfit" else "image")
+            if isinstance(result, (tuple, list)):
+                if output_index >= len(result):
+                    raise HFPipelineError(f"{stage} Space returned fewer outputs than its schema declared.")
+                result = result[output_index]
+            return _materialize_file(result, "video" if stage != "outfit" else "image",
+                                     output_dir, index={"outfit": 0, "motion": 1, "face": 2}[stage])
+        except Exception as exc:
+            if attempt >= 2 or not _transient_space_error(exc):
+                raise HFPipelineError(
+                    f"Hugging Face {stage} Space {space_id} failed: {_safe_space_error(exc, token)}"
+                ) from exc
+            delay = (2, 5)[attempt]
+            log.warning("HF %s Space %s transient error on attempt %d/3; retrying in %ds: %s",
+                        stage, space_id, attempt + 1, delay, _safe_space_error(exc, token))
+            time.sleep(delay)
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                close()
 
 
 def run_space_pipeline(video_path: Path, face_path: Path, *,
@@ -250,7 +278,7 @@ def run_space_pipeline(video_path: Path, face_path: Path, *,
                 motion_prompt="", client_factory=client_factory, file_handler=file_handler,
             )
         except Exception as exc:
-            log.warning("HF outfit stage unavailable; using the base identity image: %s", type(exc).__name__)
+            log.warning("HF outfit stage unavailable; using the base identity image: %s", exc)
             outfit_path = face_path
     else:
         log.warning("HF outfit Space ID is unset; using the base identity image.")
@@ -266,9 +294,11 @@ def run_space_pipeline(video_path: Path, face_path: Path, *,
             motion_prompt=pose_prompt, client_factory=client_factory, file_handler=file_handler,
         )
     except Exception as exc:
-        log.warning("HF motion transfer failed; source-body fallback is blocked to prevent overlap: %s",
-                    type(exc).__name__)
-        raise HFPipelineError("Full-body motion transfer failed; refusing to publish a source-body video.") from exc
+        log.warning("HF motion transfer failed in %s; source-body fallback is blocked to prevent overlap: %s",
+                    motion_space_id, exc)
+        raise HFPipelineError(
+            f"Full-body motion transfer failed in {motion_space_id}; refusing to publish a source-body video: {exc}"
+        ) from exc
 
     if face_space_id:
         try:
@@ -281,7 +311,8 @@ def run_space_pipeline(video_path: Path, face_path: Path, *,
                 face_path_out = output_validator(face_path_out)
             return face_path_out, False
         except Exception as exc:
-            log.warning("HF face-lock stage failed; falling back to local CPU InsightFace: %s", type(exc).__name__)
+            log.warning("HF face-lock stage failed in %s; falling back to local CPU InsightFace: %s",
+                        face_space_id, exc)
     else:
         log.warning("HF face Space ID is unset; falling back to local CPU InsightFace.")
     try:

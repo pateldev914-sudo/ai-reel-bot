@@ -371,6 +371,23 @@ def response_detail(response: requests.Response) -> str:
     text = re.sub(r"https?://\S+", "<url>", " ".join(str(detail).split()))
     return text[:600] or "no error detail"
 
+
+def local_worker_error(response: requests.Response, endpoint: str, c: Config) -> str:
+    """Return bounded JSON detail from the local worker, redacting credentials."""
+    try:
+        payload = response.json()
+        detail: Any = payload.get("detail", payload) if isinstance(payload, dict) else payload
+        if isinstance(detail, (dict, list)):
+            detail = json.dumps(detail, ensure_ascii=False)
+    except (ValueError, AttributeError):
+        detail = response.text
+    text = " ".join(str(detail).split()) or "no response body"
+    for secret in (c.swap_api_key, c.ig_access_token):
+        if secret:
+            text = text.replace(secret, "<redacted>")
+    text = re.sub(r"(?i)bearer\s+\S+", "Bearer <redacted>", text)
+    return f"Local worker {endpoint} returned HTTP {response.status_code}; JSON detail: {text[:1200]}"
+
 def _github_api(url: str, token: str, method: str = "GET", **kwargs) -> requests.Response:
     """Make a GitHub API request with error handling."""
     headers = {
@@ -790,22 +807,53 @@ def swap_replicate(c: Config, video: str, face: str) -> str:
 
 def _download_hf_input(url: str, destination: Path, max_bytes: int, label: str) -> Path:
     validate_https(url, label)
-    size = 0
-    with requests.get(url, stream=True, timeout=(20, 300), allow_redirects=True) as response:
-        validate_https(response.url, f"{label} redirect")
-        response.raise_for_status()
-        with destination.open("wb") as target:
-            for chunk in response.iter_content(1024 * 1024):
-                if not chunk:
-                    continue
-                size += len(chunk)
-                if size > max_bytes:
-                    destination.unlink(missing_ok=True)
-                    raise PipelineError(f"{label} exceeds the {max_bytes // 1024**2} MB limit.")
-                target.write(chunk)
-    if size == 0:
-        raise PipelineError(f"{label} download was empty.")
-    return destination
+    transient_statuses = {408, 425, 429, 500, 502, 503, 504}
+    last_error = "unknown error"
+    for attempt in range(4):
+        size = 0
+        destination.unlink(missing_ok=True)
+        try:
+            with requests.get(url, stream=True, timeout=(20, 300), allow_redirects=True) as response:
+                validate_https(response.url, f"{label} redirect")
+                if response.status_code in transient_statuses:
+                    last_error = f"HTTP {response.status_code}: {response_detail(response)}"
+                    if attempt < 3:
+                        delay = (2, 5, 12)[attempt]
+                        log.warning("%s download got transient %s on attempt %d/4; retrying in %ds.",
+                                    label, last_error, attempt + 1, delay)
+                        time.sleep(delay)
+                        continue
+                response.raise_for_status()
+                with destination.open("wb") as target:
+                    for chunk in response.iter_content(1024 * 1024):
+                        if not chunk:
+                            continue
+                        size += len(chunk)
+                        if size > max_bytes:
+                            destination.unlink(missing_ok=True)
+                            raise PipelineError(f"{label} exceeds the {max_bytes // 1024**2} MB limit.")
+                        target.write(chunk)
+            if size == 0:
+                raise PipelineError(f"{label} download was empty.")
+            log.info("Downloaded %s successfully (%d bytes).", label, size)
+            return destination
+        except requests.RequestException as exc:
+            response = getattr(exc, "response", None)
+            status = getattr(response, "status_code", None)
+            last_error = (f"HTTP {status}: {response_detail(response)}" if response is not None
+                          else type(exc).__name__)
+            destination.unlink(missing_ok=True)
+            if (status is None or status in transient_statuses) and attempt < 3:
+                delay = (2, 5, 12)[attempt]
+                log.warning("%s download failed on attempt %d/4 (%s); retrying in %ds.",
+                            label, attempt + 1, last_error, delay)
+                time.sleep(delay)
+                continue
+            raise PipelineError(f"{label} download failed: {last_error}") from None
+        except Exception:
+            destination.unlink(missing_ok=True)
+            raise
+    raise PipelineError(f"{label} download failed after 4 attempts: {last_error}")
 
 
 def _local_worker_api_base(c: Config) -> str:
@@ -834,8 +882,6 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
         identity_image = _download_hf_input(face_image_url, work_dir / "identity.png", 30 * 1024**2, "Identity image")
 
         def local_cpu_fallback(motion_path: Path, face_path: Path) -> Path:
-            public_base_url = os.getenv("SWAP_PUBLIC_BASE_URL", "https://example.invalid").strip()
-            validate_https(public_base_url, "SWAP_PUBLIC_BASE_URL")
             with motion_path.open("rb") as video_file, face_path.open("rb") as image_file, source_video.open("rb") as audio_file:
                 response = requests.post(
                     f"{api_base}/swap-files",
@@ -845,11 +891,13 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
                         "image_file": (face_path.name, image_file, "image/png"),
                         "original_audio_file": (source_video.name, audio_file, "video/mp4"),
                     },
-                    data={"public_base_url": public_base_url, "caption": caption},
+                    data={"caption": caption},
                     timeout=(30, 3600),
                 )
             if response.status_code >= 400:
-                raise PipelineError(f"Local CPU face-swap fallback HTTP {response.status_code}: {response_detail(response)}")
+                detail = local_worker_error(response, "/swap-files", c)
+                log.error("%s", detail)
+                raise PipelineError(detail)
             if not static_output.is_file() or not static_output.stat().st_size:
                 raise PipelineError("Local CPU face-swap fallback did not create static/output.mp4.")
             return static_output
@@ -864,7 +912,9 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
                     timeout=(30, 3600),
                 )
             if response.status_code >= 400:
-                raise PipelineError(f"Face quality gate HTTP {response.status_code}: {response_detail(response)}")
+                detail = local_worker_error(response, "/validate-files", c)
+                log.error("%s", detail)
+                raise PipelineError(detail)
             hf_pipeline.copy_final_video(muxed, static_output)
             return static_output
 

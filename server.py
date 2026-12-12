@@ -226,17 +226,16 @@ def _save_upload(upload: UploadFile, destination: Path, max_bytes: int, label: s
         destination.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=f'{label} is empty.')
 
-def _run_swap_files(video: Path, image: Path, temp: Path, public_base_url: str,
+def _run_swap_files(video: Path, image: Path, temp: Path,
                     caption: str, audio_source: Path | None = None):
-    parsed = urlparse(public_base_url)
-    if parsed.scheme != 'https' or not parsed.hostname:
-        raise HTTPException(status_code=422, detail='public_base_url must be HTTPS.')
     output = STATIC/'output.mp4'
     output.unlink(missing_ok=True)
     duration, frames, swapped_frames, has_audio = swap_video(
         video, image, temp/'swapped_silent.mp4', output, audio_source=audio_source or video
     )
-    return {'output': f'{public_base_url.rstrip("/")}/static/output.mp4', 'caption': caption,
+    # This worker runs beside the pipeline in GitHub Actions. The caller uploads
+    # this file to a GitHub Release; no public tunnel or URL is needed here.
+    return {'output': str(output), 'caption': caption,
             'duration_seconds': round(duration, 3), 'frames_processed': frames,
             'swapped_frames': swapped_frames, 'swapped_ratio': round(swapped_frames/max(frames, 1), 4),
             'audio_muxed': has_audio}
@@ -244,7 +243,7 @@ def _run_swap_files(video: Path, image: Path, temp: Path, public_base_url: str,
 @app.post('/swap-files')
 def swap_files(video_file: UploadFile = File(...), image_file: UploadFile = File(...),
                original_audio_file: UploadFile | None = File(default=None),
-               public_base_url: str = Form(...), caption: str = Form(default=''),
+               caption: str = Form(default=''),
                authorization: str | None = Header(default=None)):
     if authorization != f'Bearer {API_KEY}': raise HTTPException(status_code=401, detail='Invalid API key')
     if not lock.acquire(blocking=False): raise HTTPException(status_code=429, detail='A swap is already running')
@@ -257,7 +256,7 @@ def swap_files(video_file: UploadFile = File(...), image_file: UploadFile = File
         if original_audio_file is not None:
             audio_source = temp/'original-audio-video'
             _save_upload(original_audio_file, audio_source, MAX_VIDEO_BYTES, 'Original audio source')
-        return _run_swap_files(video, image, temp, public_base_url, caption, audio_source)
+        return _run_swap_files(video, image, temp, caption, audio_source)
     except HTTPException: raise
     except Exception as exc: raise HTTPException(status_code=500, detail=f'Swap failed: {exc}') from exc
     finally:

@@ -157,6 +157,37 @@ class HFStageTests(unittest.TestCase):
                     client_factory=factory, file_handler=lambda path: path, output_dir=Path(temp),
                 )
 
+    def test_motion_503_retries_with_stage_details_then_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source, identity, outfit, _motion, _face = self._make_files(temp)
+            calls = []
+
+            class HTTP503(RuntimeError):
+                response = SimpleNamespace(status_code=503)
+
+            class FailingMotionClient(FakeClient):
+                def predict(self, *args, **kwargs):
+                    calls.append((args, kwargs))
+                    raise HTTP503("503 Service Temporarily Unavailable")
+
+            def factory(space_id, **_kwargs):
+                if space_id == "outfit-space":
+                    return FakeClient(OUTFIT_API, (str(outfit), "seed", []), [])
+                return FailingMotionClient(MOTION_API, None, [])
+
+            with patch("hf_pipeline.time.sleep") as sleep:
+                with self.assertRaisesRegex(
+                    hf_pipeline.HFPipelineError,
+                    "motion-space.*Hugging Face motion Space motion-space failed: 503",
+                ):
+                    hf_pipeline.run_space_pipeline(
+                        source, identity, outfit_space_id="outfit-space", motion_space_id="motion-space",
+                        face_space_id="face-space", local_cpu_fallback=lambda *_: self.fail("unsafe fallback"),
+                        client_factory=factory, file_handler=lambda path: path, output_dir=Path(temp),
+                    )
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(sleep.call_count, 2)
+
     def test_audio_mux_maps_original_audio_and_requires_full_duration(self):
         with tempfile.TemporaryDirectory() as temp:
             source, _identity, _outfit, motion, _face = self._make_files(temp)
