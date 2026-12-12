@@ -1,5 +1,5 @@
 from __future__ import annotations
-import argparse, hashlib, json, logging, os, re, shutil, sys, tempfile, time
+import argparse, hashlib, json, logging, mimetypes, os, re, shutil, sys, tempfile, time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +18,10 @@ GITHUB_REPO_NAME = "ai-reel-bot"
 BASE_DIR = Path(__file__).resolve().parent
 HISTORY_PATH = BASE_DIR / "history.json"
 MAX_REEL_SECONDS = 90
+DOWNLOAD_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+    "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,video/*,*/*;q=0.8",
+}
 DEFAULT_APIFY_ACTOR_ID = "apify~instagram-scraper"
 FALLBACK_APIFY_ACTOR_ID = DEFAULT_APIFY_ACTOR_ID
 DEFAULT_REEL_USERNAMES = (
@@ -813,7 +817,8 @@ def _download_hf_input(url: str, destination: Path, max_bytes: int, label: str) 
         size = 0
         destination.unlink(missing_ok=True)
         try:
-            with requests.get(url, stream=True, timeout=(20, 300), allow_redirects=True) as response:
+            with requests.get(url, headers=DOWNLOAD_HEADERS, stream=True,
+                              timeout=(20, 300), allow_redirects=True) as response:
                 validate_https(response.url, f"{label} redirect")
                 if response.status_code in transient_statuses:
                     last_error = f"HTTP {response.status_code}: {response_detail(response)}"
@@ -856,6 +861,27 @@ def _download_hf_input(url: str, destination: Path, max_bytes: int, label: str) 
     raise PipelineError(f"{label} download failed after 4 attempts: {last_error}")
 
 
+def _prepare_identity_image(face_image_url: str, work_dir: Path,
+                            assets_dir: Path | None = None) -> Path:
+    """Fetch the identity image once, falling back only to a bundled local file."""
+    suffix = Path(urlparse(face_image_url).path).suffix.lower()
+    if suffix not in {".png", ".jpg", ".jpeg", ".webp"}:
+        suffix = ".png"
+    destination = work_dir / f"identity-image{suffix}"
+    try:
+        return _download_hf_input(face_image_url, destination, 30 * 1024**2, "Identity image")
+    except PipelineError as exc:
+        assets = assets_dir or (BASE_DIR / "assets")
+        for name in ("model_identity.png", "model_identity.jpg", "model_identity.jpeg"):
+            candidate = assets / name
+            if candidate.is_file() and candidate.stat().st_size:
+                log.warning("FACE_IMAGE_URL failed after retries; using bundled assets/%s.", name)
+                return candidate
+        raise PipelineError(
+            f"Identity image download failed and no local assets/model_identity.png or .jpg fallback exists: {exc}"
+        ) from exc
+
+
 def _local_worker_api_base(c: Config) -> str:
     endpoint = urlparse(c.swap_api_url)
     if (endpoint.scheme, endpoint.hostname, endpoint.port, endpoint.path) != ("http", "127.0.0.1", 8000, "/swap"):
@@ -864,11 +890,16 @@ def _local_worker_api_base(c: Config) -> str:
 
 
 def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
-              caption: str = "") -> str:
+              caption: str = "", identity_image_path: Path | None = None) -> str:
     """Run full-body generation, motion transfer, then face lock/fallback."""
     c = c or Config.from_env(live=True)
     validate_https(video_url, "source video URL")
-    validate_https(face_image_url, "FACE_IMAGE_URL")
+    if identity_image_path is not None:
+        identity_image_path = Path(identity_image_path)
+        if not identity_image_path.is_file() or not identity_image_path.stat().st_size:
+            raise PipelineError("Cached identity image is missing or empty.")
+    else:
+        validate_https(face_image_url, "FACE_IMAGE_URL")
     if not c.swap_api_key or not c.swap_api_url:
         raise PipelineError("The protected local CPU worker is required for face-stage fallback.")
     api_base = _local_worker_api_base(c)
@@ -879,7 +910,7 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
     with tempfile.TemporaryDirectory(prefix="hf-reel-stages-", dir=BASE_DIR / "work") as work:
         work_dir = Path(work)
         source_video = _download_hf_input(video_url, work_dir / "source.mp4", 400 * 1024**2, "Source Reel")
-        identity_image = _download_hf_input(face_image_url, work_dir / "identity.png", 30 * 1024**2, "Identity image")
+        identity_image = identity_image_path or _prepare_identity_image(face_image_url, work_dir)
 
         def local_cpu_fallback(motion_path: Path, face_path: Path) -> Path:
             with motion_path.open("rb") as video_file, face_path.open("rb") as image_file, source_video.open("rb") as audio_file:
@@ -888,7 +919,8 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
                     headers={"Authorization": f"Bearer {c.swap_api_key}"},
                     files={
                         "video_file": (motion_path.name, video_file, "video/mp4"),
-                        "image_file": (face_path.name, image_file, "image/png"),
+                        "image_file": (face_path.name, image_file,
+                                       mimetypes.guess_type(face_path.name)[0] or "application/octet-stream"),
                         "original_audio_file": (source_video.name, audio_file, "video/mp4"),
                     },
                     data={"caption": caption},
@@ -1106,20 +1138,27 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     selected: dict[str, Any] | None = None
     swapped_url = ""
     caption = ""
-    for index, reel in enumerate(candidates, start=1):
-        caption = clean_caption(reel["caption"])
-        log.info("Face-swap candidate %d/%d: Reel %s (%.2f seconds).",
-                 index, len(candidates), reel["id"], reel["duration"])
-        try:
-            swapped_url = swap_face(reel["url"], c.face_image_url, c, caption)
-        except (PipelineError, ValueError, RuntimeError, requests.RequestException) as exc:
-            _record_swap_skip(history, reel, exc)
-            posted.add(str(reel["id"]))
-            save_history(history, history_path)
-            log.warning("Reel %s face-swap rejected; trying next candidate: %s", reel["id"], exc)
-            continue
-        selected = reel
-        break
+    work_root = BASE_DIR / "work"
+    work_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="identity-cache-", dir=work_root) as identity_dir:
+        identity_image = _prepare_identity_image(c.face_image_url, Path(identity_dir))
+        log.info("Identity image is cached for this run and will be reused across Reel candidates.")
+        for index, reel in enumerate(candidates, start=1):
+            caption = clean_caption(reel["caption"])
+            log.info("Face-swap candidate %d/%d: Reel %s (%.2f seconds).",
+                     index, len(candidates), reel["id"], reel["duration"])
+            try:
+                swapped_url = swap_face(
+                    reel["url"], c.face_image_url, c, caption, identity_image_path=identity_image
+                )
+            except (PipelineError, ValueError, RuntimeError, requests.RequestException) as exc:
+                _record_swap_skip(history, reel, exc)
+                posted.add(str(reel["id"]))
+                save_history(history, history_path)
+                log.warning("Reel %s face-swap rejected; trying next candidate: %s", reel["id"], exc)
+                continue
+            selected = reel
+            break
     if selected is None:
         raise PipelineError(f"All {len(candidates)} eligible Reel candidates failed face-swap; nothing was published.")
     reel = selected

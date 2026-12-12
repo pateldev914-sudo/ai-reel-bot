@@ -81,6 +81,21 @@ class WorkerErrorTests(unittest.TestCase):
             self.assertEqual(result.read_bytes(), b"video")
             self.assertEqual(get.call_count, 2)
             sleep.assert_called_once_with(2)
+            self.assertEqual(get.call_args.kwargs["headers"], main.DOWNLOAD_HEADERS)
+
+    def test_identity_image_uses_bundled_fallback_after_download_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            assets = root / "assets"
+            assets.mkdir()
+            fallback = assets / "model_identity.jpg"
+            fallback.write_bytes(b"local-character-image")
+            with patch.object(main, "_download_hf_input", side_effect=main.PipelineError("HTTP 503")):
+                result = main._prepare_identity_image(
+                    "https://images.example.test/identity.jpg", root / "cache", assets_dir=assets
+                )
+            self.assertEqual(result, fallback)
+            self.assertEqual(result.read_bytes(), b"local-character-image")
 
 
 if __name__ == "__main__":

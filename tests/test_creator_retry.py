@@ -43,10 +43,12 @@ class RetryAndCaptionTests(unittest.TestCase):
         second = reel("face-pass", 90, "Follow @another.creator for more #reels")
         with tempfile.TemporaryDirectory() as temp:
             history_path = Path(temp) / "history.json"
+            identity_path = Path(temp) / "identity.png"
             with (
                 patch.object(main, "_validate_instagram_token_at_start"),
                 patch.object(main, "fetch_trending_reels", return_value=[first, second]),
                 patch.object(main.reel_selection, "validate_public_mp4", return_value=True),
+                patch.object(main, "_prepare_identity_image", return_value=identity_path) as prepare_identity,
                 patch.object(main, "swap_face", side_effect=[
                     ValueError("Insufficient human face detection in reel; refusing to publish unswapped video."),
                     "https://swap.example.test/output.mp4",
@@ -61,6 +63,9 @@ class RetryAndCaptionTests(unittest.TestCase):
 
             self.assertEqual(result, "published-id")
             self.assertEqual(swap.call_count, 2)
+            prepare_identity.assert_called_once()
+            self.assertEqual(swap.call_args_list[0].kwargs["identity_image_path"], identity_path)
+            self.assertEqual(swap.call_args_list[1].kwargs["identity_image_path"], identity_path)
             self.assertEqual(create.call_args.args[2], "Follow for more #reels")
             history = json.loads(history_path.read_text(encoding="utf-8"))
             self.assertEqual(history["skipped"][0]["source_id"], "face-fail")
