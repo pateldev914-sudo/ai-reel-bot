@@ -98,6 +98,30 @@ class HFStageTests(unittest.TestCase):
             self.assertEqual(calls[2][1][2], 0)
             self.assertIn("adult Indian woman", calls[0][1][0])
 
+    def test_default_gradio_client_uses_hf_token_keyword(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source, identity, _outfit, motion, _face = self._make_files(temp)
+            client_args = []
+
+            def client_factory(space_id, **kwargs):
+                client_args.append((space_id, kwargs))
+                return FakeClient(MOTION_API, str(motion), [])
+
+            gradio_client = SimpleNamespace(
+                Client=client_factory,
+                handle_file=lambda path: path,
+            )
+            with patch.dict("sys.modules", {"gradio_client": gradio_client}):
+                output = hf_pipeline._run_space(
+                    "motion-space", "motion", image_path=identity, video_path=source,
+                    output_dir=Path(temp), token="hf-test-token", positive_prompt="identity",
+                    motion_prompt="pose",
+                )
+            self.assertEqual(output, motion)
+            self.assertEqual(client_args, [
+                ("motion-space", {"hf_token": "hf-test-token", "verbose": False}),
+            ])
+
     def test_outfit_quota_falls_back_to_base_identity_but_continues(self):
         with tempfile.TemporaryDirectory() as temp:
             source, identity, _outfit, motion, face = self._make_files(temp)

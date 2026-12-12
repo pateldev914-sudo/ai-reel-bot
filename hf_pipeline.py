@@ -221,7 +221,7 @@ def _run_space(space_id: str, stage: str, *, image_path: Path,
     for attempt in range(3):
         client = None
         try:
-            client = client_factory(space_id, token=token or None, verbose=False)
+            client = client_factory(space_id, hf_token=token or None, verbose=False)
             api_info = client.view_api(return_format="dict", print_info=False)
             api_name, fn_index, schema = _choose_endpoint(api_info, stage)
             image_arg = file_handler(str(image_path))
