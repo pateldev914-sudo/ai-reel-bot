@@ -1,0 +1,185 @@
+import tempfile
+import unittest
+from types import SimpleNamespace
+from pathlib import Path
+from unittest.mock import patch
+
+import hf_pipeline
+
+
+def file_input(component, label):
+    return {"label": label, "component": component, "parameter_has_default": False,
+            "parameter_default": None, "example_input": {"path": "sample"}}
+
+
+def text_input(label, default=""):
+    return {"label": label, "component": "Textbox", "parameter_has_default": True,
+            "parameter_default": default, "example_input": "Hello!!"}
+
+
+OUTFIT_API = {"named_endpoints": {"/generated-latest": {"parameters": [
+    text_input("Prompt"), file_input("Image", "ID Image"),
+    {"label": "Seed", "component": "Textbox", "parameter_has_default": True,
+     "parameter_default": -1},
+], "returns": [{"label": "Generated portrait", "component": "Image"}]}}, "unnamed_endpoints": {}}
+MOTION_API = {"named_endpoints": {"/transfer-motion-v2": {"parameters": [
+    file_input("Image", "Reference Character Image"),
+    file_input("Video", "Driving Motion Video"),
+    text_input("Identity & Background Positive Prompt"),
+    text_input("Motion/Pose Prompt"), text_input("Negative Prompt"),
+    {"label": "Resolution", "component": "Radio", "parameter_has_default": True,
+     "parameter_default": "360p", "example_input": "480p"},
+], "returns": [{"label": "Generated Motion", "component": "Video"}]}}, "unnamed_endpoints": {}}
+FACE_API = {"named_endpoints": {"/replace-person": {"parameters": [
+    file_input("Image", "Source Face Photo"),
+    file_input("Video", "Upload Video File"),
+    {"label": "Trim seconds (0 means full video)", "component": "Slider",
+     "parameter_has_default": True, "parameter_default": 10, "example_input": 0},
+], "returns": [{"label": "Output Video", "component": "Video"},
+               {"label": "Status", "component": "Textbox"}]}}, "unnamed_endpoints": {}}
+
+
+class FakeClient:
+    def __init__(self, api, output, calls, fail=False):
+        self.api, self.output, self.calls, self.fail = api, output, calls, fail
+
+    def view_api(self, **kwargs):
+        return self.api
+
+    def predict(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        if self.fail:
+            raise RuntimeError("quota or Space error")
+        return self.output
+
+
+class HFStageTests(unittest.TestCase):
+    def _make_files(self, temp):
+        base = Path(temp)
+        source, identity = base / "source.mp4", base / "identity.png"
+        outfit, motion, face = base / "outfit.png", base / "motion.mp4", base / "face.mp4"
+        for path in (source, identity, outfit, motion, face):
+            path.write_bytes(b"fixture")
+        return source, identity, outfit, motion, face
+
+    def test_discovers_endpoint_names_and_maps_inputs_by_schema(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source, identity, outfit, motion, face = self._make_files(temp)
+            calls = []
+            apis = {"outfit": (OUTFIT_API, (str(outfit), "seed", [])),
+                    "motion": (MOTION_API, (str(motion),)),
+                    "face": (FACE_API, (str(face), "done"))}
+
+            def factory(space_id, **_kwargs):
+                stage = {"outfit-space": "outfit", "motion-space": "motion", "face-space": "face"}[space_id]
+                api, output = apis[stage]
+                client = FakeClient(api, output, calls)
+                original_predict = client.predict
+
+                def predict(*args, **kwargs):
+                    result = original_predict(*args, **kwargs)
+                    calls[-1] = (stage, calls[-1][0], calls[-1][1])
+                    return result
+
+                client.predict = predict
+                return client
+
+            final, fallback = hf_pipeline.run_space_pipeline(
+                source, identity, outfit_space_id="outfit-space", motion_space_id="motion-space",
+                face_space_id="face-space", local_cpu_fallback=lambda *_: self.fail("unexpected fallback"),
+                client_factory=factory, file_handler=lambda path: path, output_dir=Path(temp),
+            )
+            self.assertEqual(final, face)
+            self.assertFalse(fallback)
+            self.assertEqual([call[0] for call in calls], ["outfit", "motion", "face"])
+            self.assertEqual(calls[0][2], {"api_name": "/generated-latest"})
+            self.assertEqual(calls[1][2], {"api_name": "/transfer-motion-v2"})
+            self.assertEqual(calls[2][2], {"api_name": "/replace-person"})
+            self.assertEqual(calls[2][1][2], 0)
+            self.assertIn("adult Indian woman", calls[0][1][0])
+
+    def test_outfit_quota_falls_back_to_base_identity_but_continues(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source, identity, _outfit, motion, face = self._make_files(temp)
+            stages = {"motion-space": (MOTION_API, (str(motion),)),
+                      "face-space": (FACE_API, (str(face), "done"))}
+
+            def factory(space_id, **_kwargs):
+                if space_id == "outfit-space":
+                    raise RuntimeError("ZeroGPU quota")
+                api, output = stages[space_id]
+                return FakeClient(api, output, [])
+
+            final, fallback = hf_pipeline.run_space_pipeline(
+                source, identity, outfit_space_id="outfit-space", motion_space_id="motion-space",
+                face_space_id="face-space", local_cpu_fallback=lambda *_: self.fail("unexpected fallback"),
+                client_factory=factory, file_handler=lambda path: path, output_dir=Path(temp),
+            )
+            self.assertEqual(final, face)
+            self.assertFalse(fallback)
+
+    def test_face_space_failure_uses_local_cpu_fallback_on_transferred_video(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source, identity, outfit, motion, face = self._make_files(temp)
+            calls = []
+
+            def factory(space_id, **_kwargs):
+                if space_id == "outfit-space":
+                    return FakeClient(OUTFIT_API, (str(outfit), "seed", []), calls)
+                if space_id == "motion-space":
+                    return FakeClient(MOTION_API, (str(motion),), calls)
+                return FakeClient(FACE_API, (str(face), "failed"), calls, fail=True)
+
+            fallback_args = []
+            final, fallback = hf_pipeline.run_space_pipeline(
+                source, identity, outfit_space_id="outfit-space", motion_space_id="motion-space",
+                face_space_id="face-space",
+                local_cpu_fallback=lambda video, image: fallback_args.append((video, image)) or face,
+                client_factory=factory, file_handler=lambda path: path, output_dir=Path(temp),
+            )
+            self.assertEqual(final, face)
+            self.assertTrue(fallback)
+            self.assertEqual(fallback_args, [(motion, identity)])
+
+    def test_motion_failure_fails_closed_without_local_source_body_fallback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source, identity, outfit, _motion, _face = self._make_files(temp)
+
+            def factory(space_id, **_kwargs):
+                if space_id == "outfit-space":
+                    return FakeClient(OUTFIT_API, (str(outfit), "seed", []), [])
+                return FakeClient(MOTION_API, None, [], fail=True)
+
+            with self.assertRaisesRegex(hf_pipeline.HFPipelineError, "refusing to publish"):
+                hf_pipeline.run_space_pipeline(
+                    source, identity, outfit_space_id="outfit-space", motion_space_id="motion-space",
+                    face_space_id="face-space", local_cpu_fallback=lambda *_: self.fail("unsafe fallback"),
+                    client_factory=factory, file_handler=lambda path: path, output_dir=Path(temp),
+                )
+
+    def test_audio_mux_maps_original_audio_and_requires_full_duration(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source, _identity, _outfit, motion, _face = self._make_files(temp)
+
+            def fake_run(command, **_kwargs):
+                Path(command[-1]).write_bytes(b"muxed")
+                class Result:
+                    returncode = 0
+                    stderr = ""
+                return Result()
+
+            with (
+                patch.object(hf_pipeline, "_duration", side_effect=[12.0, 12.0]),
+                patch.object(hf_pipeline, "_has_audio", side_effect=[True, True]),
+                patch("subprocess.run", side_effect=fake_run) as run,
+                patch.dict("sys.modules", {"imageio_ffmpeg": SimpleNamespace(get_ffmpeg_exe=lambda: "ffmpeg")} ),
+            ):
+                output = hf_pipeline.mux_original_audio(motion, source, output_dir=Path(temp))
+            self.assertTrue(output.is_file())
+            command = run.call_args.args[0]
+            self.assertIn("1:a:0?", command)
+            self.assertIn("12.000000", command)
+
+
+if __name__ == "__main__":
+    unittest.main()

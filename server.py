@@ -3,7 +3,7 @@ import hashlib, ipaddress, os, shutil, socket, subprocess, tempfile, threading, 
 from pathlib import Path
 from urllib.parse import urlparse
 import cv2, imageio_ffmpeg, insightface, requests
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.staticfiles import StaticFiles
 from insightface.app import FaceAnalysis
 from pydantic import BaseModel, HttpUrl
@@ -122,7 +122,8 @@ def _has_audio_stream(path):
                             capture_output=True, text=True, timeout=60)
     return 'Audio:' in (result.stderr or '')
 
-def swap_video(source, image_file, silent, final):
+def swap_video(source, image_file, silent, final, audio_source=None):
+    audio_source = audio_source or source
     final.unlink(missing_ok=True)
     image = cv2.imread(str(image_file))
     if image is None: raise ValueError('Character image could not be decoded.')
@@ -170,8 +171,8 @@ def swap_video(source, image_file, silent, final):
         silent.unlink(missing_ok=True); final.unlink(missing_ok=True)
         raise
     duration = total_frames/fps
-    source_has_audio = _has_audio_stream(source)
-    cmd = [imageio_ffmpeg.get_ffmpeg_exe(), '-y', '-hide_banner', '-loglevel', 'error', '-i', str(silent), '-i', str(source),
+    source_has_audio = _has_audio_stream(audio_source)
+    cmd = [imageio_ffmpeg.get_ffmpeg_exe(), '-y', '-hide_banner', '-loglevel', 'error', '-i', str(silent), '-i', str(audio_source),
            '-map', '0:v:0', '-map', '1:a?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
            '-c:a', 'aac', '-b:a', '128k', '-t', f'{duration:.6f}', '-movflags', '+faststart', str(final)]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
@@ -209,3 +210,86 @@ def swap(request: SwapRequest, authorization: str | None = Header(default=None))
     except Exception as exc: raise HTTPException(status_code=500, detail=f'Swap failed: {exc}') from exc
     finally:
         shutil.rmtree(temp, ignore_errors=True); lock.release()
+
+def _save_upload(upload: UploadFile, destination: Path, max_bytes: int, label: str):
+    size = 0
+    with destination.open('wb') as output:
+        while True:
+            chunk = upload.file.read(1024*1024)
+            if not chunk: break
+            size += len(chunk)
+            if size > max_bytes:
+                destination.unlink(missing_ok=True)
+                raise HTTPException(status_code=413, detail=f'{label} exceeds the upload limit.')
+            output.write(chunk)
+    if not size:
+        destination.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f'{label} is empty.')
+
+def _run_swap_files(video: Path, image: Path, temp: Path, public_base_url: str,
+                    caption: str, audio_source: Path | None = None):
+    parsed = urlparse(public_base_url)
+    if parsed.scheme != 'https' or not parsed.hostname:
+        raise HTTPException(status_code=422, detail='public_base_url must be HTTPS.')
+    output = STATIC/'output.mp4'
+    output.unlink(missing_ok=True)
+    duration, frames, swapped_frames, has_audio = swap_video(
+        video, image, temp/'swapped_silent.mp4', output, audio_source=audio_source or video
+    )
+    return {'output': f'{public_base_url.rstrip("/")}/static/output.mp4', 'caption': caption,
+            'duration_seconds': round(duration, 3), 'frames_processed': frames,
+            'swapped_frames': swapped_frames, 'swapped_ratio': round(swapped_frames/max(frames, 1), 4),
+            'audio_muxed': has_audio}
+
+@app.post('/swap-files')
+def swap_files(video_file: UploadFile = File(...), image_file: UploadFile = File(...),
+               original_audio_file: UploadFile | None = File(default=None),
+               public_base_url: str = Form(...), caption: str = Form(default=''),
+               authorization: str | None = Header(default=None)):
+    if authorization != f'Bearer {API_KEY}': raise HTTPException(status_code=401, detail='Invalid API key')
+    if not lock.acquire(blocking=False): raise HTTPException(status_code=429, detail='A swap is already running')
+    temp = Path(tempfile.mkdtemp(prefix='swap-upload-', dir=WORK))
+    try:
+        video, image = temp/'motion-video.mp4', temp/'character-image'
+        _save_upload(video_file, video, MAX_VIDEO_BYTES, 'Motion video')
+        _save_upload(image_file, image, MAX_IMAGE_BYTES, 'Character image')
+        audio_source = video
+        if original_audio_file is not None:
+            audio_source = temp/'original-audio-video'
+            _save_upload(original_audio_file, audio_source, MAX_VIDEO_BYTES, 'Original audio source')
+        return _run_swap_files(video, image, temp, public_base_url, caption, audio_source)
+    except HTTPException: raise
+    except Exception as exc: raise HTTPException(status_code=500, detail=f'Swap failed: {exc}') from exc
+    finally:
+        shutil.rmtree(temp, ignore_errors=True); lock.release()
+
+@app.post('/validate-files')
+def validate_files(video_file: UploadFile = File(...),
+                   authorization: str | None = Header(default=None)):
+    if authorization != f'Bearer {API_KEY}': raise HTTPException(status_code=401, detail='Invalid API key')
+    temp = Path(tempfile.mkdtemp(prefix='face-check-', dir=WORK))
+    try:
+        video = temp/'candidate-video.mp4'
+        _save_upload(video_file, video, MAX_VIDEO_BYTES, 'Candidate video')
+        analysis, _ = load_models()
+        cap = cv2.VideoCapture(str(video))
+        if not cap.isOpened(): raise HTTPException(status_code=422, detail='Candidate video could not be decoded.')
+        total_frames = detected_frames = 0
+        try:
+            while True:
+                ok, frame = cap.read()
+                if not ok: break
+                total_frames += 1
+                if analysis.get(frame): detected_frames += 1
+        finally:
+            cap.release()
+        try:
+            ratio = require_face_swap_coverage(total_frames, detected_frames)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {'valid': True, 'frames_processed': total_frames, 'face_detected_frames': detected_frames,
+                'face_detected_ratio': round(ratio, 4)}
+    except HTTPException: raise
+    except Exception as exc: raise HTTPException(status_code=500, detail=f'Face validation failed: {exc}') from exc
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)

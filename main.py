@@ -1,5 +1,5 @@
 from __future__ import annotations
-import argparse, hashlib, json, logging, os, re, sys, time
+import argparse, hashlib, json, logging, os, re, shutil, sys, tempfile, time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,6 +8,7 @@ from urllib.parse import quote, quote_plus, urlparse
 import requests
 from dotenv import load_dotenv
 import reel_selection
+import hf_pipeline
 
 # GitHub API helper constants
 GITHUB_API_BASE = "https://api.github.com"
@@ -787,28 +788,105 @@ def swap_replicate(c: Config, video: str, face: str) -> str:
         job = r.json()
     raise PipelineError("Replicate face-swap job timed out.")
 
+def _download_hf_input(url: str, destination: Path, max_bytes: int, label: str) -> Path:
+    validate_https(url, label)
+    size = 0
+    with requests.get(url, stream=True, timeout=(20, 300), allow_redirects=True) as response:
+        validate_https(response.url, f"{label} redirect")
+        response.raise_for_status()
+        with destination.open("wb") as target:
+            for chunk in response.iter_content(1024 * 1024):
+                if not chunk:
+                    continue
+                size += len(chunk)
+                if size > max_bytes:
+                    destination.unlink(missing_ok=True)
+                    raise PipelineError(f"{label} exceeds the {max_bytes // 1024**2} MB limit.")
+                target.write(chunk)
+    if size == 0:
+        raise PipelineError(f"{label} download was empty.")
+    return destination
+
+
+def _local_worker_api_base(c: Config) -> str:
+    endpoint = urlparse(c.swap_api_url)
+    if (endpoint.scheme, endpoint.hostname, endpoint.port, endpoint.path) != ("http", "127.0.0.1", 8000, "/swap"):
+        raise PipelineError("Local CPU fallback must use http://127.0.0.1:8000/swap.")
+    return f"{endpoint.scheme}://{endpoint.netloc}"
+
+
 def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
               caption: str = "") -> str:
+    """Run full-body generation, motion transfer, then face lock/fallback."""
     c = c or Config.from_env(live=True)
     validate_https(video_url, "source video URL")
     validate_https(face_image_url, "FACE_IMAGE_URL")
-    if c.swap_provider == "replicate":
-        return swap_replicate(c, video_url, face_image_url)
     if not c.swap_api_key or not c.swap_api_url:
-        raise PipelineError("SWAP_API_KEY and SWAP_API_URL are required.")
-    if c.swap_provider == "local":
-        endpoint = urlparse(c.swap_api_url)
-        if (endpoint.scheme, endpoint.hostname, endpoint.port, endpoint.path) != ("http", "127.0.0.1", 8000, "/swap"):
-            raise PipelineError("Local swap endpoint must be http://127.0.0.1:8000/swap.")
-    r = requests.post(c.swap_api_url, headers=swap_headers(c, c.swap_provider),
-        json=swap_payload(c, video_url, face_image_url, caption),
-        timeout=(20, 3600) if c.swap_provider == "local" else HTTP_TIMEOUT)
-    if r.status_code >= 400:
-        raise PipelineError(f"Face-swap API HTTP {r.status_code}: {response_detail(r)}")
-    payload = r.json()
-    if c.swap_provider == "fal":
-        payload = poll_fal(c, payload)
-    return extract_mp4_url(payload)
+        raise PipelineError("The protected local CPU worker is required for face-stage fallback.")
+    api_base = _local_worker_api_base(c)
+    static_output = BASE_DIR / "static" / "output.mp4"
+    static_output.parent.mkdir(parents=True, exist_ok=True)
+    (BASE_DIR / "work").mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="hf-reel-stages-", dir=BASE_DIR / "work") as work:
+        work_dir = Path(work)
+        source_video = _download_hf_input(video_url, work_dir / "source.mp4", 400 * 1024**2, "Source Reel")
+        identity_image = _download_hf_input(face_image_url, work_dir / "identity.png", 30 * 1024**2, "Identity image")
+
+        def local_cpu_fallback(motion_path: Path, face_path: Path) -> Path:
+            public_base_url = os.getenv("SWAP_PUBLIC_BASE_URL", "https://example.invalid").strip()
+            validate_https(public_base_url, "SWAP_PUBLIC_BASE_URL")
+            with motion_path.open("rb") as video_file, face_path.open("rb") as image_file, source_video.open("rb") as audio_file:
+                response = requests.post(
+                    f"{api_base}/swap-files",
+                    headers={"Authorization": f"Bearer {c.swap_api_key}"},
+                    files={
+                        "video_file": (motion_path.name, video_file, "video/mp4"),
+                        "image_file": (face_path.name, image_file, "image/png"),
+                        "original_audio_file": (source_video.name, audio_file, "video/mp4"),
+                    },
+                    data={"public_base_url": public_base_url, "caption": caption},
+                    timeout=(30, 3600),
+                )
+            if response.status_code >= 400:
+                raise PipelineError(f"Local CPU face-swap fallback HTTP {response.status_code}: {response_detail(response)}")
+            if not static_output.is_file() or not static_output.stat().st_size:
+                raise PipelineError("Local CPU face-swap fallback did not create static/output.mp4.")
+            return static_output
+
+        def validate_remote_face_output(path: Path) -> Path:
+            muxed = hf_pipeline.mux_original_audio(path, source_video, output_dir=work_dir)
+            with muxed.open("rb") as video_file:
+                response = requests.post(
+                    f"{api_base}/validate-files",
+                    headers={"Authorization": f"Bearer {c.swap_api_key}"},
+                    files={"video_file": (muxed.name, video_file, "video/mp4")},
+                    timeout=(30, 3600),
+                )
+            if response.status_code >= 400:
+                raise PipelineError(f"Face quality gate HTTP {response.status_code}: {response_detail(response)}")
+            hf_pipeline.copy_final_video(muxed, static_output)
+            return static_output
+
+        try:
+            final_path, used_local_fallback = hf_pipeline.run_space_pipeline(
+                source_video,
+                identity_image,
+                outfit_space_id=(os.getenv("HF_OUTFIT_SPACE_ID") or hf_pipeline.DEFAULT_OUTFIT_SPACE_ID).strip(),
+                motion_space_id=(os.getenv("HF_MOTION_SPACE_ID") or hf_pipeline.DEFAULT_MOTION_SPACE_ID).strip(),
+                face_space_id=(os.getenv("HF_FACE_SPACE_ID") or hf_pipeline.DEFAULT_FACE_SPACE_ID).strip(),
+                token=os.getenv("HF_TOKEN", "").strip(),
+                local_cpu_fallback=local_cpu_fallback,
+                output_validator=validate_remote_face_output,
+                output_dir=work_dir,
+            )
+        except hf_pipeline.HFPipelineError as exc:
+            raise PipelineError(str(exc)) from exc
+        if final_path.resolve() != static_output.resolve():
+            hf_pipeline.copy_final_video(final_path, static_output)
+        log.info("Three-stage Hugging Face pipeline finished; local CPU fallback=%s.", used_local_fallback)
+    # The runner uploads static/output.mp4 to a GitHub Release before Instagram reads it.
+    return ""
 
 def graph_url(c: Config, path: str) -> str:
     token_mode = (os.getenv("IG_TOKEN_MODE", "").strip()
@@ -1007,7 +1085,9 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
         log.info("✅ Video uploaded to GitHub Release: %s", public_video_url)
     except PipelineError as e:
         log.error("❌ Failed to upload video to GitHub Release: %s", e)
-        # Fallback: try using the swapped_url directly (may work if tunnel was running)
+        if not swapped_url:
+            raise PipelineError("Could not upload the generated video to a public Reel URL.") from e
+        # Legacy hosted swap providers may return a public URL directly.
         public_video_url = swapped_url
         log.warning("Using fallback swapped_url: %s", public_video_url)
 

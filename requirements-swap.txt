@@ -6,3 +6,4 @@ insightface==0.7.3
 fastapi==0.115.12
 uvicorn==0.34.0
 imageio-ffmpeg==0.6.0
+python-multipart>=0.0.20,<1
