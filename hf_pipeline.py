@@ -309,12 +309,14 @@ def _run_space(space_id: str, stage: str, *, image_path: Path,
                                     positive_prompt=positive_prompt, motion_prompt=motion_prompt)
             predict_kwargs = {"api_name": api_name} if api_name is not None else {"fn_index": fn_index}
             result = client.predict(*args, **predict_kwargs)
-            log.info(
-                "HF %s Space %s raw result shape: %s",
-                stage,
-                space_id,
-                repr(result)[:500].replace(token, "<redacted>") if token else repr(result)[:500],
-            )
+            if isinstance(result, (tuple, list)):
+                for output in result:
+                    if isinstance(output, str) and "Traceback (most recent call last)" in output:
+                        traceback_tail = "\n".join(output.replace("```", "").strip().splitlines()[-12:])
+                        raise HFPipelineError(
+                            f"Hugging Face {stage} Space {space_id} runtime traceback: "
+                            f"{_safe_space_error(RuntimeError(traceback_tail), token)}"
+                        )
             output_index = _output_component_index(schema, "video" if stage != "outfit" else "image")
             if isinstance(result, (tuple, list)):
                 candidates = []

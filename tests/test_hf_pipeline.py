@@ -208,6 +208,30 @@ class HFStageTests(unittest.TestCase):
 
             self.assertEqual(output, motion)
 
+    def test_motion_traceback_is_exposed_instead_of_generic_no_video_path(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+
+            class TracebackMotionClient(FakeClient):
+                def predict(self, *args, **kwargs):
+                    return (
+                        None,
+                        "```\nTraceback (most recent call last):\nRuntimeError: CUDA allocation failed\n```",
+                    )
+
+            with self.assertRaisesRegex(
+                hf_pipeline.HFPipelineError,
+                "runtime traceback.*CUDA allocation failed",
+            ):
+                hf_pipeline._run_space(
+                    "motion-space", "motion", image_path=base / "identity.png",
+                    video_path=base / "source.mp4", output_dir=base,
+                    token="", positive_prompt="identity", motion_prompt="pose",
+                    client_factory=lambda *_args, **_kwargs:
+                        TracebackMotionClient(MOTION_API, None, []),
+                    file_handler=lambda path: path,
+                )
+
     def test_outfit_quota_falls_back_to_base_identity_but_continues(self):
         with tempfile.TemporaryDirectory() as temp:
             source, identity, _outfit, motion, face = self._make_files(temp)
