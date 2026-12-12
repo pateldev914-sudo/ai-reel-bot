@@ -183,5 +183,7 @@ jobs:
             echo "No history changes to commit."
           else
             git commit -m "Update Instagram reel history"
+            git fetch origin main
+            git rebase origin/main
             git push
           fi

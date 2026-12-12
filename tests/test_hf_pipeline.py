@@ -185,6 +185,29 @@ class HFStageTests(unittest.TestCase):
                     index=1,
                 )
 
+    def test_tuple_output_falls_back_to_nested_video_when_status_output_is_first(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            motion = base / "motion.mp4"
+            motion.write_bytes(b"fixture")
+            calls = []
+
+            class StatusThenVideoMotionClient(FakeClient):
+                def predict(self, *args, **kwargs):
+                    calls.append((args, kwargs))
+                    return ("done", str(motion))
+
+            output = hf_pipeline._run_space(
+                "motion-space", "motion", image_path=base / "identity.png",
+                video_path=base / "source.mp4", output_dir=base,
+                token="", positive_prompt="identity", motion_prompt="pose",
+                client_factory=lambda *_args, **_kwargs:
+                    StatusThenVideoMotionClient(MOTION_API, None, []),
+                file_handler=lambda path: path,
+            )
+
+            self.assertEqual(output, motion)
+
     def test_outfit_quota_falls_back_to_base_identity_but_continues(self):
         with tempfile.TemporaryDirectory() as temp:
             source, identity, _outfit, motion, face = self._make_files(temp)

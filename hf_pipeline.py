@@ -311,11 +311,29 @@ def _run_space(space_id: str, stage: str, *, image_path: Path,
             result = client.predict(*args, **predict_kwargs)
             output_index = _output_component_index(schema, "video" if stage != "outfit" else "image")
             if isinstance(result, (tuple, list)):
-                if output_index >= len(result):
-                    raise HFPipelineError(f"{stage} Space returned fewer outputs than its schema declared.")
-                result = result[output_index]
-            return _materialize_file(result, "video" if stage != "outfit" else "image",
-                                     output_dir, index={"outfit": 0, "motion": 1, "face": 2}[stage])
+                candidates = []
+                if output_index < len(result):
+                    candidates.append(result[output_index])
+                candidates.append(result)
+            else:
+                candidates = [result]
+
+            materialize_errors = []
+            kind = "video" if stage != "outfit" else "image"
+            for candidate_index, candidate in enumerate(candidates):
+                try:
+                    return _materialize_file(
+                        candidate, kind, output_dir,
+                        index={"outfit": 0, "motion": 1, "face": 2}[stage],
+                    )
+                except HFPipelineError as exc:
+                    materialize_errors.append(exc)
+                    if candidate_index == len(candidates) - 1:
+                        break
+            raise HFPipelineError(
+                f"{stage} Space returned no usable {kind} path: "
+                + "; ".join(str(exc) for exc in materialize_errors)
+            )
         except Exception as exc:
             if _is_space_quota_error(exc):
                 raise HFSpaceQuotaError(
