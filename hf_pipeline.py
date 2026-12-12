@@ -11,8 +11,15 @@ from typing import Any, Callable
 log = logging.getLogger("ai_reel_bot.hf")
 
 DEFAULT_OUTFIT_SPACE_ID = "yanze/PuLID-FLUX"
-DEFAULT_MOTION_SPACE_ID = "UBandant/Wan_Animate_2_motion_transfer_V2V"
+DEFAULT_MOTION_SPACE_ID = "ez1232/motion-transfer"
 DEFAULT_FACE_SPACE_ID = "matibangladeshmym/video-face-replace"
+
+# Verified against the public Space source/API on 2026-12-12:
+# PuLID-FLUX uses bare @spaces.GPU (60s default), ez1232's Wan Animate 2
+# wrapper defaults to 120s at large size, and the face Space is CPU Basic.
+# These are maximum reservations, not measured inference times.
+DEFAULT_STAGE_GPU_RESERVATION_SECONDS = {"outfit": 60, "motion": 120, "face": 0}
+MAX_DEFAULT_GPU_RESERVATION_SECONDS = 200
 
 OUTFIT_PROMPTS = (
     "Photorealistic full-body portrait of the same adult Indian woman, wearing a refined pastel silk saree with tasteful jewelry, in a sunlit heritage courtyard, natural editorial fashion photography.",
@@ -80,15 +87,20 @@ def _is_image(parameter: dict[str, Any]) -> bool:
         return False
     component = _component(parameter)
     label = _label(parameter)
-    return component == "image" or (component in {"file", "filepath"} and any(
+    has_image_label = any(
         word in label for word in ("image", "photo", "face", "character", "reference")
-    ))
+    )
+    return component == "image" or (
+        component in {"file", "filepath", "gallery"} and has_image_label
+    )
 
 
 def _is_prompt_field(parameter: dict[str, Any]) -> bool:
     label = _label(parameter)
-    return _component(parameter) in {"textbox", "text"} and any(
-        word in label for word in ("prompt", "identity", "background", "pose", "motion")
+    parameter_name = str(parameter.get("parameter_name") or "").casefold()
+    return _component(parameter) in {"textbox", "text"} and (
+        parameter_name in {"prompt", "positive_prompt", "motion_prompt"}
+        or any(word in label for word in ("prompt", "identity", "background", "pose", "motion"))
     )
 
 
@@ -160,17 +172,27 @@ def _build_arguments(schema: dict[str, Any], stage: str, *,
             args.append(video_file)
             got_video = True
         elif _is_image(parameter) and not got_image:
-            args.append(image_file)
+            if component == "gallery":
+                # Wan Animate 2's public API accepts a Gallery of reference
+                # images rather than a standalone Image component.
+                args.append([{"image": image_file, "caption": None}])
+            else:
+                args.append(image_file)
             got_image = True
         elif component in {"textbox", "text"} and any(word in label for word in ("negative", "avoid")):
             args.append(OUTFIT_NEGATIVE_PROMPT if stage == "outfit" else MOTION_NEGATIVE_PROMPT)
         elif _is_prompt_field(parameter):
             if stage == "outfit":
                 args.append(positive_prompt)
+            elif str(parameter.get("parameter_name") or "").casefold() == "prompt":
+                args.append(" ".join(text for text in (positive_prompt, motion_prompt) if text).strip())
             elif any(word in label for word in ("identity", "background", "positive")):
                 args.append(positive_prompt)
             else:
                 args.append(motion_prompt)
+        elif stage == "motion" and "quality" in label and component in {"dropdown", "radio"}:
+            choices = (parameter.get("type") or {}).get("enum") or []
+            args.append("480p" if "480p" in choices else _default_value(parameter))
         else:
             default = _default_value(parameter)
             if default is None and not parameter.get("parameter_has_default", True):

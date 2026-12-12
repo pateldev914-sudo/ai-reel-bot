@@ -30,6 +30,18 @@ MOTION_API = {"named_endpoints": {"/transfer-motion-v2": {"parameters": [
     {"label": "Resolution", "component": "Radio", "parameter_has_default": True,
      "parameter_default": "360p", "example_input": "480p"},
 ], "returns": [{"label": "Generated Motion", "component": "Video"}]}}, "unnamed_endpoints": {}}
+WAN_MOTION_API = {"named_endpoints": {"/run": {"parameters": [
+    file_input("Video", "Reference video") | {"parameter_name": "driving"},
+    {"label": "Characters", "parameter_name": "references", "component": "Gallery",
+     "parameter_has_default": True, "parameter_default": [],
+     "example_input": [{"image": {"path": "sample.png", "meta": {"_type": "gradio.FileData"}}}]},
+    {"label": "Describe your new scene", "parameter_name": "prompt", "component": "Textbox",
+     "parameter_has_default": False, "parameter_default": None, "example_input": "Hello!!"},
+    {"label": "⚙ Quality", "parameter_name": "quality", "component": "Dropdown",
+     "parameter_has_default": True, "parameter_default": "720p",
+     "type": {"enum": ["480p", "720p", "1080p"]}, "example_input": "480p"},
+], "returns": [{"label": "value_18", "component": "Video"},
+               {"label": "status", "component": "Textbox"}]}}, "unnamed_endpoints": {}}
 FACE_API = {"named_endpoints": {"/replace-person": {"parameters": [
     file_input("Image", "Source Face Photo"),
     file_input("Video", "Upload Video File"),
@@ -54,6 +66,29 @@ class FakeClient:
 
 
 class HFStageTests(unittest.TestCase):
+    def test_verified_defaults_stay_within_free_gpu_reservation_budget(self):
+        self.assertEqual(hf_pipeline.DEFAULT_MOTION_SPACE_ID, "ez1232/motion-transfer")
+        self.assertEqual(hf_pipeline.DEFAULT_STAGE_GPU_RESERVATION_SECONDS,
+                         {"outfit": 60, "motion": 120, "face": 0})
+        self.assertLessEqual(sum(hf_pipeline.DEFAULT_STAGE_GPU_RESERVATION_SECONDS.values()),
+                             hf_pipeline.MAX_DEFAULT_GPU_RESERVATION_SECONDS)
+
+    def test_wan_animate_schema_maps_gallery_prompt_and_low_quality(self):
+        endpoint, fn_index, schema = hf_pipeline._choose_endpoint(WAN_MOTION_API, "motion")
+        image = {"path": "identity.png", "meta": {"_type": "gradio.FileData"}}
+        video = {"path": "source.mp4", "meta": {"_type": "gradio.FileData"}}
+        args = hf_pipeline._build_arguments(
+            schema, "motion", image_file=image, video_file=video,
+            positive_prompt="new character and scene", motion_prompt="follow dance poses",
+        )
+        self.assertEqual((endpoint, fn_index), ("/run", None))
+        self.assertEqual(args, [
+            video,
+            [{"image": image, "caption": None}],
+            "new character and scene follow dance poses",
+            "480p",
+        ])
+
     def _make_files(self, temp):
         base = Path(temp)
         source, identity = base / "source.mp4", base / "identity.png"
