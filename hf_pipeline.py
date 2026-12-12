@@ -59,7 +59,18 @@ def _transient_space_error(exc: Exception) -> bool:
     status = getattr(response, "status_code", None) or getattr(exc, "status_code", None)
     if status in {408, 425, 429, 500, 502, 503, 504}:
         return True
-    return bool(re.search(r"\b(?:408|425|429|500|502|503|504)\b", str(exc)))
+    message = str(exc).casefold()
+    return bool(re.search(r"\b(?:408|425|429|500|502|503|504)\b", message)) or any(
+        phrase in message for phrase in (
+            "returned no ",
+            "returned an empty ",
+            "temporarily unavailable",
+            "service unavailable",
+            "try again",
+            "timed out",
+            "timeout",
+        )
+    )
 
 
 def _safe_space_error(exc: Exception, token: str) -> str:
@@ -219,7 +230,11 @@ def _materialize_file(value: Any, kind: str, output_dir: Path, *, index: int) ->
     def find_candidate(item: Any, seen: set[int] | None = None) -> Any:
         seen = seen or set()
         if isinstance(item, (str, Path)):
-            return item
+            candidate = str(item)
+            parsed = urlparse(candidate)
+            if (parsed.scheme in {"http", "https"} and parsed.hostname) or Path(candidate).is_file():
+                return item
+            return None
         if isinstance(item, (tuple, list)):
             item_id = id(item)
             if item_id in seen:

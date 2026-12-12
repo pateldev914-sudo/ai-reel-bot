@@ -175,6 +175,16 @@ class HFStageTests(unittest.TestCase):
             )
             self.assertEqual(output, motion)
 
+    def test_status_text_is_not_treated_as_a_video_output(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaisesRegex(hf_pipeline.HFPipelineError, "no video path"):
+                hf_pipeline._materialize_file(
+                    {"status": "done", "video": None},
+                    "video",
+                    Path(temp),
+                    index=1,
+                )
+
     def test_outfit_quota_falls_back_to_base_identity_but_continues(self):
         with tempfile.TemporaryDirectory() as temp:
             source, identity, _outfit, motion, face = self._make_files(temp)
@@ -256,6 +266,39 @@ class HFStageTests(unittest.TestCase):
                     client_factory=factory, file_handler=lambda path: path, output_dir=Path(temp),
                 )
             self.assertIn("225s requested vs. 211s left", str(error.exception))
+
+    def test_motion_no_output_retries_before_failing_closed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source, identity, outfit, motion, _face = self._make_files(temp)
+            calls = []
+
+            class EmptyThenReadyMotionClient(FakeClient):
+                def predict(self, *args, **kwargs):
+                    calls.append((args, kwargs))
+                    if len(calls) < 3:
+                        return {"status": "processing"}
+                    return str(motion)
+
+            def factory(space_id, **_kwargs):
+                if space_id == "outfit-space":
+                    return FakeClient(OUTFIT_API, (str(outfit), "seed", []), [])
+                if space_id == "motion-space":
+                    return EmptyThenReadyMotionClient(MOTION_API, None, [])
+                return FakeClient(FACE_API, (str(_face), "done"), [])
+
+            with patch("hf_pipeline.time.sleep") as sleep:
+                final, fallback = hf_pipeline.run_space_pipeline(
+                    source, identity, outfit_space_id="outfit-space",
+                    motion_space_id="motion-space", face_space_id="face-space",
+                    local_cpu_fallback=lambda *_: self.fail("unexpected fallback"),
+                    client_factory=factory, file_handler=lambda path: path,
+                    output_dir=Path(temp),
+                )
+
+            self.assertEqual(final, _face)
+            self.assertFalse(fallback)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(sleep.call_count, 2)
 
     def test_motion_503_retries_with_stage_details_then_fails_closed(self):
         with tempfile.TemporaryDirectory() as temp:
