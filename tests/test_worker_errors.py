@@ -1,15 +1,30 @@
 import ast
 import requests
+import struct
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+import zlib
 
 import main
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def tiny_png():
+    def chunk(kind, data):
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00"))
+        + chunk(b"IEND", b"")
+    )
 
 
 class WorkerErrorTests(unittest.TestCase):
@@ -50,6 +65,7 @@ class WorkerErrorTests(unittest.TestCase):
                 self.status_code = status
                 self.content = content
                 self.text = "temporarily unavailable" if status == 503 else ""
+                self.headers = {"Content-Type": "text/plain"}
 
             def __enter__(self):
                 return self
@@ -82,6 +98,57 @@ class WorkerErrorTests(unittest.TestCase):
             self.assertEqual(get.call_count, 2)
             sleep.assert_called_once_with(2)
             self.assertEqual(get.call_args.kwargs["headers"], main.DOWNLOAD_HEADERS)
+
+    def test_identity_image_accepts_complete_png_body_after_transient_503_retries(self):
+        class FakeResponse:
+            url = "https://assets.example.test/identity.png"
+
+            def __init__(self, content, content_type):
+                self.status_code = 503
+                self.content = content
+                self.headers = {"Content-Type": content_type}
+                self.text = content.decode("latin-1")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def raise_for_status(self):
+                raise requests.HTTPError(response=self)
+
+            def json(self):
+                raise ValueError("not JSON")
+
+            def iter_content(self, _chunk_size):
+                yield self.content
+
+        with tempfile.TemporaryDirectory() as temp:
+            destination = Path(temp) / "identity.png"
+            responses = [FakeResponse(b"temporarily unavailable", "text/plain") for _ in range(3)]
+            responses.append(FakeResponse(tiny_png(), "image/png"))
+            with (
+                patch.object(main, "validate_https"),
+                patch.object(main.requests, "get", side_effect=responses) as get,
+                patch.object(main.time, "sleep") as sleep,
+            ):
+                result = main._download_hf_input(
+                    "https://assets.example.test/identity.png", destination, 100, "Identity image"
+                )
+            self.assertEqual(result.read_bytes(), tiny_png())
+            self.assertEqual(get.call_count, 4)
+            self.assertEqual(sleep.call_count, 3)
+            destination.write_bytes(tiny_png()[:-12])
+            self.assertFalse(main._is_complete_identity_image(destination))
+
+    def test_response_detail_does_not_log_binary_image_body(self):
+        response = SimpleNamespace(
+            headers={"Content-Type": "image/png"},
+            json=lambda: (_ for _ in ()).throw(ValueError("not JSON")),
+            text="\x89PNG binary payload",
+        )
+        self.assertEqual(main.response_detail(response), "non-text response (image/png)")
 
     def test_identity_image_uses_bundled_fallback_after_download_failure(self):
         with tempfile.TemporaryDirectory() as temp:

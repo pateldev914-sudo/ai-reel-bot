@@ -1,5 +1,5 @@
 from __future__ import annotations
-import argparse, hashlib, json, logging, mimetypes, os, re, shutil, sys, tempfile, time
+import argparse, hashlib, json, logging, mimetypes, os, re, shutil, struct, sys, tempfile, time, zlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -366,6 +366,12 @@ def refresh_instagram_token_for_actions() -> str:
 
 def response_detail(response: requests.Response) -> str:
     """Surface bounded API error detail while redacting signed URLs."""
+    content_type = str(getattr(response, "headers", {}).get("Content-Type", "")).split(";", 1)[0].lower()
+    if content_type and not (
+        content_type.startswith("text/")
+        or content_type in {"application/json", "application/problem+json", "application/xml"}
+    ):
+        return f"non-text response ({content_type})"
     try:
         payload = response.json()
         detail = payload.get("detail") or payload.get("error") or payload.get("message") or payload
@@ -392,6 +398,60 @@ def local_worker_error(response: requests.Response, endpoint: str, c: Config) ->
             text = text.replace(secret, "<redacted>")
     text = re.sub(r"(?i)bearer\s+\S+", "Bearer <redacted>", text)
     return f"Local worker {endpoint} returned HTTP {response.status_code}; JSON detail: {text[:1200]}"
+
+
+def _is_complete_identity_image(path: Path) -> bool:
+    """Recognize complete image payloads that some CDNs return with HTTP 503."""
+    try:
+        with path.open("rb") as image:
+            file_size = path.stat().st_size
+            signature = image.read(8)
+            if signature == b"\x89PNG\r\n\x1a\n":
+                first_chunk = True
+                has_image_data = False
+                while True:
+                    header = image.read(8)
+                    if len(header) != 8:
+                        return False
+                    length, chunk_type = struct.unpack(">I4s", header)
+                    is_header = first_chunk
+                    if is_header and (chunk_type != b"IHDR" or length != 13):
+                        return False
+                    first_chunk = False
+                    if length + 4 > file_size - image.tell():
+                        return False
+                    chunk = image.read(length)
+                    crc_bytes = image.read(4)
+                    if len(chunk) != length or len(crc_bytes) != 4:
+                        return False
+                    if is_header and not all(struct.unpack(">II", chunk[:8])):
+                        return False
+                    expected_crc, = struct.unpack(">I", crc_bytes)
+                    if zlib.crc32(chunk_type + chunk) & 0xFFFFFFFF != expected_crc:
+                        return False
+                    if chunk_type == b"IDAT":
+                        has_image_data = True
+                    if chunk_type == b"IEND":
+                        return has_image_data and length == 0 and not image.read(1)
+            if signature[:2] == b"\xff\xd8":
+                image.seek(0, os.SEEK_END)
+                if image.tell() < 4:
+                    return False
+                image.seek(-2, os.SEEK_END)
+                return image.read(2) == b"\xff\xd9"
+            if signature[:4] == b"RIFF":
+                image.seek(0, os.SEEK_END)
+                size = image.tell()
+                image.seek(8)
+                return (
+                    size >= 12
+                    and image.read(4) == b"WEBP"
+                    and struct.unpack("<I", signature[4:8])[0] + 8 == size
+                )
+    except (OSError, struct.error):
+        return False
+    return False
+
 
 def _github_api(url: str, token: str, method: str = "GET", **kwargs) -> requests.Response:
     """Make a GitHub API request with error handling."""
@@ -839,6 +899,25 @@ def _download_hf_input(url: str, destination: Path, max_bytes: int, label: str) 
                                     label, last_error, attempt + 1, delay)
                         time.sleep(delay)
                         continue
+                    if label == "Identity image":
+                        with destination.open("wb") as target:
+                            for chunk in response.iter_content(1024 * 1024):
+                                if not chunk:
+                                    continue
+                                size += len(chunk)
+                                if size > max_bytes:
+                                    destination.unlink(missing_ok=True)
+                                    raise PipelineError(
+                                        f"{label} exceeds the {max_bytes // 1024**2} MB limit."
+                                    )
+                                target.write(chunk)
+                        if size and _is_complete_identity_image(destination):
+                            log.warning(
+                                "%s endpoint returned HTTP %d after retries; using its complete image payload.",
+                                label, response.status_code,
+                            )
+                            return destination
+                        destination.unlink(missing_ok=True)
                 response.raise_for_status()
                 with destination.open("wb") as target:
                     for chunk in response.iter_content(1024 * 1024):
