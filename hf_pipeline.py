@@ -216,11 +216,39 @@ def _materialize_file(value: Any, kind: str, output_dir: Path, *, index: int) ->
     from urllib.parse import urlparse
     import requests
 
-    if isinstance(value, dict):
-        candidate = value.get("path") or value.get("url")
-        if candidate is None:
-            raise HFPipelineError(f"Space returned no {kind} path.")
-        value = candidate
+    def find_candidate(item: Any, seen: set[int] | None = None) -> Any:
+        seen = seen or set()
+        if isinstance(item, (str, Path)):
+            return item
+        if isinstance(item, (tuple, list)):
+            item_id = id(item)
+            if item_id in seen:
+                return None
+            seen.add(item_id)
+            for nested in item:
+                candidate = find_candidate(nested, seen)
+                if candidate is not None:
+                    return candidate
+            return None
+        if isinstance(item, dict):
+            item_id = id(item)
+            if item_id in seen:
+                return None
+            seen.add(item_id)
+            for key in ("path", "url", "file", "video", "image", "data", "value", "output"):
+                if key in item:
+                    candidate = find_candidate(item[key], seen)
+                    if candidate is not None:
+                        return candidate
+            for nested in item.values():
+                candidate = find_candidate(nested, seen)
+                if candidate is not None:
+                    return candidate
+        return None
+
+    value = find_candidate(value)
+    if value is None:
+        raise HFPipelineError(f"Space returned no {kind} path.")
     if not isinstance(value, (str, Path)):
         raise HFPipelineError(f"Space returned an unsupported {kind} output.")
     candidate_path = Path(str(value))

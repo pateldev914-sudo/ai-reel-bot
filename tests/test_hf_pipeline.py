@@ -157,6 +157,24 @@ class HFStageTests(unittest.TestCase):
                 ("motion-space", {"hf_token": "hf-test-token", "verbose": False}),
             ])
 
+    def test_materializes_nested_gradio_file_data(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            motion = base / "motion.mp4"
+            motion.write_bytes(b"fixture")
+            nested = {
+                "video": {
+                    "path": str(motion),
+                    "meta": {"_type": "gradio.FileData"},
+                },
+                "status": "done",
+            }
+
+            output = hf_pipeline._materialize_file(
+                nested, "video", base, index=1,
+            )
+            self.assertEqual(output, motion)
+
     def test_outfit_quota_falls_back_to_base_identity_but_continues(self):
         with tempfile.TemporaryDirectory() as temp:
             source, identity, _outfit, motion, face = self._make_files(temp)
