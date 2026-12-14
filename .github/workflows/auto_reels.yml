@@ -151,7 +151,7 @@ jobs:
           # Comma/newline-separated HF tokens are parsed and round-robin rotated by main.py.
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_OUTFIT_SPACE_ID: ${{ vars.HF_OUTFIT_SPACE_ID || 'yanze/PuLID-FLUX' }}
-          HF_MOTION_SPACE_ID: ${{ vars.HF_MOTION_SPACE_ID || 'ez1232/motion-transfer' }}
+          HF_MOTION_SPACE_ID: ${{ vars.HF_MOTION_SPACE_ID || 'Cesimbingol54/wan-animate-demo,UBandant/Wan_Animate_2_motion_transfer_V2V,ez1232/motion-transfer' }}
           HF_FACE_SPACE_ID: ${{ vars.HF_FACE_SPACE_ID || 'matibangladeshmym/video-face-replace' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python main.py

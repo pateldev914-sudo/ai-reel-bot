@@ -11,15 +11,21 @@ from typing import Any, Callable
 log = logging.getLogger("ai_reel_bot.hf")
 
 DEFAULT_OUTFIT_SPACE_ID = "yanze/PuLID-FLUX"
-DEFAULT_MOTION_SPACE_ID = "ez1232/motion-transfer"
+DEFAULT_MOTION_SPACE_IDS = (
+    "Cesimbingol54/wan-animate-demo",
+    "UBandant/Wan_Animate_2_motion_transfer_V2V",
+    "ez1232/motion-transfer",
+)
+DEFAULT_MOTION_SPACE_ID = ",".join(DEFAULT_MOTION_SPACE_IDS)
 DEFAULT_FACE_SPACE_ID = "matibangladeshmym/video-face-replace"
 
 # Verified against the public Space source/API on 2026-12-12:
 # PuLID-FLUX uses bare @spaces.GPU (60s default), ez1232's Wan Animate 2
-# wrapper defaults to 120s at large size, and the face Space is CPU Basic.
+# wrappers reserve up to 150s; ez1232 defaults to 120s at large size, and the
+# face Space is CPU Basic. This lists per-request reservations, not total retry cost.
 # These are maximum reservations, not measured inference times.
-DEFAULT_STAGE_GPU_RESERVATION_SECONDS = {"outfit": 60, "motion": 120, "face": 0}
-MAX_DEFAULT_GPU_RESERVATION_SECONDS = 200
+DEFAULT_STAGE_GPU_RESERVATION_SECONDS = {"outfit": 60, "motion": 150, "face": 0}
+MAX_DEFAULT_GPU_RESERVATION_SECONDS = 210
 
 OUTFIT_PROMPTS = (
     "Photorealistic full-body portrait of the same adult Indian woman, wearing a refined pastel silk saree with tasteful jewelry, in a sunlit heritage courtyard, natural editorial fashion photography.",
@@ -408,20 +414,40 @@ def run_space_pipeline(video_path: Path, face_path: Path, *,
     pose_prompt = "Recreate the driving video's dance poses, body motion, timing, and framing smoothly for the reference character."
     if not motion_space_id:
         raise HFPipelineError("HF motion Space ID is required; refusing to publish the source creator's body/background.")
-    try:
-        motion_path = _run_space(
-            motion_space_id, "motion", image_path=outfit_path, video_path=video_path,
-            output_dir=output_dir, token=token, positive_prompt=positive_motion,
-            motion_prompt=pose_prompt, client_factory=client_factory, file_handler=file_handler,
-        )
-    except HFSpaceQuotaError:
-        raise
-    except Exception as exc:
-        log.warning("HF motion transfer failed in %s; source-body fallback is blocked to prevent overlap: %s",
-                    motion_space_id, exc)
+    motion_spaces = list(dict.fromkeys(
+        space_id.strip() for space_id in re.split(r"[\r\n,]+", motion_space_id or "")
+        if space_id.strip()
+    ))
+    if not motion_spaces:
+        raise HFPipelineError("HF motion Space ID is required; refusing to publish the source creator's body/background.")
+    motion_path: Path | None = None
+    motion_failures: list[str] = []
+    for index, candidate_space in enumerate(motion_spaces, start=1):
+        try:
+            motion_path = _run_space(
+                candidate_space, "motion", image_path=outfit_path, video_path=video_path,
+                output_dir=output_dir, token=token, positive_prompt=positive_motion,
+                motion_prompt=pose_prompt, client_factory=client_factory, file_handler=file_handler,
+            )
+            log.info("HF motion transfer succeeded using Space %s (%d/%d).",
+                     candidate_space, index, len(motion_spaces))
+            break
+        except HFSpaceQuotaError:
+            # Quota is charged to the identity token, not the Space; rotate tokens
+            # in main.py rather than repeating this list with the same credential.
+            raise
+        except Exception as exc:
+            message = _safe_space_error(exc, token)
+            motion_failures.append(f"{candidate_space}: {message}")
+            if index < len(motion_spaces):
+                log.warning("HF motion Space %s failed; trying fallback %s/%s: %s",
+                            candidate_space, index + 1, len(motion_spaces), message)
+    if motion_path is None:
+        summary = " | ".join(motion_failures)
         raise HFPipelineError(
-            f"Full-body motion transfer failed in {motion_space_id}; refusing to publish a source-body video: {exc}"
-        ) from exc
+            "All configured full-body motion Spaces failed; refusing to publish any unswapped/source-body video. "
+            + summary
+        )
 
     if face_space_id:
         try:

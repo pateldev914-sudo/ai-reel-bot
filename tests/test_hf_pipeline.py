@@ -42,6 +42,26 @@ WAN_MOTION_API = {"named_endpoints": {"/run": {"parameters": [
      "type": {"enum": ["480p", "720p", "1080p"]}, "example_input": "480p"},
 ], "returns": [{"label": "value_18", "component": "Video"},
                {"label": "status", "component": "Textbox"}]}}, "unnamed_endpoints": {}}
+CESIMBINGOL_MOTION_API = {"named_endpoints": {"/character_animate": {"parameters": [
+    file_input("Video", "Driving Video (motion source)") | {"parameter_name": "reference_video"},
+    file_input("Image", "Character Image") | {"parameter_name": "character_image"},
+    text_input("Prompt") | {"parameter_name": "prompt"},
+    {"label": "Inference Steps", "parameter_name": "steps", "component": "Slider",
+     "parameter_has_default": True, "parameter_default": 20, "example_input": 20},
+    {"label": "Height", "parameter_name": "height", "component": "Slider",
+     "parameter_has_default": True, "parameter_default": 640, "example_input": 640},
+    {"label": "Width", "parameter_name": "width", "component": "Slider",
+     "parameter_has_default": True, "parameter_default": 448, "example_input": 448},
+], "returns": [{"label": "Generated Animation", "component": "Video"}]}}, "unnamed_endpoints": {}}
+UBANDANT_MOTION_API = {"named_endpoints": {"/process_video": {"parameters": [
+    file_input("Image", "1. Reference Character Image") | {"parameter_name": "image"},
+    file_input("Video", "2. Driving Motion Video") | {"parameter_name": "video"},
+    text_input("Identity & Background (Positive Prompt)") | {"parameter_name": "pos_prompt_val"},
+    text_input("Motion/Pose (Pose Prompt)") | {"parameter_name": "pose_prompt_val"},
+    text_input("Negative Prompt") | {"parameter_name": "neg_prompt_val"},
+    {"label": "Processing Resolution", "parameter_name": "res_choice", "component": "Radio",
+     "parameter_has_default": True, "parameter_default": "480p", "example_input": "480p"},
+], "returns": [{"label": "Generated Motion", "component": "Video"}]}}, "unnamed_endpoints": {}}
 FACE_API = {"named_endpoints": {"/replace-person": {"parameters": [
     file_input("Image", "Source Face Photo"),
     file_input("Video", "Upload Video File"),
@@ -67,11 +87,52 @@ class FakeClient:
 
 class HFStageTests(unittest.TestCase):
     def test_verified_defaults_stay_within_free_gpu_reservation_budget(self):
-        self.assertEqual(hf_pipeline.DEFAULT_MOTION_SPACE_ID, "ez1232/motion-transfer")
+        self.assertEqual(hf_pipeline.DEFAULT_MOTION_SPACE_IDS, (
+            "Cesimbingol54/wan-animate-demo",
+            "UBandant/Wan_Animate_2_motion_transfer_V2V",
+            "ez1232/motion-transfer",
+        ))
+        self.assertEqual(hf_pipeline.DEFAULT_MOTION_SPACE_ID, ",".join(hf_pipeline.DEFAULT_MOTION_SPACE_IDS))
         self.assertEqual(hf_pipeline.DEFAULT_STAGE_GPU_RESERVATION_SECONDS,
-                         {"outfit": 60, "motion": 120, "face": 0})
+                         {"outfit": 60, "motion": 150, "face": 0})
         self.assertLessEqual(sum(hf_pipeline.DEFAULT_STAGE_GPU_RESERVATION_SECONDS.values()),
                              hf_pipeline.MAX_DEFAULT_GPU_RESERVATION_SECONDS)
+
+    def test_verified_fallback_schemas_map_to_image_video_and_optional_inputs(self):
+        image = {"path": "identity.png", "meta": {"_type": "gradio.FileData"}}
+        video = {"path": "source.mp4", "meta": {"_type": "gradio.FileData"}}
+        for schema_api, endpoint in ((CESIMBINGOL_MOTION_API, "/character_animate"),
+                                     (UBANDANT_MOTION_API, "/process_video")):
+            api_name, fn_index, schema = hf_pipeline._choose_endpoint(schema_api, "motion")
+            self.assertEqual((api_name, fn_index), (endpoint, None))
+            args = hf_pipeline._build_arguments(
+                schema, "motion", image_file=image, video_file=video,
+                positive_prompt="replace character", motion_prompt="follow source movement",
+            )
+            self.assertIs(args[0], video if schema["parameters"][0]["component"] == "Video" else image)
+            self.assertIn(video, args)
+            self.assertTrue(any(isinstance(value, str) and "follow source movement" in value for value in args))
+
+    def test_motion_space_runtime_error_tries_ordered_fallback_without_source_video(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source, identity, _outfit, motion, _face = self._make_files(temp)
+            calls = []
+
+            def factory(space_id, **_kwargs):
+                calls.append(space_id)
+                if space_id == "broken-space":
+                    raise RuntimeError("Space runtime failure")
+                return FakeClient(MOTION_API, (str(motion),), [])
+
+            final, used_fallback = hf_pipeline.run_space_pipeline(
+                source, identity, outfit_space_id="", motion_space_id="broken-space,good-space",
+                face_space_id="", local_cpu_fallback=lambda video, _image: video,
+                client_factory=factory, file_handler=lambda path: path, output_dir=Path(temp),
+            )
+            self.assertEqual(calls, ["broken-space", "good-space"])
+            self.assertEqual(final, motion)
+            self.assertTrue(used_fallback)
+            self.assertNotEqual(final, source)
 
     def test_wan_animate_schema_maps_gallery_prompt_and_low_quality(self):
         endpoint, fn_index, schema = hf_pipeline._choose_endpoint(WAN_MOTION_API, "motion")
