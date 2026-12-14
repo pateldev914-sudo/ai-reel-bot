@@ -540,6 +540,88 @@ def _delete_release_asset(token: str, asset_id: int | str) -> None:
     if response.status_code != 204:
         raise PipelineError(f"GitHub Release asset deletion returned HTTP {response.status_code}.")
 
+
+def _ready_queue_assets(token: str) -> list[dict[str, Any]]:
+    """Return MP4 assets from the public ready-queue release, oldest first."""
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    url = f"{GITHUB_API_BASE}/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases/tags/ready-queue"
+    response = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT)
+    if response.status_code == 404:
+        return []
+    if response.status_code != 200:
+        raise PipelineError(f"Cannot read ready-queue GitHub Release (HTTP {response.status_code}).")
+    release = response.json()
+    assets = release.get("assets", [])
+    if not isinstance(assets, list):
+        raise PipelineError("ready-queue release returned an invalid assets list.")
+    return sorted(
+        (asset for asset in assets
+         if isinstance(asset, dict)
+         and str(asset.get("name", "")).lower().endswith(".mp4")
+         and asset.get("id") is not None
+         and is_mp4_url(asset.get("browser_download_url"))),
+        key=lambda asset: (asset.get("created_at", ""), asset.get("id", 0)),
+    )
+
+
+def run_queue_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
+    """Publish one pre-rendered, rights-cleared MP4 from the ready-queue release."""
+    _validate_instagram_token_at_start(c)
+    history = load_history(history_path)
+    track_instagram_token_age(history, c.ig_access_token)
+    save_history(history, history_path)
+
+    github_token = _get_github_token().strip()
+    if not github_token:
+        raise PipelineError("GITHUB_TOKEN is required to read and remove ready-queue assets.")
+    already_posted = _history_source_ids(history)
+    already_posted_asset_ids = {
+        str(row.get("queue_asset_id")) for row in history.get("posted", [])
+        if isinstance(row, dict) and row.get("queue_asset_id") is not None
+    }
+    assets = _ready_queue_assets(github_token)
+    asset = next(
+        (candidate for candidate in assets
+         if Path(str(candidate.get("name", ""))).stem not in already_posted
+         and str(candidate.get("id")) not in already_posted_asset_ids),
+        None,
+    )
+    if asset is None:
+        log.info("Queue empty: run colab_batch_generator.ipynb on Google Colab T4 GPU to replenish ready-queue.")
+        return "queue-empty"
+
+    source_id = Path(str(asset["name"])).stem
+    video_url = str(asset["browser_download_url"])
+    caption = clean_caption(str(asset.get("label") or "New reel ✨ #reels"))
+    container_id = create_ig_reel_container(c, video_url, caption)
+    wait_for_ig_container(c, container_id)
+    post_id = publish_ig_reel(c, container_id)
+
+    # Persist the published media ID before cleanup so a cleanup interruption
+    # cannot make the same queued Reel eligible for another publication.
+    history["posted"].append({
+        "source_id": source_id,
+        "source_reel_url": video_url,
+        "instagram_media_id": post_id,
+        "posted_at": datetime.now(timezone.utc).isoformat(),
+        "queue_asset_id": str(asset["id"]),
+    })
+    save_history(history, history_path)
+
+    # Publish success is authoritative; cleanup is best-effort and never rolls it back.
+    try:
+        _delete_release_asset(github_token, asset["id"])
+        log.info("Deleted ready-queue asset %s after publishing.", asset["id"])
+    except Exception as exc:
+        log.warning("Instagram publish succeeded, but ready-queue asset %s could not be deleted: %s",
+                    asset["id"], exc)
+    log.info("Published queued Reel %s from asset %s.", post_id, source_id)
+    return post_id
+
 def is_mp4_url(value: Any) -> bool:
     if not isinstance(value, str):
         return False
@@ -1425,6 +1507,8 @@ def main() -> int:
             selection_only()
         elif args.refresh_instagram_token:
             refresh_instagram_token_for_actions()
+        elif os.getenv("QUEUE_MODE", "false").strip().lower() in {"1", "true", "yes", "on"}:
+            run_queue_pipeline(Config.from_env(live=False))
         else:
             run_pipeline(Config.from_env(live=True))
         return 0

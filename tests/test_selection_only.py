@@ -199,7 +199,10 @@ class ApifyInputTests(unittest.TestCase):
         expected_line = "APIFY_REEL_USERNAMES: '" + ",".join(main.DEFAULT_REEL_USERNAMES) + "'"
         workflow = (repo / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
         env_example = (repo / ".env.example").read_text(encoding="utf-8")
-        self.assertEqual(workflow.count(expected_line), 2)
+        # Scheduled live runs consume the prepared Release queue; only the
+        # explicit selection-only diagnostic path needs the creator allowlist.
+        self.assertEqual(workflow.count(expected_line), 1)
+        self.assertIn('QUEUE_MODE: "true"', workflow)
         self.assertIn("APIFY_REEL_USERNAMES=" + ",".join(main.DEFAULT_REEL_USERNAMES), env_example)
         self.assertNotIn("APIFY_SEARCH_MODE", workflow + env_example)
         self.assertNotIn("APIFY_KEYWORDS", workflow + env_example)

@@ -24,6 +24,10 @@ on:
 permissions:
   contents: write
 
+env:
+  # Daily scheduled runs consume only the pre-rendered Release queue.
+  QUEUE_MODE: "true"
+
 concurrency:
   group: auto-instagram-reels
   cancel-in-progress: false
@@ -65,14 +69,12 @@ jobs:
       - name: Validate live-pipeline secrets before spending runner time
         if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only)
         env:
-          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
-          FACE_IMAGE_URL: ${{ secrets.FACE_IMAGE_URL }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
         run: |
           python - <<'PY'
           import os, sys
-          required = ("APIFY_TOKEN", "FACE_IMAGE_URL", "IG_USER_ID", "IG_ACCESS_TOKEN")
+          required = ("IG_USER_ID", "IG_ACCESS_TOKEN")
           missing = [name for name in required if not os.getenv(name, "").strip()]
           if missing:
               print("Missing GitHub Actions secrets: " + ", ".join(missing))
@@ -106,19 +108,19 @@ jobs:
         run: python main.py --selection-only
 
       - name: Install open-source CPU face-swap dependencies
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only)
+        if: env.QUEUE_MODE != 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only))
         run: |
           python -m pip install -r requirements-swap.txt
 
       - name: Restore face-swap model cache
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only)
+        if: env.QUEUE_MODE != 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only))
         uses: actions/cache@v4
         with:
           path: models
           key: insightface-models-v1
 
       - name: Start protected local swap server
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only)
+        if: env.QUEUE_MODE != 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only))
         shell: bash
         run: |
           key="$(python -c 'import secrets; print(secrets.token_urlsafe(36))')"
@@ -137,27 +139,19 @@ jobs:
           cat "$RUNNER_TEMP/reel-api.log"
           exit 1
 
-      - name: Run live pipeline (Apify, face-swap, and Instagram)
+      - name: Publish queued Reel to Instagram
         if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only)
         env:
-          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
-          APIFY_ACTOR_ID: ${{ vars.APIFY_ACTOR_ID || 'apify~instagram-scraper' }}
-          APIFY_REEL_USERNAMES: '_.ri.ti.ka._,only_nijuuu,__kashafk,nishh.versee,tarusheerai,gaurikakhuranaa,__vaishhnavi_,shagunvermaaa_'
-          FACE_IMAGE_URL: ${{ secrets.FACE_IMAGE_URL }}
+          QUEUE_MODE: "true"
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_APP_ID: ${{ secrets.IG_APP_ID }}
           IG_APP_SECRET: ${{ secrets.IG_APP_SECRET }}
           IG_GRAPH_API_VERSION: ${{ vars.IG_GRAPH_API_VERSION || 'v27.0' }}
-          # Comma/newline-separated HF tokens are parsed and round-robin rotated by main.py.
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          HF_OUTFIT_SPACE_ID: ${{ vars.HF_OUTFIT_SPACE_ID || 'yanze/PuLID-FLUX' }}
-          HF_MOTION_SPACE_ID: ${{ vars.HF_MOTION_SPACE_ID || 'Cesimbingol54/wan-animate-demo,UBandant/Wan_Animate_2_motion_transfer_V2V,ez1232/motion-transfer' }}
-          HF_FACE_SPACE_ID: ${{ vars.HF_FACE_SPACE_ID || 'matibangladeshmym/video-face-replace' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python main.py
 
       - name: Show local service logs on failure
-        if: failure()
+        if: failure() && env.QUEUE_MODE != 'true'
         shell: bash
         run: |
           for f in "$RUNNER_TEMP/reel-api.log" "$RUNNER_TEMP/localhostrun.log"; do
@@ -165,7 +159,7 @@ jobs:
           done
 
       - name: Stop services and remove generated video
-        if: always()
+        if: always() && env.QUEUE_MODE != 'true'
         shell: bash
         run: |
           for f in "$RUNNER_TEMP/reel-api.pid" "$RUNNER_TEMP/localhostrun.pid"; do
