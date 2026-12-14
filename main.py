@@ -507,8 +507,8 @@ def _create_or_get_release(token: str, tag_suffix: str = "") -> dict:
         raise PipelineError(f"Cannot create GitHub Release: {create_resp.status_code}")
     return create_resp.json()
 
-def _upload_asset_to_release(token: str, release_id: int, video_path: Path) -> str:
-    """Upload a video file as a GitHub Release asset and return the download URL."""
+def _upload_asset_to_release(token: str, release_id: int, video_path: Path) -> tuple[str, int | None]:
+    """Upload a temporary video asset and return its public URL and asset ID."""
     upload_url = f"https://uploads.github.com/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases/{release_id}/assets"
     headers = {
         "Authorization": f"token {token}",
@@ -527,7 +527,18 @@ def _upload_asset_to_release(token: str, release_id: int, video_path: Path) -> s
     if resp.status_code != 201:
         raise PipelineError(f"Cannot upload video asset (HTTP {resp.status_code}).")
     asset = resp.json()
-    return asset.get("browser_download_url", "")
+    return asset.get("browser_download_url", ""), asset.get("id")
+
+def _delete_release_asset(token: str, asset_id: int | str) -> None:
+    """Delete one temporary Release asset. Callers must treat failure as non-fatal."""
+    url = f"{GITHUB_API_BASE}/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases/assets/{asset_id}"
+    response = requests.delete(url, headers={
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }, timeout=HTTP_TIMEOUT)
+    if response.status_code != 204:
+        raise PipelineError(f"GitHub Release asset deletion returned HTTP {response.status_code}.")
 
 def is_mp4_url(value: Any) -> bool:
     if not isinstance(value, str):
@@ -983,7 +994,8 @@ def _local_worker_api_base(c: Config) -> str:
 
 
 def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
-              caption: str = "", identity_image_path: Path | None = None) -> str:
+              caption: str = "", identity_image_path: Path | None = None,
+              hf_token_index: int = 0, hf_token_index_callback: Any = None) -> str:
     """Run full-body generation, motion transfer, then face lock/fallback."""
     c = c or Config.from_env(live=True)
     validate_https(video_url, "source video URL")
@@ -1043,20 +1055,44 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
             hf_pipeline.copy_final_video(muxed, static_output)
             return static_output
 
-        try:
-            final_path, used_local_fallback = hf_pipeline.run_space_pipeline(
-                source_video,
-                identity_image,
-                outfit_space_id=(os.getenv("HF_OUTFIT_SPACE_ID") or hf_pipeline.DEFAULT_OUTFIT_SPACE_ID).strip(),
-                motion_space_id=(os.getenv("HF_MOTION_SPACE_ID") or hf_pipeline.DEFAULT_MOTION_SPACE_ID).strip(),
-                face_space_id=(os.getenv("HF_FACE_SPACE_ID") or hf_pipeline.DEFAULT_FACE_SPACE_ID).strip(),
-                token=os.getenv("HF_TOKEN", "").strip(),
-                local_cpu_fallback=local_cpu_fallback,
-                output_validator=validate_remote_face_output,
-                output_dir=work_dir,
-            )
-        except hf_pipeline.HFPipelineError as exc:
-            raise PipelineError(str(exc)) from exc
+        hf_tokens = hf_pipeline.parse_hf_tokens(os.getenv("HF_TOKEN", "")) or [""]
+        first_token_index = int(hf_token_index) % len(hf_tokens)
+        last_quota_error: hf_pipeline.HFSpaceQuotaError | None = None
+        for offset in range(len(hf_tokens)):
+            token_index = (first_token_index + offset) % len(hf_tokens)
+            token = hf_tokens[token_index]
+            try:
+                final_path, used_local_fallback = hf_pipeline.run_space_pipeline(
+                    source_video,
+                    identity_image,
+                    outfit_space_id=(os.getenv("HF_OUTFIT_SPACE_ID") or hf_pipeline.DEFAULT_OUTFIT_SPACE_ID).strip(),
+                    motion_space_id=(os.getenv("HF_MOTION_SPACE_ID") or hf_pipeline.DEFAULT_MOTION_SPACE_ID).strip(),
+                    face_space_id=(os.getenv("HF_FACE_SPACE_ID") or hf_pipeline.DEFAULT_FACE_SPACE_ID).strip(),
+                    token=token,
+                    local_cpu_fallback=local_cpu_fallback,
+                    output_validator=validate_remote_face_output,
+                    output_dir=work_dir,
+                )
+                if callable(hf_token_index_callback):
+                    hf_token_index_callback((token_index + 1) % len(hf_tokens))
+                break
+            except hf_pipeline.HFSpaceQuotaError as exc:
+                last_quota_error = exc
+                next_index = (token_index + 1) % len(hf_tokens)
+                if offset + 1 == len(hf_tokens):
+                    next_index = (first_token_index + 1) % len(hf_tokens)
+                if callable(hf_token_index_callback):
+                    hf_token_index_callback(next_index)
+                if offset + 1 < len(hf_tokens):
+                    log.warning("HF token %d/%d exhausted Space quota; retrying all stages with next token.",
+                                offset + 1, len(hf_tokens))
+                    continue
+                raise
+            except hf_pipeline.HFPipelineError as exc:
+                raise PipelineError(str(exc)) from exc
+        else:
+            if last_quota_error is not None:
+                raise last_quota_error
         if final_path.resolve() != static_output.resolve():
             hf_pipeline.copy_final_video(final_path, static_output)
         log.info("Three-stage Hugging Face pipeline finished; local CPU fallback=%s.", used_local_fallback)
@@ -1137,7 +1173,8 @@ def publish_ig_reel(c: Config, container_id: str) -> str:
 
 def load_history(path: Path = HISTORY_PATH) -> dict[str, Any]:
     if not path.exists():
-        return {"version": 1, "posted": [], "skipped": [], "creator_rotation_index": 0}
+        return {"version": 1, "posted": [], "skipped": [], "creator_rotation_index": 0,
+                "hf_token_index": 0}
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as e:
@@ -1149,7 +1186,40 @@ def load_history(path: Path = HISTORY_PATH) -> dict[str, Any]:
     data.setdefault("posted", [])
     data.setdefault("skipped", [])
     data.setdefault("creator_rotation_index", 0)
+    data.setdefault("hf_token_index", 0)
     return data
+
+def track_instagram_token_age(history: dict[str, Any], token: str,
+                              now: datetime | None = None) -> int:
+    """Track token age without storing the credential; return age in whole days."""
+    token = token.strip()
+    fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+    now = now or datetime.now(timezone.utc)
+    now = now.astimezone(timezone.utc)
+    if history.get("token_fingerprint") != fingerprint:
+        history["token_fingerprint"] = fingerprint
+        history["token_first_seen_at"] = now.isoformat()
+        return 0
+    try:
+        first_seen = datetime.fromisoformat(str(history["token_first_seen_at"]).replace("Z", "+00:00"))
+        if first_seen.tzinfo is None:
+            first_seen = first_seen.replace(tzinfo=timezone.utc)
+    except (KeyError, TypeError, ValueError):
+        history["token_first_seen_at"] = now.isoformat()
+        return 0
+    days = max(0, int((now - first_seen.astimezone(timezone.utc)).total_seconds() // 86400))
+    if days >= 50:
+        warning = (f"⚠️ REMINDER: Your IG_ACCESS_TOKEN is {days} days old and will expire "
+                   "around day 60. Please generate a fresh 60-day token soon.")
+        log.warning("%s", warning)
+        summary_path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
+        if summary_path:
+            try:
+                with open(summary_path, "a", encoding="utf-8") as summary:
+                    summary.write(warning + "\n")
+            except OSError as exc:
+                log.warning("Could not write token reminder to GitHub Actions summary: %s", exc)
+    return days
 
 def save_history(history: dict[str, Any], path: Path = HISTORY_PATH) -> None:
     path.write_text(json.dumps(history, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
@@ -1187,16 +1257,16 @@ def selection_only(c: Config | None = None, history_path: Path = HISTORY_PATH) -
              reel["id"], reel["duration"], domain)
     return {"id": reel["id"], "duration": reel["duration"], "domain": domain, "reachable": True}
 
-def _upload_video_to_github_release(token: str, video_path: Path) -> str:
-    """Upload a processed video to a GitHub Release and return the public download URL."""
+def _upload_video_to_github_release(token: str, video_path: Path) -> tuple[str, int | None]:
+    """Upload a processed video and return its public download URL and asset ID."""
     # Create/get a release for reel uploads
     release = _create_or_get_release(token)
     release_id = release["id"]
     # Upload the video file
-    browser_url = _upload_asset_to_release(token, release_id, video_path)
+    browser_url, asset_id = _upload_asset_to_release(token, release_id, video_path)
     if not browser_url:
         raise PipelineError("Failed to get video download URL from GitHub Release")
-    return browser_url
+    return browser_url, asset_id
 
 def _validate_instagram_token_at_start(c: Config) -> None:
     """Validate the configured Instagram account before any processing."""
@@ -1219,6 +1289,17 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     _validate_instagram_token_at_start(c)
 
     history = load_history(history_path)
+    track_instagram_token_age(history, c.ig_access_token)
+    save_history(history, history_path)
+    configured_hf_tokens = hf_pipeline.parse_hf_tokens(os.getenv("HF_TOKEN", ""))
+    token_count = max(1, len(configured_hf_tokens))
+    hf_token_index = int(history.get("hf_token_index", 0)) % token_count
+    history["hf_token_index"] = hf_token_index
+
+    def persist_hf_token_index(next_index: int) -> None:
+        history["hf_token_index"] = next_index % token_count
+        save_history(history, history_path)
+
     rotation_index = int(history.get("creator_rotation_index", 0)) % len(c.reel_usernames)
     history["creator_rotation_index"] = (rotation_index + 1) % len(c.reel_usernames)
     save_history(history, history_path)
@@ -1243,7 +1324,8 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
                      index, len(candidates), reel["id"], reel["duration"])
             try:
                 swapped_url = swap_face(
-                    reel["url"], c.face_image_url, c, caption, identity_image_path=identity_image
+                    reel["url"], c.face_image_url, c, caption, identity_image_path=identity_image,
+                    hf_token_index=hf_token_index, hf_token_index_callback=persist_hf_token_index,
                 )
             except (PipelineError, ValueError, RuntimeError, requests.RequestException) as exc:
                 if isinstance(exc, hf_pipeline.HFSpaceQuotaError):
@@ -1281,8 +1363,13 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     github_token = os.getenv("GITHUB_TOKEN", "")
     if not github_token:
         raise PipelineError("GITHUB_TOKEN environment variable not set")
+    release_asset_id: int | str | None = None
     try:
-        public_video_url = _upload_video_to_github_release(github_token, video_path)
+        upload_result = _upload_video_to_github_release(github_token, video_path)
+        if isinstance(upload_result, tuple):
+            public_video_url, release_asset_id = upload_result
+        else:  # retain compatibility with customized upload adapters
+            public_video_url = upload_result
         log.info("✅ Video uploaded to GitHub Release: %s", public_video_url)
     except PipelineError as e:
         log.error("❌ Failed to upload video to GitHub Release: %s", e)
@@ -1303,6 +1390,13 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     # Step 5: Publish the Instagram reel
     post_id = publish_ig_reel(c, container_id)
     log.info("Instagram publish successful.")
+    if release_asset_id is not None:
+        try:
+            _delete_release_asset(github_token, release_asset_id)
+            log.info("Deleted temporary GitHub Release video asset %s after Instagram publish.", release_asset_id)
+        except Exception as exc:
+            log.warning("Instagram publish succeeded, but temporary Release asset %s could not be deleted: %s",
+                        release_asset_id, exc)
 
     history["posted"].append({
         "source_id": reel["id"],

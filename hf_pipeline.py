@@ -73,6 +73,13 @@ def _transient_space_error(exc: Exception) -> bool:
     )
 
 
+def parse_hf_tokens(value: str | None) -> list[str]:
+    """Parse HF_TOKEN as a comma/newline separated token list, preserving order."""
+    if not value:
+        return []
+    return list(dict.fromkeys(token.strip() for token in re.split(r"[\r\n,]+", value) if token.strip()))
+
+
 def _safe_space_error(exc: Exception, token: str) -> str:
     message = " ".join(str(exc).split())
     if token:
@@ -344,6 +351,8 @@ def _run_space(space_id: str, stage: str, *, image_path: Path,
             )
         except Exception as exc:
             if _is_space_quota_error(exc):
+                # A quota failure at any stage must reach the caller so it can
+                # restart the pipeline with the next configured HF credential.
                 raise HFSpaceQuotaError(
                     f"Hugging Face {stage} Space {space_id} has insufficient ZeroGPU quota: "
                     f"{_safe_space_error(exc, token)}"
@@ -388,6 +397,8 @@ def run_space_pipeline(video_path: Path, face_path: Path, *,
                 motion_prompt="", client_factory=client_factory, file_handler=file_handler,
             )
         except Exception as exc:
+            if isinstance(exc, HFSpaceQuotaError):
+                raise
             log.warning("HF outfit stage unavailable; using the base identity image: %s", exc)
             outfit_path = face_path
     else:
@@ -423,6 +434,8 @@ def run_space_pipeline(video_path: Path, face_path: Path, *,
                 face_path_out = output_validator(face_path_out)
             return face_path_out, False
         except Exception as exc:
+            if isinstance(exc, HFSpaceQuotaError):
+                raise
             log.warning("HF face-lock stage failed in %s; falling back to local CPU InsightFace: %s",
                         face_space_id, exc)
     else:

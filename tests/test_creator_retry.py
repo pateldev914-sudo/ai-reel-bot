@@ -1,7 +1,9 @@
 import json
+import hashlib
 import os
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -63,15 +65,18 @@ class RetryAndCaptionTests(unittest.TestCase):
                     ValueError("Insufficient human face detection in reel; refusing to publish unswapped video."),
                     "https://swap.example.test/output.mp4",
                 ]) as swap,
-                patch.object(main, "_upload_video_to_github_release", return_value="https://cdn.example.test/final.mp4"),
+                patch.object(main, "_upload_video_to_github_release",
+                             return_value=("https://cdn.example.test/final.mp4", 1234)),
                 patch.object(main, "create_ig_reel_container", return_value="container-id") as create,
                 patch.object(main, "wait_for_ig_container"),
                 patch.object(main, "publish_ig_reel", return_value="published-id"),
+                patch.object(main, "_delete_release_asset") as delete_asset,
                 patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
             ):
                 result = main.run_pipeline(config(), history_path)
 
             self.assertEqual(result, "published-id")
+            delete_asset.assert_called_once_with("test-token", 1234)
             self.assertEqual(swap.call_count, 2)
             prepare_identity.assert_called_once()
             self.assertEqual(swap.call_args_list[0].kwargs["identity_image_path"], identity_path)
@@ -81,6 +86,74 @@ class RetryAndCaptionTests(unittest.TestCase):
             self.assertEqual(history["skipped"][0]["source_id"], "face-fail")
             self.assertEqual(history["skipped"][0]["status"], "skipped_no_face")
             self.assertEqual(history["posted"][0]["source_id"], "face-pass")
+
+    def test_release_asset_delete_failure_does_not_fail_successful_publish(self):
+        candidate = reel("delete-warning", 100, "A reel")
+        with tempfile.TemporaryDirectory() as temp:
+            history_path = Path(temp) / "history.json"
+            with (
+                patch.object(main, "_validate_instagram_token_at_start"),
+                patch.object(main, "fetch_trending_reels", return_value=[candidate]),
+                patch.object(main.reel_selection, "validate_public_mp4", return_value=True),
+                patch.object(main, "_prepare_identity_image", return_value=Path(temp) / "identity.png"),
+                patch.object(main, "swap_face", return_value=""),
+                patch.object(main, "_upload_video_to_github_release",
+                             return_value=("https://cdn.example.test/final.mp4", 77)),
+                patch.object(main, "create_ig_reel_container", return_value="container"),
+                patch.object(main, "wait_for_ig_container"),
+                patch.object(main, "publish_ig_reel", return_value="published"),
+                patch.object(main, "_delete_release_asset", side_effect=main.PipelineError("HTTP 403")),
+                patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            ):
+                self.assertEqual(main.run_pipeline(config(), history_path), "published")
+
+    def test_token_age_reminder_and_fingerprint_reset(self):
+        token = "token-one"
+        first_seen = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        history = {
+            "token_fingerprint": hashlib.sha256(token.encode()).hexdigest()[:16],
+            "token_first_seen_at": first_seen.isoformat(),
+        }
+        now = first_seen + timedelta(days=50)
+        with tempfile.TemporaryDirectory() as temp:
+            summary = Path(temp) / "summary.md"
+            with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
+                self.assertEqual(main.track_instagram_token_age(history, token, now), 50)
+            self.assertIn("Your IG_ACCESS_TOKEN is 50 days old", summary.read_text(encoding="utf-8"))
+
+        new_token = "token-two"
+        reset_at = now + timedelta(minutes=1)
+        self.assertEqual(main.track_instagram_token_age(history, new_token, reset_at), 0)
+        self.assertEqual(history["token_fingerprint"], hashlib.sha256(new_token.encode()).hexdigest()[:16])
+        self.assertEqual(history["token_first_seen_at"], reset_at.isoformat())
+
+    def test_hf_token_list_rotates_and_quota_retries_next_token(self):
+        self.assertEqual(main.hf_pipeline.parse_hf_tokens("hf_one, hf_two\nhf_three"),
+                         ["hf_one", "hf_two", "hf_three"])
+        quota = main.hf_pipeline.HFSpaceQuotaError("ZeroGPU quota exceeded")
+        observed = []
+        next_indices = []
+        with tempfile.TemporaryDirectory() as temp:
+            candidate = Path(temp) / "fixture.mp4"
+            identity = Path(temp) / "fixture.png"
+            candidate.write_bytes(b"video")
+            identity.write_bytes(b"image")
+            final_path = Path(temp) / "final.mp4"
+            final_path.write_bytes(b"final")
+            with patch.dict(os.environ, {"HF_TOKEN": "hf_one,\nhf_two"}), \
+                 patch.object(main, "_download_hf_input", return_value=candidate), \
+                 patch.object(main, "_local_worker_api_base", return_value="http://127.0.0.1:8000"), \
+                 patch.object(main.hf_pipeline, "run_space_pipeline", side_effect=[
+                     quota, (final_path, False)
+                 ]) as run_space, \
+                 patch.object(main.hf_pipeline, "copy_final_video", return_value=Path("static/output.mp4")):
+                c = config()
+                main.swap_face("https://media.example.test/source.mp4", "https://face.example.test/id.png",
+                               c, identity_image_path=identity, hf_token_index=1,
+                               hf_token_index_callback=next_indices.append)
+        observed.extend(call.kwargs["token"] for call in run_space.call_args_list)
+        self.assertEqual(observed, ["hf_two", "hf_one"])
+        self.assertEqual(next_indices, [0, 1])
 
     def test_transient_503_does_not_blacklist_reel(self):
         candidate = reel("temporary-503", 100, "A reel #style")

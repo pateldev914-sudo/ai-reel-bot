@@ -232,7 +232,7 @@ class HFStageTests(unittest.TestCase):
                     file_handler=lambda path: path,
                 )
 
-    def test_outfit_quota_falls_back_to_base_identity_but_continues(self):
+    def test_outfit_quota_propagates_for_token_failover(self):
         with tempfile.TemporaryDirectory() as temp:
             source, identity, _outfit, motion, face = self._make_files(temp)
             stages = {"motion-space": (MOTION_API, (str(motion),)),
@@ -244,13 +244,12 @@ class HFStageTests(unittest.TestCase):
                 api, output = stages[space_id]
                 return FakeClient(api, output, [])
 
-            final, fallback = hf_pipeline.run_space_pipeline(
-                source, identity, outfit_space_id="outfit-space", motion_space_id="motion-space",
-                face_space_id="face-space", local_cpu_fallback=lambda *_: self.fail("unexpected fallback"),
-                client_factory=factory, file_handler=lambda path: path, output_dir=Path(temp),
-            )
-            self.assertEqual(final, face)
-            self.assertFalse(fallback)
+            with self.assertRaises(hf_pipeline.HFSpaceQuotaError):
+                hf_pipeline.run_space_pipeline(
+                    source, identity, outfit_space_id="outfit-space", motion_space_id="motion-space",
+                    face_space_id="face-space", local_cpu_fallback=lambda *_: self.fail("unexpected fallback"),
+                    client_factory=factory, file_handler=lambda path: path, output_dir=Path(temp),
+                )
 
     def test_face_space_failure_uses_local_cpu_fallback_on_transferred_video(self):
         with tempfile.TemporaryDirectory() as temp:

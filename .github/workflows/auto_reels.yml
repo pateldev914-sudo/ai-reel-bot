@@ -148,6 +148,7 @@ jobs:
           IG_APP_ID: ${{ secrets.IG_APP_ID }}
           IG_APP_SECRET: ${{ secrets.IG_APP_SECRET }}
           IG_GRAPH_API_VERSION: ${{ vars.IG_GRAPH_API_VERSION || 'v27.0' }}
+          # Comma/newline-separated HF tokens are parsed and round-robin rotated by main.py.
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_OUTFIT_SPACE_ID: ${{ vars.HF_OUTFIT_SPACE_ID || 'yanze/PuLID-FLUX' }}
           HF_MOTION_SPACE_ID: ${{ vars.HF_MOTION_SPACE_ID || 'ez1232/motion-transfer' }}
