@@ -86,6 +86,47 @@ class FakeClient:
 
 
 class HFStageTests(unittest.TestCase):
+    def test_quota_safe_mode_skips_outfit_and_motion_and_face_replaces_source(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source, identity, _outfit, _motion, face = self._make_files(temp)
+            calls = []
+
+            def factory(space_id, **_kwargs):
+                calls.append(space_id)
+                return FakeClient(FACE_API, (str(face), "done"), [])
+
+            final, fallback = hf_pipeline.run_space_pipeline(
+                source, identity, outfit_space_id="heavy-outfit", motion_space_id="heavy-motion",
+                face_space_id="face-only", local_cpu_fallback=lambda *_: self.fail("unexpected CPU fallback"),
+                client_factory=factory, file_handler=lambda path: path, output_dir=Path(temp),
+                skip_heavy_stages=True,
+            )
+            self.assertEqual(calls, ["face-only"])
+            self.assertEqual(final, face)
+            self.assertFalse(fallback)
+
+    def test_quota_safe_mode_falls_back_to_local_cpu_when_face_space_has_quota_error(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source, identity, _outfit, _motion, face = self._make_files(temp)
+            fallback_calls = []
+
+            def factory(_space_id, **_kwargs):
+                raise hf_pipeline.HFSpaceQuotaError("face quota exhausted")
+
+            def local_fallback(video, _identity):
+                fallback_calls.append(video)
+                return face
+
+            final, fallback = hf_pipeline.run_space_pipeline(
+                source, identity, outfit_space_id="heavy-outfit", motion_space_id="heavy-motion",
+                face_space_id="face-only", local_cpu_fallback=local_fallback,
+                client_factory=factory, file_handler=lambda path: path, output_dir=Path(temp),
+                skip_heavy_stages=True,
+            )
+            self.assertEqual(fallback_calls, [source])
+            self.assertEqual(final, face)
+            self.assertTrue(fallback)
+
     def test_verified_defaults_stay_within_free_gpu_reservation_budget(self):
         self.assertEqual(hf_pipeline.DEFAULT_MOTION_SPACE_IDS, (
             "Cesimbingol54/wan-animate-demo",

@@ -383,7 +383,8 @@ def run_space_pipeline(video_path: Path, face_path: Path, *,
                        output_validator: Callable[[Path], Path] | None = None,
                        client_factory: Callable[..., Any] | None = None,
                        file_handler: Callable[[str], Any] | None = None,
-                       output_dir: Path | None = None) -> tuple[Path, bool]:
+                       output_dir: Path | None = None,
+                       skip_heavy_stages: bool = False) -> tuple[Path, bool]:
     """Run outfit -> full-body motion -> face lock; fail closed if motion fails.
 
     Returns (final video path, local fallback used). A failed motion stage never
@@ -395,7 +396,13 @@ def run_space_pipeline(video_path: Path, face_path: Path, *,
     import random
     outfit_prompt = random.choice(prompts)
     outfit_path = face_path
-    if outfit_space_id:
+    if skip_heavy_stages:
+        # The free runner's ZeroGPU allowance cannot reliably cover the default
+        # outfit + full-body motion reservations. Apply face replacement directly
+        # to the source and retain the mandatory local quality-gated fallback.
+        log.info("Skipping outfit and motion Spaces in quota-safe automatic mode; using face replacement only.")
+        motion_path = video_path
+    elif outfit_space_id:
         try:
             outfit_path = _run_space(
                 outfit_space_id, "outfit", image_path=face_path, video_path=None,
@@ -412,42 +419,45 @@ def run_space_pipeline(video_path: Path, face_path: Path, *,
 
     positive_motion = "Full-body photorealistic adult woman matching the reference character identity, wearing a fresh stylish outfit in a new clean background. Replace the driving performer's clothing, body appearance, and background; preserve the reference character identity."
     pose_prompt = "Recreate the driving video's dance poses, body motion, timing, and framing smoothly for the reference character."
-    if not motion_space_id:
+    if skip_heavy_stages:
+        motion_path = video_path
+    elif not motion_space_id:
         raise HFPipelineError("HF motion Space ID is required; refusing to publish the source creator's body/background.")
-    motion_spaces = list(dict.fromkeys(
-        space_id.strip() for space_id in re.split(r"[\r\n,]+", motion_space_id or "")
-        if space_id.strip()
-    ))
-    if not motion_spaces:
-        raise HFPipelineError("HF motion Space ID is required; refusing to publish the source creator's body/background.")
-    motion_path: Path | None = None
-    motion_failures: list[str] = []
-    for index, candidate_space in enumerate(motion_spaces, start=1):
-        try:
-            motion_path = _run_space(
-                candidate_space, "motion", image_path=outfit_path, video_path=video_path,
-                output_dir=output_dir, token=token, positive_prompt=positive_motion,
-                motion_prompt=pose_prompt, client_factory=client_factory, file_handler=file_handler,
+    if not skip_heavy_stages:
+        motion_spaces = list(dict.fromkeys(
+            space_id.strip() for space_id in re.split(r"[\r\n,]+", motion_space_id or "")
+            if space_id.strip()
+        ))
+        if not motion_spaces:
+            raise HFPipelineError("HF motion Space ID is required; refusing to publish the source creator's body/background.")
+        motion_path = None
+        motion_failures: list[str] = []
+        for index, candidate_space in enumerate(motion_spaces, start=1):
+            try:
+                motion_path = _run_space(
+                    candidate_space, "motion", image_path=outfit_path, video_path=video_path,
+                    output_dir=output_dir, token=token, positive_prompt=positive_motion,
+                    motion_prompt=pose_prompt, client_factory=client_factory, file_handler=file_handler,
+                )
+                log.info("HF motion transfer succeeded using Space %s (%d/%d).",
+                         candidate_space, index, len(motion_spaces))
+                break
+            except HFSpaceQuotaError:
+                # Quota is charged to the identity token, not the Space; rotate tokens
+                # in main.py rather than repeating this list with the same credential.
+                raise
+            except Exception as exc:
+                message = _safe_space_error(exc, token)
+                motion_failures.append(f"{candidate_space}: {message}")
+                if index < len(motion_spaces):
+                    log.warning("HF motion Space %s failed; trying fallback %s/%s: %s",
+                                candidate_space, index + 1, len(motion_spaces), message)
+        if motion_path is None:
+            summary = " | ".join(motion_failures)
+            raise HFPipelineError(
+                "All configured full-body motion Spaces failed; refusing to publish any unswapped/source-body video. "
+                + summary
             )
-            log.info("HF motion transfer succeeded using Space %s (%d/%d).",
-                     candidate_space, index, len(motion_spaces))
-            break
-        except HFSpaceQuotaError:
-            # Quota is charged to the identity token, not the Space; rotate tokens
-            # in main.py rather than repeating this list with the same credential.
-            raise
-        except Exception as exc:
-            message = _safe_space_error(exc, token)
-            motion_failures.append(f"{candidate_space}: {message}")
-            if index < len(motion_spaces):
-                log.warning("HF motion Space %s failed; trying fallback %s/%s: %s",
-                            candidate_space, index + 1, len(motion_spaces), message)
-    if motion_path is None:
-        summary = " | ".join(motion_failures)
-        raise HFPipelineError(
-            "All configured full-body motion Spaces failed; refusing to publish any unswapped/source-body video. "
-            + summary
-        )
 
     if face_space_id:
         try:
@@ -460,7 +470,7 @@ def run_space_pipeline(video_path: Path, face_path: Path, *,
                 face_path_out = output_validator(face_path_out)
             return face_path_out, False
         except Exception as exc:
-            if isinstance(exc, HFSpaceQuotaError):
+            if isinstance(exc, HFSpaceQuotaError) and not skip_heavy_stages:
                 raise
             log.warning("HF face-lock stage failed in %s; falling back to local CPU InsightFace: %s",
                         face_space_id, exc)

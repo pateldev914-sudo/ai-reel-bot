@@ -111,19 +111,43 @@ class QueueModeTests(unittest.TestCase):
             self.assertEqual(history["published_count"], 5)
             self.assertEqual(history["posted"][-1]["content_mode"], "brand_collab")
 
-    def test_empty_queue_exits_cleanly_without_instagram_calls(self):
+    def test_empty_queue_falls_back_to_live_generation_pipeline(self):
         with tempfile.TemporaryDirectory() as temp:
             with (
                 patch.object(main, "_validate_instagram_token_at_start"),
                 patch.object(main, "_ready_queue_assets", return_value=[]),
-                patch.object(main, "create_ig_reel_container") as create,
+                patch.object(main.Config, "from_env", return_value=queue_config()) as from_env,
+                patch.object(main, "run_pipeline", return_value="published-id") as run_pipeline,
                 patch.dict(os.environ, {"GITHUB_TOKEN": "gh-test"}),
                 self.assertLogs(main.log, level="INFO") as captured,
             ):
                 result = main.run_queue_pipeline(queue_config(), Path(temp) / "history.json")
-        self.assertEqual(result, "queue-empty")
-        create.assert_not_called()
-        self.assertTrue(any("Queue empty: run colab_batch_generator.ipynb" in line for line in captured.output))
+        self.assertEqual(result, "published-id")
+        from_env.assert_called_once_with(live=True)
+        run_pipeline.assert_called_once_with(queue_config(), Path(temp) / "history.json")
+        self.assertTrue(any("falling back to automatic Reel discovery" in line for line in captured.output))
+
+    def test_queued_asset_takes_precedence_over_automatic_generation(self):
+        asset = {
+            "id": 42, "name": "owned.mp4",
+            "browser_download_url": "https://github.com/download/owned.mp4", "label": "Owned clip",
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            with (
+                patch.object(main, "_validate_instagram_token_at_start"),
+                patch.object(main, "_ready_queue_assets", return_value=[asset]),
+                patch.object(main.Config, "from_env") as from_env,
+                patch.object(main, "run_pipeline") as run_pipeline,
+                patch.object(main, "create_ig_reel_container", return_value="container"),
+                patch.object(main, "wait_for_ig_container"),
+                patch.object(main, "publish_ig_reel", return_value="ig-id"),
+                patch.object(main, "_delete_release_asset"),
+                patch.dict(os.environ, {"GITHUB_TOKEN": "gh-test"}),
+            ):
+                result = main.run_queue_pipeline(queue_config(), Path(temp) / "history.json")
+        self.assertEqual(result, "ig-id")
+        from_env.assert_not_called()
+        run_pipeline.assert_not_called()
 
     def test_colab_notebook_is_valid_nbformat_json(self):
         notebook = json.loads((main.BASE_DIR / "colab_batch_generator.ipynb").read_text(encoding="utf-8"))

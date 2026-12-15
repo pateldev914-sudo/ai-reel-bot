@@ -608,8 +608,11 @@ def run_queue_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     assets = _ready_queue_assets(github_token)
     asset = _select_ready_queue_asset(assets, history)
     if asset is None:
-        log.info("Queue empty: run colab_batch_generator.ipynb on Google Colab T4 GPU to replenish ready-queue.")
-        return "queue-empty"
+        log.info("Queue empty: falling back to automatic Reel discovery, face replacement, and publishing.")
+        # Queue assets always take precedence. When none are available, require the
+        # complete live configuration before discovering or processing source Reels.
+        live_config = Config.from_env(live=True)
+        return run_pipeline(live_config, history_path)
 
     source_id = Path(str(asset["name"])).stem
     if source_id.casefold().startswith("collab_"):
@@ -1212,6 +1215,8 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
                     local_cpu_fallback=local_cpu_fallback,
                     output_validator=validate_remote_face_output,
                     output_dir=work_dir,
+                    skip_heavy_stages=os.getenv("HF_SKIP_HEAVY_STAGES", "false").strip().lower()
+                    in {"1", "true", "yes", "on"},
                 )
                 if callable(hf_token_index_callback):
                     hf_token_index_callback((token_index + 1) % len(hf_tokens))
