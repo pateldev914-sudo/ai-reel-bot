@@ -17,6 +17,43 @@ def queue_config():
 
 
 class QueueModeTests(unittest.TestCase):
+    def test_eighth_to_second_ratio_uses_posts_five_and_ten_for_collabs(self):
+        slots = [main.is_collab_post(post_number - 1) for post_number in range(1, 11)]
+        self.assertEqual(slots, [False, False, False, False, True, False, False, False, False, True])
+
+    def test_queue_selector_prioritizes_collab_assets_only_on_collab_slots(self):
+        assets = [
+            {"id": 1, "name": "viral-one.mp4"},
+            {"id": 2, "name": "collab_brand.mp4"},
+        ]
+        self.assertEqual(main._select_ready_queue_asset(assets, {"posted": [], "published_count": 4}), assets[1])
+        self.assertEqual(main._select_ready_queue_asset(assets, {"posted": [], "published_count": 0}), assets[0])
+        self.assertEqual(main._select_ready_queue_asset([assets[0]], {"posted": [], "published_count": 4}), assets[0])
+
+    def test_seo_caption_has_hook_keywords_collab_cta_and_seven_hashtags(self):
+        caption = main.build_seo_caption(True, "@brand festive saree styling", 5)
+        lines = caption.splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertTrue(lines[0].startswith(("Save", "Send", "Share")))
+        self.assertIn("Indian ethnic wear", lines[1])
+        self.assertIn("brand collaborations", lines[2])
+        self.assertNotIn("@", caption)
+        hashtags = [word for word in lines[3].split() if word.startswith("#")]
+        self.assertGreaterEqual(len(hashtags), 6)
+        self.assertLessEqual(len(hashtags), 8)
+        viral = main.build_seo_caption(False, "", 1)
+        self.assertNotIn("brand collaborations", viral)
+
+    def test_reel_container_requests_feed_sharing_and_thumbnail_offset(self):
+        response = type("Response", (), {"status_code": 200, "json": lambda self: {"id": "container-1"}})()
+        with patch.dict(os.environ, {"IG_TOKEN_MODE": "facebook"}), patch.object(main.requests, "post", return_value=response) as post:
+            result = main.create_ig_reel_container(
+                queue_config(), "https://cdn.example.test/video.mp4", "caption"
+            )
+        self.assertEqual(result, "container-1")
+        self.assertEqual(post.call_args.kwargs["data"]["share_to_feed"], "true")
+        self.assertEqual(post.call_args.kwargs["data"]["thumb_offset"], "1500")
+
     def test_ready_queue_assets_filters_mp4_and_sorts_oldest_first(self):
         response = type("Response", (), {
             "status_code": 200,
@@ -34,15 +71,24 @@ class QueueModeTests(unittest.TestCase):
     def test_queue_publish_records_history_and_deletes_asset(self):
         asset = {
             "id": 42,
-            "name": "source-123.mp4",
-            "browser_download_url": "https://github.com/download/source-123.mp4",
+            "name": "collab_source-123.mp4",
+            "browser_download_url": "https://github.com/download/collab_source-123.mp4",
             "label": "An owned reel #reels",
         }
         with tempfile.TemporaryDirectory() as temp:
             history_path = Path(temp) / "history.json"
+            history_path.write_text(json.dumps({
+                "version": 1,
+                "posted": [{"source_id": f"prior-{index}"} for index in range(1, 5)],
+                "skipped": [],
+                "published_count": 4,
+            }), encoding="utf-8")
             with (
                 patch.object(main, "_validate_instagram_token_at_start"),
-                patch.object(main, "_ready_queue_assets", return_value=[asset]),
+                patch.object(main, "_ready_queue_assets", return_value=[
+                    {"id": 41, "name": "viral-next.mp4", "browser_download_url": "https://github.com/download/viral-next.mp4"},
+                    asset,
+                ]),
                 patch.object(main, "create_ig_reel_container", return_value="container") as create,
                 patch.object(main, "wait_for_ig_container") as wait,
                 patch.object(main, "publish_ig_reel", return_value="ig-media-id") as publish,
@@ -51,14 +97,18 @@ class QueueModeTests(unittest.TestCase):
             ):
                 self.assertEqual(main.run_queue_pipeline(queue_config(), history_path), "ig-media-id")
 
-            create.assert_called_once_with(queue_config(), asset["browser_download_url"], "An owned reel #reels")
+            create.assert_called_once()
+            self.assertEqual(create.call_args.args[1], asset["browser_download_url"])
+            self.assertIn("brand collaborations", create.call_args.args[2])
             wait.assert_called_once_with(queue_config(), "container")
             publish.assert_called_once_with(queue_config(), "container")
             delete.assert_called_once_with("gh-test", 42)
             history = json.loads(history_path.read_text(encoding="utf-8"))
-            self.assertEqual(history["posted"][0]["source_id"], "source-123")
-            self.assertEqual(history["posted"][0]["instagram_media_id"], "ig-media-id")
-            self.assertEqual(history["posted"][0]["queue_asset_id"], "42")
+            self.assertEqual(history["posted"][-1]["source_id"], "source-123")
+            self.assertEqual(history["posted"][-1]["instagram_media_id"], "ig-media-id")
+            self.assertEqual(history["posted"][-1]["queue_asset_id"], "42")
+            self.assertEqual(history["published_count"], 5)
+            self.assertEqual(history["posted"][-1]["content_mode"], "brand_collab")
 
     def test_empty_queue_exits_cleanly_without_instagram_calls(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -83,6 +133,9 @@ class QueueModeTests(unittest.TestCase):
         text = "\n".join("".join(cell["source"]) for cell in notebook["cells"])
         self.assertIn("GITHUB_TOKEN = getpass(", text)
         self.assertIn("ready-queue", text)
+        self.assertIn("collab_", text)
+        self.assertIn('"0 3 * * *"', (main.BASE_DIR / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8"))
+        self.assertIn('"0 15 * * *"', (main.BASE_DIR / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

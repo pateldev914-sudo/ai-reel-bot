@@ -568,6 +568,33 @@ def _ready_queue_assets(token: str) -> list[dict[str, Any]]:
     )
 
 
+def _select_ready_queue_asset(assets: list[dict[str, Any]], history: dict[str, Any]) -> dict[str, Any] | None:
+    """Deduplicate queued items and prefer the filename class for the next ratio slot."""
+    def source_id(asset: dict[str, Any]) -> str:
+        stem = Path(str(asset.get("name", ""))).stem
+        return stem[len("collab_"):] if stem.casefold().startswith("collab_") else stem
+
+    already_posted = _history_source_ids(history)
+    already_posted_asset_ids = {
+        str(row.get("queue_asset_id")) for row in history.get("posted", [])
+        if isinstance(row, dict) and row.get("queue_asset_id") is not None
+    }
+    eligible = [
+        candidate for candidate in assets
+        if source_id(candidate) not in already_posted
+        and str(candidate.get("id")) not in already_posted_asset_ids
+    ]
+    if not eligible:
+        return None
+    prior_count = int(history.get("published_count", len(history.get("posted", []))))
+    want_collab = is_collab_post(prior_count)
+    preferred = [
+        candidate for candidate in eligible
+        if str(candidate.get("name", "")).casefold().startswith("collab_") == want_collab
+    ]
+    return preferred[0] if preferred else eligible[0]
+
+
 def run_queue_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     """Publish one pre-rendered, rights-cleared MP4 from the ready-queue release."""
     _validate_instagram_token_at_start(c)
@@ -578,25 +605,21 @@ def run_queue_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     github_token = _get_github_token().strip()
     if not github_token:
         raise PipelineError("GITHUB_TOKEN is required to read and remove ready-queue assets.")
-    already_posted = _history_source_ids(history)
-    already_posted_asset_ids = {
-        str(row.get("queue_asset_id")) for row in history.get("posted", [])
-        if isinstance(row, dict) and row.get("queue_asset_id") is not None
-    }
     assets = _ready_queue_assets(github_token)
-    asset = next(
-        (candidate for candidate in assets
-         if Path(str(candidate.get("name", ""))).stem not in already_posted
-         and str(candidate.get("id")) not in already_posted_asset_ids),
-        None,
-    )
+    asset = _select_ready_queue_asset(assets, history)
     if asset is None:
         log.info("Queue empty: run colab_batch_generator.ipynb on Google Colab T4 GPU to replenish ready-queue.")
         return "queue-empty"
 
     source_id = Path(str(asset["name"])).stem
+    if source_id.casefold().startswith("collab_"):
+        source_id = source_id[len("collab_"):]
     video_url = str(asset["browser_download_url"])
-    caption = clean_caption(str(asset.get("label") or "New reel ✨ #reels"))
+    next_number = int(history.get("published_count", len(history.get("posted", [])))) + 1
+    collab_slot = is_collab_post(next_number - 1)
+    caption = build_seo_caption(
+        is_collab=collab_slot, seed=str(asset.get("label") or ""), post_number=next_number
+    )
     container_id = create_ig_reel_container(c, video_url, caption)
     wait_for_ig_container(c, container_id)
     post_id = publish_ig_reel(c, container_id)
@@ -609,7 +632,9 @@ def run_queue_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
         "instagram_media_id": post_id,
         "posted_at": datetime.now(timezone.utc).isoformat(),
         "queue_asset_id": str(asset["id"]),
+        "content_mode": "brand_collab" if collab_slot else "viral_aesthetic",
     })
+    history["published_count"] = next_number
     save_history(history, history_path)
 
     # Publish success is authoritative; cleanup is best-effort and never rolls it back.
@@ -876,6 +901,37 @@ def clean_caption(caption: str, fallback: str = "New reel ✨ #reels") -> str:
     cleaned = re.sub(r"\s+([,;:!?])", r"\1", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" \t\r\n,;|-")
     return cleaned or fallback
+
+
+def is_collab_post(published_count: int) -> bool:
+    """Whether the next (1-indexed) post is slot 5 or 10 in its 10-post cycle."""
+    next_number = max(0, int(published_count)) + 1
+    return next_number % 10 in {0, 5}
+
+
+def build_seo_caption(is_collab: bool = False, seed: str = "", post_number: int = 1) -> str:
+    """Create a concise, mention-free fashion discovery caption for a queued Reel."""
+    hooks = (
+        "Save this outfit inspo for your next outing ✨",
+        "Send this to your bestie who needs this look 👗",
+        "Save this look for your next style moodboard ✨",
+        "Share this outfit idea with someone who loves fashion 💌",
+    )
+    hook = hooks[(max(1, int(post_number)) - 1) % len(hooks)]
+    seed_text = clean_caption(seed, fallback="")
+    seed_lower = seed_text.casefold()
+    if any(term in seed_lower for term in ("saree", "sari", "ethnic", "festive")):
+        keywords = "Indian ethnic wear, festive saree styling, and elegant outfit ideas."
+    elif any(term in seed_lower for term in ("streetwear", "sneaker", "casual")):
+        keywords = "Modern streetwear outfit ideas, everyday styling, and aesthetic fashion."
+    else:
+        keywords = "Indian fashion styling, modern outfit ideas, and aesthetic Reel inspiration."
+
+    lines = [hook, keywords]
+    if is_collab:
+        lines.append("Open for fashion, beauty & lifestyle brand collaborations — DM or email in bio 📩")
+    lines.append("#fashion #style #ootd #indianfashion #ootdindia #aestheticreels #outfitideas")
+    return "\n".join(lines)
 
 def _history_source_ids(history: dict[str, Any]) -> set[str]:
     seen: set[str] = set()
@@ -1193,7 +1249,8 @@ def create_ig_reel_container(c: Config, output_url: str, caption: str) -> str:
         raise PipelineError("Instagram video_url must be a public HTTPS .mp4 URL.")
     r = requests.post(graph_url(c, f"{c.ig_user_id}/media"),
         data={"media_type": "REELS", "video_url": output_url,
-              "caption": caption, "access_token": c.ig_access_token},
+              "caption": caption, "share_to_feed": "true", "thumb_offset": "1500",
+              "access_token": c.ig_access_token},
         timeout=HTTP_TIMEOUT)
     if r.status_code >= 400:
         detail = response_detail(r).replace(c.ig_access_token, "<redacted>")
@@ -1269,6 +1326,7 @@ def load_history(path: Path = HISTORY_PATH) -> dict[str, Any]:
     data.setdefault("skipped", [])
     data.setdefault("creator_rotation_index", 0)
     data.setdefault("hf_token_index", 0)
+    data.setdefault("published_count", len(data.get("posted", [])))
     return data
 
 def track_instagram_token_age(history: dict[str, Any], token: str,
@@ -1438,6 +1496,11 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
             ) from quota_error
         raise PipelineError(f"All {len(candidates)} eligible Reel candidates failed face-swap; nothing was published.")
     reel = selected
+    next_number = int(history.get("published_count", len(history.get("posted", [])))) + 1
+    collab_slot = is_collab_post(next_number - 1)
+    caption = build_seo_caption(
+        is_collab=collab_slot, seed=caption, post_number=next_number
+    )
     log.info("Face-swap passed. Output file: static/output.mp4")
 
     # Step 2: Upload processed video to GitHub Release (removes tunnel dependency)
@@ -1485,7 +1548,9 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
         "source_reel_url": reel["raw"].get("url") or reel["raw"].get("permalink") or "",
         "instagram_media_id": post_id,
         "posted_at": datetime.now(timezone.utc).isoformat(),
+        "content_mode": "brand_collab" if collab_slot else "viral_aesthetic",
     })
+    history["published_count"] = next_number
     save_history(history, history_path)
     log.info("Published Reel %s; duplicate history updated.", post_id)
     return post_id

@@ -81,7 +81,10 @@ class RetryAndCaptionTests(unittest.TestCase):
             prepare_identity.assert_called_once()
             self.assertEqual(swap.call_args_list[0].kwargs["identity_image_path"], identity_path)
             self.assertEqual(swap.call_args_list[1].kwargs["identity_image_path"], identity_path)
-            self.assertEqual(create.call_args.args[2], "Follow for more #reels")
+            self.assertEqual(
+                create.call_args.args[2],
+                main.build_seo_caption(False, "Follow @another.creator for more #reels", 1),
+            )
             history = json.loads(history_path.read_text(encoding="utf-8"))
             self.assertEqual(history["skipped"][0]["source_id"], "face-fail")
             self.assertEqual(history["skipped"][0]["status"], "skipped_no_face")
