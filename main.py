@@ -929,7 +929,9 @@ def build_seo_caption(is_collab: bool = False, seed: str = "", post_number: int 
 
     lines = [hook, keywords]
     if is_collab:
-        lines.append("Open for fashion, beauty & lifestyle brand collaborations — DM or email in bio 📩")
+        lines.append(
+            "AI-generated styling showcase; product details are illustrative, not a personal review or sponsorship claim."
+        )
     lines.append("#fashion #style #ootd #indianfashion #ootdindia #aestheticreels #outfitideas")
     return "\n".join(lines)
 

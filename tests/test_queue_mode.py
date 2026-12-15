@@ -30,19 +30,20 @@ class QueueModeTests(unittest.TestCase):
         self.assertEqual(main._select_ready_queue_asset(assets, {"posted": [], "published_count": 0}), assets[0])
         self.assertEqual(main._select_ready_queue_asset([assets[0]], {"posted": [], "published_count": 4}), assets[0])
 
-    def test_seo_caption_has_hook_keywords_collab_cta_and_seven_hashtags(self):
+    def test_seo_caption_has_hook_keywords_transparent_collab_disclosure_and_seven_hashtags(self):
         caption = main.build_seo_caption(True, "@brand festive saree styling", 5)
         lines = caption.splitlines()
         self.assertEqual(len(lines), 4)
         self.assertTrue(lines[0].startswith(("Save", "Send", "Share")))
         self.assertIn("Indian ethnic wear", lines[1])
-        self.assertIn("brand collaborations", lines[2])
+        self.assertIn("AI-generated styling showcase", lines[2])
+        self.assertIn("not a personal review or sponsorship claim", lines[2])
         self.assertNotIn("@", caption)
         hashtags = [word for word in lines[3].split() if word.startswith("#")]
         self.assertGreaterEqual(len(hashtags), 6)
         self.assertLessEqual(len(hashtags), 8)
         viral = main.build_seo_caption(False, "", 1)
-        self.assertNotIn("brand collaborations", viral)
+        self.assertNotIn("AI-generated styling showcase", viral)
 
     def test_reel_container_requests_feed_sharing_and_thumbnail_offset(self):
         response = type("Response", (), {"status_code": 200, "json": lambda self: {"id": "container-1"}})()
@@ -99,7 +100,7 @@ class QueueModeTests(unittest.TestCase):
 
             create.assert_called_once()
             self.assertEqual(create.call_args.args[1], asset["browser_download_url"])
-            self.assertIn("brand collaborations", create.call_args.args[2])
+            self.assertIn("AI-generated styling showcase", create.call_args.args[2])
             wait.assert_called_once_with(queue_config(), "container")
             publish.assert_called_once_with(queue_config(), "container")
             delete.assert_called_once_with("gh-test", 42)
@@ -134,6 +135,8 @@ class QueueModeTests(unittest.TestCase):
         self.assertIn("GITHUB_TOKEN = getpass(", text)
         self.assertIn("ready-queue", text)
         self.assertIn("collab_", text)
+        self.assertIn("own or have permission to publish", text)
+        self.assertIn("AI-generated", text)
         self.assertIn('"0 3 * * *"', (main.BASE_DIR / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8"))
         self.assertIn('"0 15 * * *"', (main.BASE_DIR / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8"))
 
