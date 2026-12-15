@@ -26,6 +26,14 @@
       "posted_at": "2026-12-15T16:36:45.165404+00:00",
       "queue_asset_id": "886048970",
       "content_mode": "viral_aesthetic"
+    },
+    {
+      "source_id": "reel-test-04",
+      "source_reel_url": "https://github.com/pateldev914-sudo/ai-reel-bot/releases/download/ready-queue/collab_reel-test-04.mp4",
+      "instagram_media_id": "17919465150488141",
+      "posted_at": "2026-12-15T18:57:34.451317+00:00",
+      "queue_asset_id": "886054253",
+      "content_mode": "brand_collab"
     }
   ],
   "skipped": [],
@@ -33,5 +41,5 @@
   "hf_token_index": 0,
   "token_fingerprint": "15cfc4cf967ed1ba",
   "token_first_seen_at": "2026-12-14T17:49:44.491252+00:00",
-  "published_count": 4
+  "published_count": 5
 }
