@@ -18,6 +18,14 @@
       "source_reel_url": "https://www.instagram.com/p/DgszCkFh-O6/",
       "instagram_media_id": "18113122103259812",
       "posted_at": "2026-12-11T20:47:28.854287+00:00"
+    },
+    {
+      "source_id": "reel-test-01",
+      "source_reel_url": "https://github.com/pateldev914-sudo/ai-reel-bot/releases/download/ready-queue/reel-test-01.mp4",
+      "instagram_media_id": "17888712405515054",
+      "posted_at": "2026-12-15T16:36:45.165404+00:00",
+      "queue_asset_id": "886048970",
+      "content_mode": "viral_aesthetic"
     }
   ],
   "skipped": [],
@@ -25,5 +33,5 @@
   "hf_token_index": 0,
   "token_fingerprint": "15cfc4cf967ed1ba",
   "token_first_seen_at": "2026-12-14T17:49:44.491252+00:00",
-  "published_count": 3
+  "published_count": 4
 }
