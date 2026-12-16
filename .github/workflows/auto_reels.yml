@@ -150,7 +150,7 @@ jobs:
           APIFY_REEL_USERNAMES: '_.ri.ti.ka._,only_nijuuu,__kashafk,nishh.versee,tarusheerai,gaurikakhuranaa,__vaishhnavi_,shagunvermaaa_'
           FACE_IMAGE_URL: ${{ secrets.FACE_IMAGE_URL }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          HF_FACE_SPACE_ID: ${{ vars.HF_FACE_SPACE_ID || 'matibangladeshmym/video-face-replace' }}
+          HF_FACE_SPACE_ID: ${{ vars.HF_FACE_SPACE_ID || '' }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_APP_ID: ${{ secrets.IG_APP_ID }}
           IG_APP_SECRET: ${{ secrets.IG_APP_SECRET }}

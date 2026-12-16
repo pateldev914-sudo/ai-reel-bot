@@ -127,6 +127,26 @@ class HFStageTests(unittest.TestCase):
             self.assertEqual(final, face)
             self.assertTrue(fallback)
 
+    def test_quota_safe_mode_uses_local_worker_directly_when_face_space_unset(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source, identity, _outfit, _motion, face = self._make_files(temp)
+            fallback_calls = []
+
+            def local_fallback(video, image):
+                fallback_calls.append((video, image))
+                return face
+
+            final, fallback = hf_pipeline.run_space_pipeline(
+                source, identity, outfit_space_id="", motion_space_id="", face_space_id="",
+                local_cpu_fallback=local_fallback,
+                client_factory=lambda *_args, **_kwargs: self.fail("remote HF Space must not be used"),
+                output_dir=Path(temp), skip_heavy_stages=True,
+            )
+
+            self.assertEqual(fallback_calls, [(source, identity)])
+            self.assertEqual(final, face)
+            self.assertTrue(fallback)
+
     def test_verified_defaults_stay_within_free_gpu_reservation_budget(self):
         self.assertEqual(hf_pipeline.DEFAULT_MOTION_SPACE_IDS, (
             "Cesimbingol54/wan-animate-demo",

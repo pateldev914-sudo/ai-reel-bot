@@ -17,7 +17,7 @@ DEFAULT_MOTION_SPACE_IDS = (
     "ez1232/motion-transfer",
 )
 DEFAULT_MOTION_SPACE_ID = ",".join(DEFAULT_MOTION_SPACE_IDS)
-DEFAULT_FACE_SPACE_ID = "matibangladeshmym/video-face-replace"
+DEFAULT_FACE_SPACE_ID = ""
 
 # Verified against the public Space source/API on 2026-12-12:
 # PuLID-FLUX uses bare @spaces.GPU (60s default), ez1232's Wan Animate 2
