@@ -19,7 +19,7 @@ SWAP_SHA = 'e4a3f08c753cb72d04e10aa0f7dbe3deebbf39567d4ead6dce08e98aa49e16af'
 BUFFALO_URL = 'https://github.com/deepinsight/insightface/releases/download/model-zoo/buffalo_l.zip'
 BUFFALO_SHA = '80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f'
 SWAPPER_FILE = MODELS / 'inswapper_128.onnx'
-MAX_VIDEO_BYTES, MAX_IMAGE_BYTES, MAX_SECONDS, MAX_LONG_EDGE = 400*1024**2, 30*1024**2, 90, 960
+MAX_VIDEO_BYTES, MAX_IMAGE_BYTES, MAX_SECONDS, MAX_LONG_EDGE = 400*1024**2, 30*1024**2, 90, 1920
 lock, face_app, swapper = threading.Lock(), None, None
 
 class SwapRequest(BaseModel):
@@ -173,8 +173,8 @@ def swap_video(source, image_file, silent, final, audio_source=None):
     duration = total_frames/fps
     source_has_audio = _has_audio_stream(audio_source)
     cmd = [imageio_ffmpeg.get_ffmpeg_exe(), '-y', '-hide_banner', '-loglevel', 'error', '-i', str(silent), '-i', str(audio_source),
-           '-map', '0:v:0', '-map', '1:a?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
-           '-c:a', 'aac', '-b:a', '128k', '-t', f'{duration:.6f}', '-movflags', '+faststart', str(final)]
+           '-map', '0:v:0', '-map', '1:a?', '-c:v', 'libx264', '-preset', 'medium', '-crf', '18', '-pix_fmt', 'yuv420p',
+           '-c:a', 'aac', '-b:a', '192k', '-t', f'{duration:.6f}', '-movflags', '+faststart', str(final)]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if result.returncode or not final.exists() or not final.stat().st_size:
         final.unlink(missing_ok=True)

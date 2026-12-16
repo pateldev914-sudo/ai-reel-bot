@@ -188,7 +188,7 @@ class HFStageTests(unittest.TestCase):
             video,
             [{"image": image, "caption": None}],
             "new character and scene follow dance poses",
-            "480p",
+            "1080p",
         ])
 
     def _make_files(self, temp):

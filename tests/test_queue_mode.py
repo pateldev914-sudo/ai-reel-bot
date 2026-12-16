@@ -161,8 +161,9 @@ class QueueModeTests(unittest.TestCase):
         self.assertIn("collab_", text)
         self.assertIn("own or have permission to publish", text)
         self.assertIn("AI-generated", text)
-        self.assertIn('"0 3 * * *"', (main.BASE_DIR / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8"))
-        self.assertIn('"0 15 * * *"', (main.BASE_DIR / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8"))
+        workflow = (main.BASE_DIR / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
+        self.assertIn('"40 2 * * *"', workflow)
+        self.assertIn('"40 14 * * *"', workflow)
 
 
 if __name__ == "__main__":

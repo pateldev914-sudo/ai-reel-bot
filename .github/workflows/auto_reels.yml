@@ -3,10 +3,10 @@ name: Auto Instagram Reels
 on:
   schedule:
     # GitHub cron is UTC only; no timezone key is supported.
-    # 08:30 IST (03:00 UTC)
-    - cron: "0 3 * * *"
-    # 20:30 IST (15:00 UTC)
-    - cron: "0 15 * * *"
+    # Start at 08:10 IST (02:40 UTC) to target publish near 08:30 IST.
+    - cron: "40 2 * * *"
+    # Start at 20:10 IST (14:40 UTC) to target publish near 20:30 IST.
+    - cron: "40 14 * * *"
   workflow_dispatch:
     inputs:
       dry_run:

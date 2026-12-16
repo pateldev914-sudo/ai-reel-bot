@@ -216,7 +216,8 @@ def _build_arguments(schema: dict[str, Any], stage: str, *,
                 args.append(motion_prompt)
         elif stage == "motion" and "quality" in label and component in {"dropdown", "radio"}:
             choices = (parameter.get("type") or {}).get("enum") or []
-            args.append("480p" if "480p" in choices else _default_value(parameter))
+            preferred = ("1080p", "1080", "HD", "720p", "720")
+            args.append(next((choice for choice in preferred if choice in choices), _default_value(parameter)))
         else:
             default = _default_value(parameter)
             if default is None and not parameter.get("parameter_has_default", True):
