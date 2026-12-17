@@ -13,24 +13,102 @@ on:
         required: true
         type: boolean
         default: false
+      account_id:
+        description: "Target one account or all enabled accounts"
+        required: true
+        type: choice
+        default: account_1
+        options:
+          - account_1
+          - account_2
+          - account_3
+          - account_4
+          - account_5
+          - account_6
+          - account_7
+          - account_8
+          - account_9
+          - account_10
+          - all
 
 permissions:
   contents: write
-
-env:
-  # Prefer prepared assets; automatically render from discovery when the queue is empty.
-  QUEUE_MODE: "true"
-  # Keep the automatic path within free runner quotas: skip outfit/motion Spaces.
-  HF_SKIP_HEAVY_STAGES: "true"
 
 concurrency:
   group: auto-instagram-reels
   cancel-in-progress: false
 
 jobs:
+  resolve-accounts:
+    runs-on: ubuntu-latest
+    outputs:
+      account_matrix: ${{ steps.resolve.outputs.account_matrix }}
+      account_count: ${{ steps.resolve.outputs.account_count }}
+    steps:
+      - name: Check out account configuration
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Resolve enabled account matrix
+        id: resolve
+        env:
+          ACCOUNT_SELECTOR: ${{ inputs.account_id || 'account_1' }}
+        run: python account_config.py --resolve "$ACCOUNT_SELECTOR" >> "$GITHUB_OUTPUT"
+
   publish-reel:
+    needs: resolve-accounts
+    if: needs.resolve-accounts.outputs.account_count != '0'
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: ${{ fromJSON(needs.resolve-accounts.outputs.account_matrix) }}
+    env:
+      ACCOUNT_ID: ${{ matrix.account_id }}
+      IG_USER_ID: ${{ secrets.IG_USER_ID }}
+      IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+      FACE_IMAGE_URL: ${{ secrets.FACE_IMAGE_URL }}
+      IG_USER_ID_2: ${{ secrets.IG_USER_ID_2 }}
+      IG_ACCESS_TOKEN_2: ${{ secrets.IG_ACCESS_TOKEN_2 }}
+      FACE_IMAGE_URL_2: ${{ secrets.FACE_IMAGE_URL_2 }}
+      IG_USER_ID_3: ${{ secrets.IG_USER_ID_3 }}
+      IG_ACCESS_TOKEN_3: ${{ secrets.IG_ACCESS_TOKEN_3 }}
+      FACE_IMAGE_URL_3: ${{ secrets.FACE_IMAGE_URL_3 }}
+      IG_USER_ID_4: ${{ secrets.IG_USER_ID_4 }}
+      IG_ACCESS_TOKEN_4: ${{ secrets.IG_ACCESS_TOKEN_4 }}
+      FACE_IMAGE_URL_4: ${{ secrets.FACE_IMAGE_URL_4 }}
+      IG_USER_ID_5: ${{ secrets.IG_USER_ID_5 }}
+      IG_ACCESS_TOKEN_5: ${{ secrets.IG_ACCESS_TOKEN_5 }}
+      FACE_IMAGE_URL_5: ${{ secrets.FACE_IMAGE_URL_5 }}
+      IG_USER_ID_6: ${{ secrets.IG_USER_ID_6 }}
+      IG_ACCESS_TOKEN_6: ${{ secrets.IG_ACCESS_TOKEN_6 }}
+      FACE_IMAGE_URL_6: ${{ secrets.FACE_IMAGE_URL_6 }}
+      IG_USER_ID_7: ${{ secrets.IG_USER_ID_7 }}
+      IG_ACCESS_TOKEN_7: ${{ secrets.IG_ACCESS_TOKEN_7 }}
+      FACE_IMAGE_URL_7: ${{ secrets.FACE_IMAGE_URL_7 }}
+      IG_USER_ID_8: ${{ secrets.IG_USER_ID_8 }}
+      IG_ACCESS_TOKEN_8: ${{ secrets.IG_ACCESS_TOKEN_8 }}
+      FACE_IMAGE_URL_8: ${{ secrets.FACE_IMAGE_URL_8 }}
+      IG_USER_ID_9: ${{ secrets.IG_USER_ID_9 }}
+      IG_ACCESS_TOKEN_9: ${{ secrets.IG_ACCESS_TOKEN_9 }}
+      FACE_IMAGE_URL_9: ${{ secrets.FACE_IMAGE_URL_9 }}
+      IG_USER_ID_10: ${{ secrets.IG_USER_ID_10 }}
+      IG_ACCESS_TOKEN_10: ${{ secrets.IG_ACCESS_TOKEN_10 }}
+      FACE_IMAGE_URL_10: ${{ secrets.FACE_IMAGE_URL_10 }}
+      APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+      APIFY_ACTOR_ID: ${{ vars.APIFY_ACTOR_ID || 'apify~instagram-scraper' }}
+      APIFY_REEL_USERNAMES: '_.ri.ti.ka._,only_nijuuu,__kashafk,nishh.versee,tarusheerai,gaurikakhuranaa,__vaishhnavi_,shagunvermaaa_'
+      SWAP_API_KEY: ${{ secrets.SWAP_API_KEY }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_FACE_SPACE_ID: ${{ vars.HF_FACE_SPACE_ID || '' }}
+      IG_APP_ID: ${{ secrets.IG_APP_ID }}
+      IG_APP_SECRET: ${{ secrets.IG_APP_SECRET }}
+      IG_GRAPH_API_VERSION: ${{ vars.IG_GRAPH_API_VERSION || 'v27.0' }}
+      REPO_PAT: ${{ secrets.REPO_PAT }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      QUEUE_MODE: "true"
+      HF_SKIP_HEAVY_STAGES: "true"
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
@@ -49,73 +127,67 @@ jobs:
       - name: Install pipeline dependencies
         run: python -m pip install -r requirements.txt
 
-      - name: Pre-flight Instagram token validation & auto-refresh
-        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only
-        env:
-          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
-          IG_USER_ID: ${{ secrets.IG_USER_ID }}
-          IG_APP_ID: ${{ secrets.IG_APP_ID }}
-          IG_APP_SECRET: ${{ secrets.IG_APP_SECRET }}
-          REPO_PAT: ${{ secrets.REPO_PAT }}
-          IG_GRAPH_API_VERSION: ${{ vars.IG_GRAPH_API_VERSION || 'v27.0' }}
-        run: python main.py --refresh-instagram-token
+      - name: Stagger multi-account publishing
+        if: inputs.account_id == 'all'
+        run: |
+          delay="$(python -c 'import json,os; print(json.load(open("accounts.json", encoding="utf-8"))[os.environ["ACCOUNT_ID"]]["stagger_seconds"])')"
+          echo "Account $ACCOUNT_ID stagger: ${delay}s"
+          sleep "$delay"
 
+      - name: Pre-flight Instagram token validation & auto-refresh
+        if: inputs.dry_run == false && inputs.selection_only == false
+        run: python main.py --refresh-instagram-token --account-id "$ACCOUNT_ID"
 
       - name: Validate live-pipeline secrets before spending runner time
-        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only
-        env:
-          IG_USER_ID: ${{ secrets.IG_USER_ID }}
-          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+        if: inputs.dry_run == false && inputs.selection_only == false
         run: |
           python - <<'PY'
-          import os, sys
+          import main, os, sys
+          try:
+              _, account = main.activate_account_environment()
+          except Exception as exc:
+              print(f"Account configuration error: {exc}")
+              sys.exit(1)
           required = ("IG_USER_ID", "IG_ACCESS_TOKEN")
           missing = [name for name in required if not os.getenv(name, "").strip()]
           if missing:
-              print("Missing GitHub Actions secrets: " + ", ".join(missing))
+              print("Missing account secrets: " + ", ".join(missing))
               sys.exit(1)
-          print("Required live-pipeline secrets are present; Meta token pre-flight passed.")
+          print(f"Required live secrets are present for {os.environ['ACCOUNT_ID']}.")
           PY
 
       - name: Validate selection-only secret before spending runner time
-        if: github.event_name == 'workflow_dispatch' && inputs.selection_only
-        env:
-          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+        if: inputs.selection_only
         run: |
           python - <<'PY'
           import os, sys
           if not os.getenv("APIFY_TOKEN", "").strip():
-              print("Missing GitHub Actions secrets: APIFY_TOKEN")
+              print("Missing GitHub Actions secret: APIFY_TOKEN")
               sys.exit(1)
           print("APIFY_TOKEN is present.")
           PY
 
       - name: Manual dry-run
-        if: github.event_name == 'workflow_dispatch' && inputs.dry_run && !inputs.selection_only
-        run: python main.py --dry-run
+        if: inputs.dry_run && inputs.selection_only == false
+        run: python main.py --dry-run --account-id "$ACCOUNT_ID"
 
       - name: Manual selection-only (real Apify, no publishing)
-        if: github.event_name == 'workflow_dispatch' && inputs.selection_only
-        env:
-          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
-          APIFY_ACTOR_ID: ${{ vars.APIFY_ACTOR_ID || 'apify~instagram-scraper' }}
-          APIFY_REEL_USERNAMES: '_.ri.ti.ka._,only_nijuuu,__kashafk,nishh.versee,tarusheerai,gaurikakhuranaa,__vaishhnavi_,shagunvermaaa_'
-        run: python main.py --selection-only
+        if: inputs.selection_only
+        run: python main.py --selection-only --account-id "$ACCOUNT_ID"
 
       - name: Install open-source CPU face-swap dependencies
-        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only
-        run: |
-          python -m pip install -r requirements-swap.txt
+        if: inputs.dry_run == false && inputs.selection_only == false
+        run: python -m pip install -r requirements-swap.txt
 
       - name: Restore face-swap model cache
-        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only
+        if: inputs.dry_run == false && inputs.selection_only == false
         uses: actions/cache@v4
         with:
           path: models
           key: insightface-models-v1
 
       - name: Start protected local swap server
-        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only
+        if: inputs.dry_run == false && inputs.selection_only == false
         shell: bash
         run: |
           key="$(python -c 'import secrets; print(secrets.token_urlsafe(36))')"
@@ -135,60 +207,44 @@ jobs:
           exit 1
 
       - name: Publish queued Reel or automatically generate one
-        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only
-        env:
-          QUEUE_MODE: "true"
-          HF_SKIP_HEAVY_STAGES: "true"
-          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
-          APIFY_ACTOR_ID: ${{ vars.APIFY_ACTOR_ID || 'apify~instagram-scraper' }}
-          APIFY_REEL_USERNAMES: '_.ri.ti.ka._,only_nijuuu,__kashafk,nishh.versee,tarusheerai,gaurikakhuranaa,__vaishhnavi_,shagunvermaaa_'
-          FACE_IMAGE_URL: ${{ secrets.FACE_IMAGE_URL }}
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          HF_FACE_SPACE_ID: ${{ vars.HF_FACE_SPACE_ID || '' }}
-          IG_USER_ID: ${{ secrets.IG_USER_ID }}
-          IG_APP_ID: ${{ secrets.IG_APP_ID }}
-          IG_APP_SECRET: ${{ secrets.IG_APP_SECRET }}
-          IG_GRAPH_API_VERSION: ${{ vars.IG_GRAPH_API_VERSION || 'v27.0' }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python main.py
+        if: inputs.dry_run == false && inputs.selection_only == false
+        run: python main.py --account-id "$ACCOUNT_ID"
 
       - name: Show local service logs on failure
         if: failure()
         shell: bash
         run: |
-          for f in "$RUNNER_TEMP/reel-api.log" "$RUNNER_TEMP/localhostrun.log"; do
-            if [ -f "$f" ]; then tail -n 80 "$f"; fi
-          done
+          if [ -f "$RUNNER_TEMP/reel-api.log" ]; then tail -n 80 "$RUNNER_TEMP/reel-api.log"; fi
 
       - name: Stop services and remove generated video
-        if: always() && github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only
+        if: always() && inputs.dry_run == false && inputs.selection_only == false
         shell: bash
         run: |
-          for f in "$RUNNER_TEMP/reel-api.pid" "$RUNNER_TEMP/localhostrun.pid"; do
-            if [ -f "$f" ]; then kill "$(cat "$f")" 2>/dev/null || true; fi
-          done
+          if [ -f "$RUNNER_TEMP/reel-api.pid" ]; then kill "$(cat "$RUNNER_TEMP/reel-api.pid")" 2>/dev/null || true; fi
           rm -f static/output.mp4
           find work -mindepth 1 -maxdepth 1 -type d -name 'swap-*' -exec rm -rf {} + 2>/dev/null || true
 
-      - name: Commit reel history
+      - name: Commit account history with rebase retry
         if: always()
+        shell: bash
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add history.json
+          git add history*.json
           if git diff --cached --quiet; then
             echo "No history changes to commit."
           else
-            git commit -m "Update Instagram reel history"
-            git fetch origin main
-            git rebase origin/main
+            git commit -m "Update Instagram reel history for $ACCOUNT_ID"
             for attempt in 1 2 3 4 5; do
-              if git push; then
-                exit 0
+              git fetch origin main || { sleep "$attempt"; continue; }
+              if ! git rebase origin/main; then
+                git rebase --abort || true
+                sleep "$attempt"
+                continue
               fi
-              git fetch origin main
-              git rebase origin/main
+              if git push origin HEAD:main; then exit 0; fi
+              sleep "$attempt"
             done
-            echo "Failed to push reel history after five retries."
+            echo "Failed to push account history after five retries."
             exit 1
           fi

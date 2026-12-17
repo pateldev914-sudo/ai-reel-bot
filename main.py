@@ -9,6 +9,7 @@ import requests
 from dotenv import load_dotenv
 import reel_selection
 import hf_pipeline
+import account_config
 from swap_quality import INSUFFICIENT_FACE_MESSAGE
 
 # GitHub API helper constants
@@ -41,6 +42,31 @@ DEFAULT_REPLICATE_MODEL_VERSION = "104b4a39315349db50880757bc8c1c996c5309e3aa112
 log = logging.getLogger("ai_reel_bot")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(message)s")
 
+
+def activate_account_environment(account_id: str | None = None) -> tuple[str, dict[str, Any]]:
+    """Map the selected account's secret names to the legacy environment interface."""
+    selected, account = account_config.resolve_account(account_id or os.getenv("ACCOUNT_ID", "account_1"))
+    os.environ["ACCOUNT_ID"] = selected
+    for base_name, account_key in (
+        ("IG_USER_ID", "ig_user_id_env"),
+        ("IG_ACCESS_TOKEN", "ig_access_token_env"),
+        ("FACE_IMAGE_URL", "face_image_url_env"),
+    ):
+        value = os.getenv(account[account_key], "").strip()
+        if base_name == "IG_ACCESS_TOKEN" and not value:
+            value = os.getenv("IG_ACCESS_TOKEN", "").strip()
+        os.environ[base_name] = value
+    os.environ["APIFY_REEL_USERNAMES"] = ",".join(account["creators"])
+    os.environ["ACCOUNT_HISTORY_FILE"] = account["history_file"]
+    os.environ["ACCOUNT_QUEUE_TAG"] = account["queue_tag"]
+    return selected, account
+
+
+def selected_history_path(account: dict[str, Any] | None = None) -> Path:
+    if account is None:
+        _, account = account_config.resolve_account(os.getenv("ACCOUNT_ID", "account_1"))
+    return BASE_DIR / account["history_file"]
+
 class PipelineError(RuntimeError):
     pass
 
@@ -69,6 +95,7 @@ class Config:
     @classmethod
     def from_env(cls, live: bool) -> "Config":
         load_dotenv(BASE_DIR / ".env", override=False)
+        activate_account_environment()
         provider = (os.getenv("SWAP_PROVIDER") or "local").strip().lower()
         raw_usernames = os.getenv("APIFY_REEL_USERNAMES", "").strip()
         reel_usernames = DEFAULT_REEL_USERNAMES
@@ -285,6 +312,8 @@ def refresh_instagram_token_for_actions() -> str:
     A refreshed token is persisted only when REPO_PAT is available. The PAT
     must have repository Actions secrets read/write permission.
     """
+    _, account = activate_account_environment()
+    token_env_name = account["ig_access_token_env"]
     token = _normalize_access_token(os.getenv("IG_ACCESS_TOKEN", ""))
     app_id = os.getenv("IG_APP_ID", "").strip()
     app_secret = os.getenv("IG_APP_SECRET", "").strip()
@@ -346,7 +375,7 @@ def refresh_instagram_token_for_actions() -> str:
                 encrypted = SealedBox(public_key).encrypt(effective_token.encode("utf-8"))
                 encrypted_value = Base64Encoder.encode(encrypted).decode("ascii")
                 update_response = requests.put(
-                    f"{base}/IG_ACCESS_TOKEN",
+                    f"{base}/{token_env_name}",
                     headers=headers,
                     json={"encrypted_value": encrypted_value, "key_id": public_key_data["key_id"]},
                     timeout=20,
@@ -357,10 +386,12 @@ def refresh_instagram_token_for_actions() -> str:
                 raise PipelineError(f"GitHub secret update failed ({type(exc).__name__}).") from None
             if update_response.status_code not in (201, 204):
                 raise PipelineError(f"GitHub secret update failed (HTTP {update_response.status_code}); check REPO_PAT permissions.")
-            log.info("GitHub Actions secret IG_ACCESS_TOKEN was updated.")
+            log.info("GitHub Actions secret %s was updated.", token_env_name)
 
     print(f"::add-mask::{effective_token}", flush=True)
     _write_github_env("IG_ACCESS_TOKEN", effective_token)
+    if token_env_name != "IG_ACCESS_TOKEN":
+        _write_github_env(token_env_name, effective_token)
     log.info("Instagram token pre-flight passed; the effective token is available to later workflow steps.")
     return effective_token
 
@@ -541,14 +572,17 @@ def _delete_release_asset(token: str, asset_id: int | str) -> None:
         raise PipelineError(f"GitHub Release asset deletion returned HTTP {response.status_code}.")
 
 
-def _ready_queue_assets(token: str) -> list[dict[str, Any]]:
-    """Return MP4 assets from the public ready-queue release, oldest first."""
+def _ready_queue_assets(token: str, queue_tag: str | None = None) -> list[dict[str, Any]]:
+    """Return MP4 assets from one account's public queue release, oldest first."""
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
-    url = f"{GITHUB_API_BASE}/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases/tags/ready-queue"
+    queue_tag = queue_tag or os.getenv("ACCOUNT_QUEUE_TAG", "ready-queue")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", queue_tag):
+        raise PipelineError("Configured queue tag contains unsupported characters.")
+    url = f"{GITHUB_API_BASE}/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases/tags/{quote(queue_tag, safe='')}"
     response = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT)
     if response.status_code == 404:
         return []
@@ -605,10 +639,11 @@ def run_queue_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     github_token = _get_github_token().strip()
     if not github_token:
         raise PipelineError("GITHUB_TOKEN is required to read and remove ready-queue assets.")
-    assets = _ready_queue_assets(github_token)
+    queue_tag = os.getenv("ACCOUNT_QUEUE_TAG", "ready-queue")
+    assets = _ready_queue_assets(github_token, queue_tag)
     asset = _select_ready_queue_asset(assets, history)
     if asset is None:
-        log.info("Queue empty: falling back to automatic Reel discovery, face replacement, and publishing.")
+        log.info("Queue empty for %s: falling back to automatic Reel discovery, face replacement, and publishing.", queue_tag)
         # Queue assets always take precedence. When none are available, require the
         # complete live configuration before discovering or processing source Reels.
         live_config = Config.from_env(live=True)
@@ -1570,19 +1605,26 @@ def main() -> int:
                       help="Real Apify fetch + selection + public MP4 reachability; no swap or publishing.")
     mode.add_argument("--refresh-instagram-token", action="store_true",
                       help="Validate/refresh Meta token and export it for later GitHub Actions steps.")
+    parser.add_argument("--account-id", default=None,
+                        help="Account configuration to use (defaults to ACCOUNT_ID or account_1).")
     args = parser.parse_args()
     try:
+        account_id, account = activate_account_environment(args.account_id)
+        if not account["enabled"]:
+            log.info("Skipping disabled account %s.", account_id)
+            return 0
+        history_path = selected_history_path(account)
         if args.dry_run:
             Config.from_env(live=False)
             dry_run()
         elif args.selection_only:
-            selection_only()
+            selection_only(history_path=history_path)
         elif args.refresh_instagram_token:
             refresh_instagram_token_for_actions()
         elif os.getenv("QUEUE_MODE", "false").strip().lower() in {"1", "true", "yes", "on"}:
-            run_queue_pipeline(Config.from_env(live=False))
+            run_queue_pipeline(Config.from_env(live=False), history_path)
         else:
-            run_pipeline(Config.from_env(live=True))
+            run_pipeline(Config.from_env(live=True), history_path)
         return 0
     except (PipelineError, requests.RequestException, ValueError, json.JSONDecodeError) as e:
         log.error("%s", e)

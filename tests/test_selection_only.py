@@ -200,7 +200,7 @@ class ApifyInputTests(unittest.TestCase):
         workflow = (repo / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
         env_example = (repo / ".env.example").read_text(encoding="utf-8")
         # Live runs need the same fixed creator allowlist for empty-queue fallback.
-        self.assertEqual(workflow.count(expected_line), 2)
+        self.assertEqual(workflow.count(expected_line), 1)
         self.assertIn('QUEUE_MODE: "true"', workflow)
         self.assertIn("APIFY_REEL_USERNAMES=" + ",".join(main.DEFAULT_REEL_USERNAMES), env_example)
         self.assertNotIn("APIFY_SEARCH_MODE", workflow + env_example)
