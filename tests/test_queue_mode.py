@@ -162,8 +162,10 @@ class QueueModeTests(unittest.TestCase):
         self.assertIn("own or have permission to publish", text)
         self.assertIn("AI-generated", text)
         workflow = (main.BASE_DIR / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
-        self.assertIn('"40 2 * * *"', workflow)
-        self.assertIn('"40 14 * * *"', workflow)
+        trigger_block = workflow.split("permissions:", 1)[0]
+        self.assertIn("workflow_dispatch:", trigger_block)
+        self.assertNotIn("schedule:", trigger_block)
+        self.assertNotIn("- cron:", trigger_block)
 
 
 if __name__ == "__main__":

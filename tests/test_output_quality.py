@@ -1,6 +1,9 @@
-import re
+import ast
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,10 +18,34 @@ class OutputQualityTests(unittest.TestCase):
         self.assertIn("'-pix_fmt', 'yuv420p'", source)
         self.assertIn("'-c:a', 'aac', '-b:a', '192k'", source)
 
-    def test_scheduled_runs_start_twenty_minutes_before_target_ist(self):
+    def test_workflow_is_dispatch_only_with_no_native_schedule(self):
         workflow = (ROOT / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
-        crons = re.findall(r'^\s*- cron:\s*["\']([^"\']+)', workflow, flags=re.MULTILINE)
-        self.assertEqual(crons[:2], ["40 2 * * *", "40 14 * * *"])
+        triggers = workflow.split("permissions:", 1)[0]
+        self.assertIn("workflow_dispatch:", triggers)
+        self.assertNotRegex(triggers, r"(?m)^\s*schedule:")
+        self.assertNotRegex(workflow, r"github\.event_name\s*==\s*'schedule'")
+
+    def test_face_detection_and_temporal_smoothing_are_enabled(self):
+        source = (ROOT / "server.py").read_text(encoding="utf-8")
+        self.assertIn("det_size=(640, 640)", source)
+        self.assertIn("def _smooth_face_keypoints(", source)
+        self.assertIn("face.kps = alpha * old_points + (1.0 - alpha) * keypoints", source)
+        self.assertIn("_smooth_face_keypoints(target_face, previous_tracks, used_tracks)", source)
+        self.assertIn("_match_face_skin_tone(frame, swapped_frame, target_face)", source)
+
+    def test_temporal_keypoint_smoothing_uses_ema_for_a_nearby_tracked_face(self):
+        tree = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
+        nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                 and node.name in {"_face_iou", "_smooth_face_keypoints"}]
+        namespace = {"np": np}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "server.py", "exec"), namespace)
+        old_box = np.array([0, 0, 100, 100], dtype=np.float32)
+        old_points = np.full((5, 2), 10.0, dtype=np.float32)
+        face = SimpleNamespace(bbox=np.array([2, 0, 102, 100], dtype=np.float32),
+                               kps=np.full((5, 2), 14.0, dtype=np.float32))
+        track = namespace["_smooth_face_keypoints"](face, [{"bbox": old_box, "kps": old_points}])
+        self.assertTrue(np.allclose(face.kps, 11.4))
+        self.assertTrue(np.array_equal(track["kps"], face.kps))
 
 
 if __name__ == "__main__":

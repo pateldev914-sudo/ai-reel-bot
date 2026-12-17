@@ -2,7 +2,7 @@ from __future__ import annotations
 import hashlib, ipaddress, os, shutil, socket, subprocess, tempfile, threading, time, zipfile
 from pathlib import Path
 from urllib.parse import urlparse
-import cv2, imageio_ffmpeg, insightface, requests
+import cv2, imageio_ffmpeg, insightface, numpy as np, requests
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.staticfiles import StaticFiles
 from insightface.app import FaceAnalysis
@@ -113,7 +113,7 @@ def load_models():
     if face_app is None:
         ensure_models()
         face_app = FaceAnalysis(name='buffalo_l', root=str(BASE), providers=['CPUExecutionProvider'])
-        face_app.prepare(ctx_id=-1, det_size=(320, 320))
+        face_app.prepare(ctx_id=-1, det_size=(640, 640))
         swapper = insightface.model_zoo.get_model(str(SWAPPER_FILE), providers=['CPUExecutionProvider'])
     return face_app, swapper
 
@@ -121,6 +121,75 @@ def _has_audio_stream(path):
     result = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-i', str(path)],
                             capture_output=True, text=True, timeout=60)
     return 'Audio:' in (result.stderr or '')
+
+def _face_iou(a, b):
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+    intersection = max(0.0, x2-x1) * max(0.0, y2-y1)
+    area_a = max(0.0, a[2]-a[0]) * max(0.0, a[3]-a[1])
+    area_b = max(0.0, b[2]-b[0]) * max(0.0, b[3]-b[1])
+    return intersection / max(area_a + area_b - intersection, 1.0)
+
+def _smooth_face_keypoints(face, previous_tracks, used_tracks=None, alpha=0.65):
+    """EMA-smooth keypoints only when a nearby track plausibly represents the same face."""
+    used_tracks = used_tracks if used_tracks is not None else set()
+    bbox = np.asarray(face.bbox, dtype=np.float32)
+    keypoints = np.asarray(face.kps, dtype=np.float32)
+    candidates = []
+    for index, previous in enumerate(previous_tracks):
+        if index in used_tracks:
+            continue
+        old_box = np.asarray(previous['bbox'], dtype=np.float32)
+        old_center = (old_box[:2] + old_box[2:]) / 2
+        center = (bbox[:2] + bbox[2:]) / 2
+        diagonal = max(float(np.linalg.norm(bbox[2:] - bbox[:2])), 1.0)
+        center_distance = float(np.linalg.norm(center - old_center)) / diagonal
+        old_size = np.maximum(old_box[2:] - old_box[:2], 1)
+        size = np.maximum(bbox[2:] - bbox[:2], 1)
+        area_ratio = float(np.prod(old_size) / np.prod(size))
+        overlap = _face_iou(bbox, old_box)
+        if (overlap >= 0.15 or center_distance <= 0.20) and 0.5 <= area_ratio <= 2.0:
+            candidates.append((overlap - center_distance * 0.1, index, previous))
+    if candidates:
+        _, index, previous = max(candidates, key=lambda item: item[0])
+        old_points = np.asarray(previous['kps'], dtype=np.float32)
+        if old_points.shape == keypoints.shape:
+            face.kps = alpha * old_points + (1.0 - alpha) * keypoints
+            used_tracks.add(index)
+            keypoints = np.asarray(face.kps, dtype=np.float32)
+    return {'bbox': bbox.copy(), 'kps': keypoints.copy()}
+
+def _match_face_skin_tone(target_frame, swapped_frame, face, strength=0.7):
+    """Match swapped face luminance/chroma to the target and feather the correction."""
+    height, width = target_frame.shape[:2]
+    x1, y1, x2, y2 = np.asarray(face.bbox, dtype=np.int32)
+    x1, y1, x2, y2 = max(0, x1), max(0, y1), min(width, x2), min(height, y2)
+    if x2-x1 < 4 or y2-y1 < 4:
+        return swapped_frame
+    target_roi = target_frame[y1:y2, x1:x2]
+    swap_roi = swapped_frame[y1:y2, x1:x2]
+    rh, rw = target_roi.shape[:2]
+    yy, xx = np.ogrid[:rh, :rw]
+    ellipse = (((xx-rw*0.5)/(rw*0.46))**2 + ((yy-rh*0.52)/(rh*0.49))**2) <= 1.0
+    target_ycc = cv2.cvtColor(target_roi, cv2.COLOR_BGR2YCrCb).astype(np.float32)
+    swap_ycc = cv2.cvtColor(swap_roi, cv2.COLOR_BGR2YCrCb).astype(np.float32)
+    def skin_mask(ycc):
+        return ellipse & (ycc[:, :, 0] > 25) & (ycc[:, :, 1] >= 125) & (ycc[:, :, 1] <= 190) & (ycc[:, :, 2] >= 65) & (ycc[:, :, 2] <= 145)
+    target_mask, swap_mask = skin_mask(target_ycc), skin_mask(swap_ycc)
+    if int(target_mask.sum()) < 12 or int(swap_mask.sum()) < 12:
+        target_mask, swap_mask = ellipse, ellipse
+    if int(target_mask.sum()) < 12 or int(swap_mask.sum()) < 12:
+        return swapped_frame
+    target_values, swap_values = target_ycc[target_mask], swap_ycc[swap_mask]
+    target_mean, target_std = target_values.mean(axis=0), target_values.std(axis=0)
+    swap_mean, swap_std = swap_values.mean(axis=0), np.maximum(swap_values.std(axis=0), 1.0)
+    corrected = (swap_ycc - swap_mean) * (target_std / swap_std) + target_mean
+    corrected = np.clip(swap_ycc * (1.0-strength) + corrected * strength, 0, 255).astype(np.uint8)
+    corrected_bgr = cv2.cvtColor(corrected, cv2.COLOR_YCrCb2BGR)
+    result = swapped_frame.copy()
+    mask = cv2.GaussianBlur(ellipse.astype(np.uint8)*255, (0, 0), max(1.0, min(rw, rh)*0.035)).astype(np.float32)[:, :, None] / 255.0
+    result[y1:y2, x1:x2] = (corrected_bgr.astype(np.float32)*mask + swap_roi.astype(np.float32)*(1-mask)).astype(np.uint8)
+    return result
 
 def swap_video(source, image_file, silent, final, audio_source=None):
     audio_source = audio_source or source
@@ -148,6 +217,7 @@ def swap_video(source, image_file, silent, final, audio_source=None):
     if not writer.isOpened(): cap.release(); raise RuntimeError('Could not create intermediate MP4.')
     total_frames = 0
     swapped_frames = 0
+    previous_tracks = []
     try:
         while True:
             ok, frame = cap.read()
@@ -156,11 +226,15 @@ def swap_video(source, image_file, silent, final, audio_source=None):
             if frame.shape[1] != width or frame.shape[0] != height:
                 frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
             frame_swapped = False
+            next_tracks = []
+            used_tracks = set()
             for target_face in analysis.get(frame) or []:
+                next_tracks.append(_smooth_face_keypoints(target_face, previous_tracks, used_tracks))
                 swapped_frame = model.get(frame, target_face, source_face, paste_back=True)
                 if swapped_frame is not None:
-                    frame = swapped_frame
+                    frame = _match_face_skin_tone(frame, swapped_frame, target_face)
                     frame_swapped = True
+            previous_tracks = next_tracks
             if frame_swapped: swapped_frames += 1
             writer.write(frame); total_frames += 1
     finally:

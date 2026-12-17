@@ -1,12 +1,6 @@
 name: Auto Instagram Reels
 
 on:
-  schedule:
-    # GitHub cron is UTC only; no timezone key is supported.
-    # Start at 08:10 IST (02:40 UTC) to target publish near 08:30 IST.
-    - cron: "40 2 * * *"
-    # Start at 20:10 IST (14:40 UTC) to target publish near 20:30 IST.
-    - cron: "40 14 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -56,7 +50,7 @@ jobs:
         run: python -m pip install -r requirements.txt
 
       - name: Pre-flight Instagram token validation & auto-refresh
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only)
+        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only
         env:
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
@@ -68,7 +62,7 @@ jobs:
 
 
       - name: Validate live-pipeline secrets before spending runner time
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only)
+        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only
         env:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
@@ -109,19 +103,19 @@ jobs:
         run: python main.py --selection-only
 
       - name: Install open-source CPU face-swap dependencies
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only)
+        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only
         run: |
           python -m pip install -r requirements-swap.txt
 
       - name: Restore face-swap model cache
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only)
+        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only
         uses: actions/cache@v4
         with:
           path: models
           key: insightface-models-v1
 
       - name: Start protected local swap server
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only)
+        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only
         shell: bash
         run: |
           key="$(python -c 'import secrets; print(secrets.token_urlsafe(36))')"
@@ -141,7 +135,7 @@ jobs:
           exit 1
 
       - name: Publish queued Reel or automatically generate one
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only)
+        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only
         env:
           QUEUE_MODE: "true"
           HF_SKIP_HEAVY_STAGES: "true"
@@ -167,7 +161,7 @@ jobs:
           done
 
       - name: Stop services and remove generated video
-        if: always() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only))
+        if: always() && github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.selection_only
         shell: bash
         run: |
           for f in "$RUNNER_TEMP/reel-api.pid" "$RUNNER_TEMP/localhostrun.pid"; do
