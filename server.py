@@ -19,8 +19,12 @@ SWAP_SHA = 'e4a3f08c753cb72d04e10aa0f7dbe3deebbf39567d4ead6dce08e98aa49e16af'
 BUFFALO_URL = 'https://github.com/deepinsight/insightface/releases/download/model-zoo/buffalo_l.zip'
 BUFFALO_SHA = '80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f'
 SWAPPER_FILE = MODELS / 'inswapper_128.onnx'
+RESTORE_FILE = MODELS / 'GFPGANv1.4.onnx'
+RESTORE_URL = 'https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/gfpgan_1.4.onnx'
+RESTORE_SHA = 'accc4757b26bdb89b32b4d3500d4f79c9dff97c1dd7c7104bf9dcb95e3311385'
+RESTORE_MIN_BYTES, RESTORE_MAX_BYTES = 300*1024**2, 400*1024**2
 MAX_VIDEO_BYTES, MAX_IMAGE_BYTES, MAX_SECONDS, MAX_LONG_EDGE = 400*1024**2, 30*1024**2, 90, 1920
-lock, face_app, swapper = threading.Lock(), None, None
+lock, face_app, swapper, restorer = threading.Lock(), None, None, None
 
 class SwapRequest(BaseModel):
     video_url: HttpUrl
@@ -107,14 +111,27 @@ def ensure_models():
         if digest(tmp) != SWAP_SHA:
             tmp.unlink(missing_ok=True); raise RuntimeError('inswapper SHA-256 check failed.')
         tmp.replace(SWAPPER_FILE)
+    if not RESTORE_FILE.exists() or not RESTORE_MIN_BYTES <= RESTORE_FILE.stat().st_size <= RESTORE_MAX_BYTES or digest(RESTORE_FILE) != RESTORE_SHA:
+        tmp = WORK / 'GFPGANv1.4.onnx.download'
+        try:
+            download(RESTORE_URL, tmp, RESTORE_MAX_BYTES, 'GFPGAN face restoration model')
+            if not RESTORE_MIN_BYTES <= tmp.stat().st_size <= RESTORE_MAX_BYTES or digest(tmp) != RESTORE_SHA:
+                raise RuntimeError('GFPGAN size or SHA-256 check failed.')
+            tmp.replace(RESTORE_FILE)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 def load_models():
-    global face_app, swapper
+    global face_app, swapper, restorer
     if face_app is None:
         ensure_models()
         face_app = FaceAnalysis(name='buffalo_l', root=str(BASE), providers=['CPUExecutionProvider'])
         face_app.prepare(ctx_id=-1, det_size=(640, 640))
         swapper = insightface.model_zoo.get_model(str(SWAPPER_FILE), providers=['CPUExecutionProvider'])
+        import onnxruntime as ort
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = max(1, min(4, os.cpu_count() or 1))
+        restorer = ort.InferenceSession(str(RESTORE_FILE), sess_options=options, providers=['CPUExecutionProvider'])
     return face_app, swapper
 
 def _has_audio_stream(path):
@@ -130,7 +147,7 @@ def _face_iou(a, b):
     area_b = max(0.0, b[2]-b[0]) * max(0.0, b[3]-b[1])
     return intersection / max(area_a + area_b - intersection, 1.0)
 
-def _smooth_face_keypoints(face, previous_tracks, used_tracks=None, alpha=0.65):
+def _smooth_face_keypoints(face, previous_tracks, used_tracks=None, alpha=0.25):
     """EMA-smooth keypoints only when a nearby track plausibly represents the same face."""
     used_tracks = used_tracks if used_tracks is not None else set()
     bbox = np.asarray(face.bbox, dtype=np.float32)
@@ -149,12 +166,13 @@ def _smooth_face_keypoints(face, previous_tracks, used_tracks=None, alpha=0.65):
         area_ratio = float(np.prod(old_size) / np.prod(size))
         overlap = _face_iou(bbox, old_box)
         if (overlap >= 0.15 or center_distance <= 0.20) and 0.5 <= area_ratio <= 2.0:
-            candidates.append((overlap - center_distance * 0.1, index, previous))
+            candidates.append((overlap - center_distance * 0.1, index, previous, center_distance))
     if candidates:
-        _, index, previous = max(candidates, key=lambda item: item[0])
+        _, index, previous, velocity = max(candidates, key=lambda item: item[0])
         old_points = np.asarray(previous['kps'], dtype=np.float32)
         if old_points.shape == keypoints.shape:
-            face.kps = alpha * old_points + (1.0 - alpha) * keypoints
+            if velocity <= 0.08:
+                face.kps = alpha * old_points + (1.0 - alpha) * keypoints
             used_tracks.add(index)
             keypoints = np.asarray(face.kps, dtype=np.float32)
     return {'bbox': bbox.copy(), 'kps': keypoints.copy()}
@@ -170,7 +188,7 @@ def _match_face_skin_tone(target_frame, swapped_frame, face, strength=0.7):
     swap_roi = swapped_frame[y1:y2, x1:x2]
     rh, rw = target_roi.shape[:2]
     yy, xx = np.ogrid[:rh, :rw]
-    ellipse = (((xx-rw*0.5)/(rw*0.46))**2 + ((yy-rh*0.52)/(rh*0.49))**2) <= 1.0
+    ellipse = (((xx-rw*0.5)/(rw*0.40))**2 + ((yy-rh*0.52)/(rh*0.44))**2) <= 1.0
     target_ycc = cv2.cvtColor(target_roi, cv2.COLOR_BGR2YCrCb).astype(np.float32)
     swap_ycc = cv2.cvtColor(swap_roi, cv2.COLOR_BGR2YCrCb).astype(np.float32)
     def skin_mask(ycc):
@@ -189,6 +207,67 @@ def _match_face_skin_tone(target_frame, swapped_frame, face, strength=0.7):
     result = swapped_frame.copy()
     mask = cv2.GaussianBlur(ellipse.astype(np.uint8)*255, (0, 0), max(1.0, min(rw, rh)*0.035)).astype(np.float32)[:, :, None] / 255.0
     result[y1:y2, x1:x2] = (corrected_bgr.astype(np.float32)*mask + swap_roi.astype(np.float32)*(1-mask)).astype(np.uint8)
+    return result
+
+# FFHQ five-point alignment template, in normalized crop coordinates.
+FFHQ_512 = np.array([[.37691676, .46864664], [.62285697, .46912813],
+                     [.50123859, .61331904], [.39308822, .72541100],
+                     [.61150205, .72490465]], dtype=np.float32) * 512
+
+def _restore_face(frame, face, session):
+    """Restore a five-point aligned swapped crop, then feather it into the frame."""
+    points = np.asarray(face.kps, dtype=np.float32)
+    if points.shape != (5, 2):
+        return frame
+    matrix, _ = cv2.estimateAffinePartial2D(points, FFHQ_512, method=cv2.LMEDS)
+    if matrix is None:
+        return frame
+    crop = cv2.warpAffine(frame, matrix, (512, 512), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+    tensor = ((crop[:, :, ::-1].astype(np.float32) / 127.5) - 1).transpose(2, 0, 1)[None].copy()
+    inputs = {}
+    for spec in session.get_inputs():
+        if spec.name == 'input':
+            inputs[spec.name] = tensor
+        elif spec.name == 'weight':
+            dtype = np.float64 if spec.type == 'tensor(double)' else np.float32
+            inputs[spec.name] = np.array([0.7], dtype=dtype)
+        else:
+            raise RuntimeError(f'Unsupported GFPGAN input: {spec.name}')
+    output = np.asarray(session.run(None, inputs)[0])[0]
+    if output.shape != (3, 512, 512) or not np.isfinite(output).all():
+        raise RuntimeError('Invalid GFPGAN output tensor.')
+    restored = np.clip((output.transpose(1, 2, 0)[:, :, ::-1] + 1) * 127.5, 0, 255).astype(np.uint8)
+    yy, xx = np.ogrid[:512, :512]
+    mask = ((((xx - 256) / 165) ** 2 + ((yy - 307) / 199) ** 2) <= 1).astype(np.float32)
+    mask = cv2.GaussianBlur(mask, (0, 0), 12)
+    inverse = cv2.invertAffineTransform(matrix)
+    size = (frame.shape[1], frame.shape[0])
+    alpha = cv2.warpAffine(mask, inverse, size, flags=cv2.INTER_LINEAR)[:, :, None] * 0.75
+    patch = cv2.warpAffine(restored, inverse, size, flags=cv2.INTER_LINEAR)
+    return np.clip(frame.astype(np.float32) * (1-alpha) + patch.astype(np.float32) * alpha, 0, 255).astype(np.uint8)
+
+def _protect_face_blend(original, swapped, face):
+    """Limit paste-back to the inner face and protect non-skin foreground pixels."""
+    height, width = original.shape[:2]
+    x1, y1, x2, y2 = np.asarray(face.bbox, dtype=np.int32)
+    x1, y1, x2, y2 = max(0, x1), max(0, y1), min(width, x2), min(height, y2)
+    if x2-x1 < 4 or y2-y1 < 4:
+        return original
+    roi = original[y1:y2, x1:x2]
+    rh, rw = roi.shape[:2]
+    yy, xx = np.ogrid[:rh, :rw]
+    ellipse = (((xx-rw*.5)/(rw*.40))**2 + ((yy-rh*.52)/(rh*.44))**2) <= 1
+    ycc = cv2.cvtColor(roi, cv2.COLOR_BGR2YCrCb)
+    skin = ((ycc[:, :, 0] > 25) & (ycc[:, :, 1] >= 125) & (ycc[:, :, 1] <= 190)
+            & (ycc[:, :, 2] >= 65) & (ycc[:, :, 2] <= 145)).astype(np.uint8)
+    # Keep eyes and lips inside the mask even when they do not match skin chroma.
+    points = np.asarray(face.kps, dtype=np.float32)
+    if points.shape == (5, 2):
+        for px, py in points:
+            cv2.circle(skin, (round(float(px-x1)), round(float(py-y1))), max(2, round(min(rw, rh)*.08)), 1, -1)
+    alpha = cv2.GaussianBlur((ellipse & (skin > 0)).astype(np.float32), (0, 0), max(1., min(rw, rh)*.015))[:, :, None]
+    result = original.copy()
+    result[y1:y2, x1:x2] = np.clip(roi*(1-alpha) + swapped[y1:y2, x1:x2]*alpha, 0, 255).astype(np.uint8)
     return result
 
 def swap_video(source, image_file, silent, final, audio_source=None):
@@ -232,7 +311,9 @@ def swap_video(source, image_file, silent, final, audio_source=None):
                 next_tracks.append(_smooth_face_keypoints(target_face, previous_tracks, used_tracks))
                 swapped_frame = model.get(frame, target_face, source_face, paste_back=True)
                 if swapped_frame is not None:
-                    frame = _match_face_skin_tone(frame, swapped_frame, target_face)
+                    restored_frame = _restore_face(swapped_frame, target_face, restorer)
+                    matched = _match_face_skin_tone(frame, restored_frame, target_face)
+                    frame = _protect_face_blend(frame, matched, target_face)
                     frame_swapped = True
             previous_tracks = next_tracks
             if frame_swapped: swapped_frames += 1
