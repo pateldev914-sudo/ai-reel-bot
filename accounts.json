@@ -7,7 +7,16 @@
     "history_file": "history.json",
     "queue_tag": "ready-queue",
     "stagger_seconds": 0,
-    "creators": ["_.ri.ti.ka._", "only_nijuuu", "__kashafk", "nishh.versee", "tarusheerai", "gaurikakhuranaa", "__vaishhnavi_", "shagunvermaaa_"]
+    "creators": [
+      "_.ri.ti.ka._",
+      "only_nijuuu",
+      "__kashafk",
+      "nishh.versee",
+      "tarusheerai",
+      "gaurikakhuranaa",
+      "__vaishhnavi_",
+      "shagunvermaaa_"
+    ]
   },
   "account_2": {
     "enabled": false,
@@ -17,7 +26,17 @@
     "history_file": "history_account_2.json",
     "queue_tag": "ready-queue-2",
     "stagger_seconds": 30,
-    "creators": ["_.ri.ti.ka._", "only_nijuuu", "__kashafk", "nishh.versee", "tarusheerai", "gaurikakhuranaa", "__vaishhnavi_", "shagunvermaaa_"]
+    "creators": [
+      "_.ri.ti.ka._",
+      "only_nijuuu",
+      "__kashafk",
+      "nishh.versee",
+      "tarusheerai",
+      "gaurikakhuranaa",
+      "__vaishhnavi_",
+      "shagunvermaaa_"
+    ],
+    "face_image_url_default": "https://raw.githubusercontent.com/pateldev914-sudo/ai-reel-bot/main/assets/faces/face_2.png"
   },
   "account_3": {
     "enabled": false,
@@ -27,7 +46,17 @@
     "history_file": "history_account_3.json",
     "queue_tag": "ready-queue-3",
     "stagger_seconds": 60,
-    "creators": ["_.ri.ti.ka._", "only_nijuuu", "__kashafk", "nishh.versee", "tarusheerai", "gaurikakhuranaa", "__vaishhnavi_", "shagunvermaaa_"]
+    "creators": [
+      "_.ri.ti.ka._",
+      "only_nijuuu",
+      "__kashafk",
+      "nishh.versee",
+      "tarusheerai",
+      "gaurikakhuranaa",
+      "__vaishhnavi_",
+      "shagunvermaaa_"
+    ],
+    "face_image_url_default": "https://raw.githubusercontent.com/pateldev914-sudo/ai-reel-bot/main/assets/faces/face_3.png"
   },
   "account_4": {
     "enabled": false,
@@ -37,7 +66,17 @@
     "history_file": "history_account_4.json",
     "queue_tag": "ready-queue-4",
     "stagger_seconds": 90,
-    "creators": ["_.ri.ti.ka._", "only_nijuuu", "__kashafk", "nishh.versee", "tarusheerai", "gaurikakhuranaa", "__vaishhnavi_", "shagunvermaaa_"]
+    "creators": [
+      "_.ri.ti.ka._",
+      "only_nijuuu",
+      "__kashafk",
+      "nishh.versee",
+      "tarusheerai",
+      "gaurikakhuranaa",
+      "__vaishhnavi_",
+      "shagunvermaaa_"
+    ],
+    "face_image_url_default": "https://raw.githubusercontent.com/pateldev914-sudo/ai-reel-bot/main/assets/faces/face_4.png"
   },
   "account_5": {
     "enabled": false,
@@ -47,7 +86,17 @@
     "history_file": "history_account_5.json",
     "queue_tag": "ready-queue-5",
     "stagger_seconds": 120,
-    "creators": ["_.ri.ti.ka._", "only_nijuuu", "__kashafk", "nishh.versee", "tarusheerai", "gaurikakhuranaa", "__vaishhnavi_", "shagunvermaaa_"]
+    "creators": [
+      "_.ri.ti.ka._",
+      "only_nijuuu",
+      "__kashafk",
+      "nishh.versee",
+      "tarusheerai",
+      "gaurikakhuranaa",
+      "__vaishhnavi_",
+      "shagunvermaaa_"
+    ],
+    "face_image_url_default": "https://raw.githubusercontent.com/pateldev914-sudo/ai-reel-bot/main/assets/faces/face_5.png"
   },
   "account_6": {
     "enabled": false,
@@ -57,7 +106,17 @@
     "history_file": "history_account_6.json",
     "queue_tag": "ready-queue-6",
     "stagger_seconds": 150,
-    "creators": ["_.ri.ti.ka._", "only_nijuuu", "__kashafk", "nishh.versee", "tarusheerai", "gaurikakhuranaa", "__vaishhnavi_", "shagunvermaaa_"]
+    "creators": [
+      "_.ri.ti.ka._",
+      "only_nijuuu",
+      "__kashafk",
+      "nishh.versee",
+      "tarusheerai",
+      "gaurikakhuranaa",
+      "__vaishhnavi_",
+      "shagunvermaaa_"
+    ],
+    "face_image_url_default": "https://raw.githubusercontent.com/pateldev914-sudo/ai-reel-bot/main/assets/faces/face_6.png"
   },
   "account_7": {
     "enabled": false,
@@ -67,7 +126,17 @@
     "history_file": "history_account_7.json",
     "queue_tag": "ready-queue-7",
     "stagger_seconds": 180,
-    "creators": ["_.ri.ti.ka._", "only_nijuuu", "__kashafk", "nishh.versee", "tarusheerai", "gaurikakhuranaa", "__vaishhnavi_", "shagunvermaaa_"]
+    "creators": [
+      "_.ri.ti.ka._",
+      "only_nijuuu",
+      "__kashafk",
+      "nishh.versee",
+      "tarusheerai",
+      "gaurikakhuranaa",
+      "__vaishhnavi_",
+      "shagunvermaaa_"
+    ],
+    "face_image_url_default": "https://raw.githubusercontent.com/pateldev914-sudo/ai-reel-bot/main/assets/faces/face_7.png"
   },
   "account_8": {
     "enabled": false,
@@ -77,7 +146,17 @@
     "history_file": "history_account_8.json",
     "queue_tag": "ready-queue-8",
     "stagger_seconds": 210,
-    "creators": ["_.ri.ti.ka._", "only_nijuuu", "__kashafk", "nishh.versee", "tarusheerai", "gaurikakhuranaa", "__vaishhnavi_", "shagunvermaaa_"]
+    "creators": [
+      "_.ri.ti.ka._",
+      "only_nijuuu",
+      "__kashafk",
+      "nishh.versee",
+      "tarusheerai",
+      "gaurikakhuranaa",
+      "__vaishhnavi_",
+      "shagunvermaaa_"
+    ],
+    "face_image_url_default": "https://raw.githubusercontent.com/pateldev914-sudo/ai-reel-bot/main/assets/faces/face_8.png"
   },
   "account_9": {
     "enabled": false,
@@ -87,7 +166,17 @@
     "history_file": "history_account_9.json",
     "queue_tag": "ready-queue-9",
     "stagger_seconds": 240,
-    "creators": ["_.ri.ti.ka._", "only_nijuuu", "__kashafk", "nishh.versee", "tarusheerai", "gaurikakhuranaa", "__vaishhnavi_", "shagunvermaaa_"]
+    "creators": [
+      "_.ri.ti.ka._",
+      "only_nijuuu",
+      "__kashafk",
+      "nishh.versee",
+      "tarusheerai",
+      "gaurikakhuranaa",
+      "__vaishhnavi_",
+      "shagunvermaaa_"
+    ],
+    "face_image_url_default": "https://raw.githubusercontent.com/pateldev914-sudo/ai-reel-bot/main/assets/faces/face_9.png"
   },
   "account_10": {
     "enabled": false,
@@ -97,6 +186,16 @@
     "history_file": "history_account_10.json",
     "queue_tag": "ready-queue-10",
     "stagger_seconds": 270,
-    "creators": ["_.ri.ti.ka._", "only_nijuuu", "__kashafk", "nishh.versee", "tarusheerai", "gaurikakhuranaa", "__vaishhnavi_", "shagunvermaaa_"]
+    "creators": [
+      "_.ri.ti.ka._",
+      "only_nijuuu",
+      "__kashafk",
+      "nishh.versee",
+      "tarusheerai",
+      "gaurikakhuranaa",
+      "__vaishhnavi_",
+      "shagunvermaaa_"
+    ],
+    "face_image_url_default": "https://raw.githubusercontent.com/pateldev914-sudo/ai-reel-bot/main/assets/faces/face_10.png"
   }
 }

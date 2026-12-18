@@ -26,8 +26,10 @@ def load_accounts(path: Path = CONFIG_PATH) -> dict[str, dict[str, Any]]:
         "history_file", "queue_tag", "stagger_seconds", "creators",
     }
     for account_id, config in data.items():
-        if not isinstance(config, dict) or set(config) != required:
+        if not isinstance(config, dict) or not required <= set(config) or set(config) - required - {'face_image_url_default'}:
             raise ValueError(f"{account_id} has an invalid configuration schema.")
+        if 'face_image_url_default' in config and not str(config['face_image_url_default']).startswith('https://'):
+            raise ValueError(f"{account_id}.face_image_url_default must be HTTPS.")
         if not isinstance(config["enabled"], bool):
             raise ValueError(f"{account_id}.enabled must be boolean.")
         if not isinstance(config["stagger_seconds"], int) or config["stagger_seconds"] < 0:

@@ -55,6 +55,8 @@ def activate_account_environment(account_id: str | None = None) -> tuple[str, di
         value = os.getenv(account[account_key], "").strip()
         if base_name == "IG_ACCESS_TOKEN" and not value:
             value = os.getenv("IG_ACCESS_TOKEN", "").strip()
+        if base_name == "FACE_IMAGE_URL" and not value:
+            value = account.get("face_image_url_default", "")
         os.environ[base_name] = value
     os.environ["APIFY_REEL_USERNAMES"] = ",".join(account["creators"])
     os.environ["ACCOUNT_HISTORY_FILE"] = account["history_file"]

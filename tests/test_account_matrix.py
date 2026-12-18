@@ -57,6 +57,20 @@ class AccountMatrixTests(unittest.TestCase):
             self.assertEqual(main._ready_queue_assets("gh-token", "ready-queue-7"), [])
         self.assertTrue(get.call_args.args[0].endswith("/releases/tags/ready-queue-7"))
 
+    def test_portrait_defaults_and_secret_override(self):
+        accounts = account_config.load_accounts()
+        self.assertNotIn("face_image_url_default", accounts["account_1"])
+        for number in range(2, 11):
+            expected = f"https://raw.githubusercontent.com/pateldev914-sudo/ai-reel-bot/main/assets/faces/face_{number}.png"
+            self.assertEqual(accounts[f"account_{number}"]["face_image_url_default"], expected)
+            self.assertTrue((ROOT / f"assets/faces/face_{number}.png").is_file())
+            with patch.dict(os.environ, {f"FACE_IMAGE_URL_{number}": "", "FACE_IMAGE_URL": ""}, clear=False):
+                main.activate_account_environment(f"account_{number}")
+                self.assertEqual(os.environ["FACE_IMAGE_URL"], expected)
+            with patch.dict(os.environ, {f"FACE_IMAGE_URL_{number}": "https://example.test/custom.png"}, clear=False):
+                main.activate_account_environment(f"account_{number}")
+                self.assertEqual(os.environ["FACE_IMAGE_URL"], "https://example.test/custom.png")
+
     def test_refresh_token_uses_selected_accounts_credentials_and_env_name(self):
         with tempfile.TemporaryDirectory() as temp:
             env_path = Path(temp) / "github_env"
