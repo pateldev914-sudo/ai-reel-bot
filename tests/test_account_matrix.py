@@ -20,7 +20,7 @@ class AccountMatrixTests(unittest.TestCase):
         creators = list(main.DEFAULT_REEL_USERNAMES)
         for index, (account_id, config) in enumerate(accounts.items(), start=1):
             self.assertEqual(config["creators"], creators)
-            self.assertEqual(config["enabled"], index == 1)
+            self.assertEqual(config["enabled"], index <= 4)
             self.assertEqual(config["ig_user_id_env"], "IG_USER_ID" if index == 1 else f"IG_USER_ID_{index}")
             self.assertEqual(config["ig_access_token_env"], "IG_ACCESS_TOKEN" if index == 1 else f"IG_ACCESS_TOKEN_{index}")
             self.assertEqual(config["face_image_url_env"], "FACE_IMAGE_URL" if index == 1 else f"FACE_IMAGE_URL_{index}")
@@ -56,6 +56,25 @@ class AccountMatrixTests(unittest.TestCase):
         with patch.object(main.requests, "get", return_value=response) as get:
             self.assertEqual(main._ready_queue_assets("gh-token", "ready-queue-7"), [])
         self.assertTrue(get.call_args.args[0].endswith("/releases/tags/ready-queue-7"))
+
+    def test_cross_account_history_excludes_posted_and_skipped_sources(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            (directory / "history_account_2.json").write_text(json.dumps({
+                "posted": [{"source_id": "posted-2"}],
+                "skipped": [{"source_id": "skipped-2"}],
+            }), encoding="utf-8")
+            ids = main._all_history_source_ids({"posted": [{"source_id": "posted-1"}]}, directory)
+            self.assertEqual(ids, {"posted-1", "posted-2", "skipped-2"})
+            assets = [{"id": 1, "name": "collab_posted-2.mp4"}, {"id": 2, "name": "fresh.mp4"}]
+            self.assertEqual(main._select_ready_queue_asset(assets, {}, ids), assets[1])
+
+    def test_invalid_other_history_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            (directory / "history_account_3.json").write_text("{broken", encoding="utf-8")
+            with self.assertRaises(main.PipelineError):
+                main._all_history_source_ids({}, directory)
 
     def test_portrait_defaults_and_secret_override(self):
         accounts = account_config.load_accounts()
@@ -99,15 +118,16 @@ class AccountMatrixTests(unittest.TestCase):
             ["python", str(ROOT / "account_config.py"), "--resolve", "all"], text=True
         )
         self.assertIn('account_matrix={"account_id":["account_1"]}', single)
-        self.assertIn('account_matrix={"account_id":["account_1"]}', all_enabled)
+        self.assertIn('account_matrix={"account_id":["account_1","account_2","account_3","account_4"]}', all_enabled)
         accounts = account_config.load_accounts()
-        accounts["account_3"]["enabled"] = True
+        accounts["account_2"]["enabled"] = False
+        accounts["account_4"]["enabled"] = False
         self.assertEqual(account_config.resolve_target_accounts("all", accounts), ["account_1", "account_3"])
         self.assertEqual(account_config.resolve_target_accounts("account_2", accounts), [])
         workflow = (ROOT / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
         self.assertIn("account_config.py --resolve", workflow)
         self.assertIn("fromJSON(needs.resolve-accounts.outputs.account_matrix)", workflow)
-        self.assertIn("max-parallel: 3", workflow)
+        self.assertIn("max-parallel: 1", workflow)
         self.assertNotIn("schedule:", workflow.split("permissions:", 1)[0])
 
     def test_notebook_prompts_account_and_uploads_to_its_queue(self):

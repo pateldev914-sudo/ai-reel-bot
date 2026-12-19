@@ -604,13 +604,14 @@ def _ready_queue_assets(token: str, queue_tag: str | None = None) -> list[dict[s
     )
 
 
-def _select_ready_queue_asset(assets: list[dict[str, Any]], history: dict[str, Any]) -> dict[str, Any] | None:
+def _select_ready_queue_asset(assets: list[dict[str, Any]], history: dict[str, Any],
+                              shared_ids: set[str] | None = None) -> dict[str, Any] | None:
     """Deduplicate queued items and prefer the filename class for the next ratio slot."""
     def source_id(asset: dict[str, Any]) -> str:
         stem = Path(str(asset.get("name", ""))).stem
         return stem[len("collab_"):] if stem.casefold().startswith("collab_") else stem
 
-    already_posted = _history_source_ids(history)
+    already_posted = _history_source_ids(history) | (shared_ids or set())
     already_posted_asset_ids = {
         str(row.get("queue_asset_id")) for row in history.get("posted", [])
         if isinstance(row, dict) and row.get("queue_asset_id") is not None
@@ -643,7 +644,7 @@ def run_queue_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
         raise PipelineError("GITHUB_TOKEN is required to read and remove ready-queue assets.")
     queue_tag = os.getenv("ACCOUNT_QUEUE_TAG", "ready-queue")
     assets = _ready_queue_assets(github_token, queue_tag)
-    asset = _select_ready_queue_asset(assets, history)
+    asset = _select_ready_queue_asset(assets, history, _all_history_source_ids(history))
     if asset is None:
         log.info("Queue empty for %s: falling back to automatic Reel discovery, face replacement, and publishing.", queue_tag)
         # Queue assets always take precedence. When none are available, require the
@@ -981,6 +982,13 @@ def _history_source_ids(history: dict[str, Any]) -> set[str]:
         for row in history.get(key, []):
             if isinstance(row, dict) and row.get("source_id"):
                 seen.add(str(row["source_id"]))
+    return seen
+
+def _all_history_source_ids(history: dict[str, Any], directory: Path = BASE_DIR) -> set[str]:
+    """Collect source IDs across account histories without changing their counters."""
+    seen = _history_source_ids(history)
+    for path in sorted(directory.glob("history*.json")):
+        seen.update(_history_source_ids(load_history(path)))
     return seen
 
 def _record_swap_skip(history: dict[str, Any], reel: dict[str, Any], error: Exception) -> None:
@@ -1428,7 +1436,7 @@ def selection_only(c: Config | None = None, history_path: Path = HISTORY_PATH) -
     """
     c = c or Config.from_env(live=False)
     history = load_history(history_path)
-    posted = _history_source_ids(history)
+    posted = _all_history_source_ids(history)
     try:
         reel = choose_reel(filter_creator_reels(
             fetch_trending_reels(c, int(history.get("creator_rotation_index", 0))), c.reel_usernames
@@ -1487,7 +1495,7 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     rotation_index = int(history.get("creator_rotation_index", 0)) % len(c.reel_usernames)
     history["creator_rotation_index"] = (rotation_index + 1) % len(c.reel_usernames)
     save_history(history, history_path)
-    posted = _history_source_ids(history)
+    posted = _all_history_source_ids(history)
     feed_items = filter_creator_reels(fetch_trending_reels(c, rotation_index), c.reel_usernames)
     candidates = choose_reel_candidates(feed_items, posted, limit=MAX_SWAP_CANDIDATES)
     if not candidates:
