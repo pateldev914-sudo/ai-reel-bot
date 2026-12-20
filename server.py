@@ -246,28 +246,89 @@ def _restore_face(frame, face, session):
     patch = cv2.warpAffine(restored, inverse, size, flags=cv2.INTER_LINEAR)
     return np.clip(frame.astype(np.float32) * (1-alpha) + patch.astype(np.float32) * alpha, 0, 255).astype(np.uint8)
 
+def _face_contour_mask(face, shape):
+    """Build a frame-sized inner-face mask from detected landmarks."""
+    height, width = shape[:2]
+    mask = np.zeros((height, width), dtype=np.uint8)
+    landmarks = getattr(face, 'landmark_2d_106', None)
+    points = np.asarray(landmarks, dtype=np.float32) if landmarks is not None else np.empty((0, 2))
+    if points.shape == (106, 2) and np.isfinite(points).all():
+        hull = cv2.convexHull(points.astype(np.float32)).reshape(-1, 2)
+        # Inset the hull slightly to avoid sampling beyond the visible jaw.
+        center = hull.mean(axis=0)
+        hull = center + (hull - center) * 0.97
+    else:
+        kps = np.asarray(getattr(face, 'kps', []), dtype=np.float32)
+        if kps.shape != (5, 2) or not np.isfinite(kps).all():
+            return mask
+        matrix, _ = cv2.estimateAffinePartial2D(FFHQ_512 / 512, kps, method=cv2.LMEDS)
+        if matrix is None:
+            return mask
+        # Five-point aligned inner-face boundary, used only without dense landmarks.
+        angles = np.linspace(0, 2*np.pi, 48, endpoint=False)
+        template = np.stack([0.5 + 0.29*np.cos(angles), 0.57 + 0.36*np.sin(angles)], axis=1)
+        hull = cv2.transform(template.astype(np.float32)[None], matrix)[0]
+    if len(hull) < 3 or not np.isfinite(hull).all():
+        return mask
+    hull = np.rint(hull).astype(np.int32)
+    hull[:, 0] = np.clip(hull[:, 0], 0, width-1)
+    hull[:, 1] = np.clip(hull[:, 1], 0, height-1)
+    cv2.fillConvexPoly(mask, hull, 255, lineType=cv2.LINE_AA)
+    return mask
+
 def _protect_face_blend(original, swapped, face):
-    """Limit paste-back to the inner face and protect non-skin foreground pixels."""
-    height, width = original.shape[:2]
-    x1, y1, x2, y2 = np.asarray(face.bbox, dtype=np.int32)
-    x1, y1, x2, y2 = max(0, x1), max(0, y1), min(width, x2), min(height, y2)
-    if x2-x1 < 4 or y2-y1 < 4:
+    """Protect likely foreground occlusions and blend within the facial contour."""
+    mask = _face_contour_mask(face, original.shape)
+    x, y, w, h = cv2.boundingRect(mask)
+    if w < 4 or h < 4:
         return original
-    roi = original[y1:y2, x1:x2]
-    rh, rw = roi.shape[:2]
-    yy, xx = np.ogrid[:rh, :rw]
-    ellipse = (((xx-rw*.5)/(rw*.40))**2 + ((yy-rh*.52)/(rh*.44))**2) <= 1
-    ycc = cv2.cvtColor(roi, cv2.COLOR_BGR2YCrCb)
-    skin = ((ycc[:, :, 0] > 25) & (ycc[:, :, 1] >= 125) & (ycc[:, :, 1] <= 190)
-            & (ycc[:, :, 2] >= 65) & (ycc[:, :, 2] <= 145)).astype(np.uint8)
-    # Keep eyes and lips inside the mask even when they do not match skin chroma.
-    points = np.asarray(face.kps, dtype=np.float32)
-    if points.shape == (5, 2):
-        for px, py in points:
-            cv2.circle(skin, (round(float(px-x1)), round(float(py-y1))), max(2, round(min(rw, rh)*.08)), 1, -1)
-    alpha = cv2.GaussianBlur((ellipse & (skin > 0)).astype(np.float32), (0, 0), max(1., min(rw, rh)*.015))[:, :, None]
+    # Restrict all filtering and cloning to a padded region.
+    pad = max(4, round(min(w, h)*0.06))
+    height, width = original.shape[:2]
+    left, top = max(0, x-pad), max(0, y-pad)
+    right, bottom = min(width, x+w+pad), min(height, y+h+pad)
+    target = original[top:bottom, left:right]
+    patch = swapped[top:bottom, left:right]
+    contour = mask[top:bottom, left:right].copy()
+    ycc = cv2.cvtColor(target, cv2.COLOR_BGR2YCrCb)
+    hsv = cv2.cvtColor(target, cv2.COLOR_BGR2HSV)
+    skin = ((ycc[:, :, 0] > 20) & (ycc[:, :, 1] >= 125) & (ycc[:, :, 1] <= 190)
+            & (ycc[:, :, 2] >= 65) & (ycc[:, :, 2] <= 145)
+            & (hsv[:, :, 1] < 220))
+    gray = cv2.cvtColor(target, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    gradient = cv2.magnitude(gx, gy)
+    # Preserve facial features so eyes and lips are not mistaken for occlusions.
+    features = np.zeros(contour.shape, dtype=np.uint8)
+    kps = np.asarray(getattr(face, 'kps', []), dtype=np.float32)
+    if kps.shape == (5, 2) and np.isfinite(kps).all():
+        radius = max(2, round(min(w, h)*0.09))
+        for px, py in kps:
+            cv2.circle(features, (round(float(px-left)), round(float(py-top))), radius, 255, -1)
+    edges = (gradient > 85) & (features == 0)
+    barriers = cv2.dilate(edges.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    # Non-skin pixels and strong edges retain the original foreground.
+    allowed = (skin | (features > 0)) & ~barriers
+    protection = cv2.GaussianBlur(allowed.astype(np.float32), (0, 0), 0.8)
+    contour = np.clip(contour.astype(np.float32) * protection, 0, 255).astype(np.uint8)
+    if cv2.countNonZero(contour) < 8:
+        return original
+    feather = cv2.GaussianBlur(contour.astype(np.float32)/255, (0, 0), max(1., min(w, h)*0.015))[:, :, None]
+    blended = np.clip(target.astype(np.float32)*(1-feather) + patch.astype(np.float32)*feather, 0, 255).astype(np.uint8)
+    # OpenCV requires a complete mask bounding box inside the destination.
+    bx, by, bw, bh = cv2.boundingRect(contour)
+    cx, cy = bx + bw//2, by + bh//2
+    safe = (bx > 0 and by > 0 and bx+bw < target.shape[1] and by+bh < target.shape[0])
+    if safe:
+        try:
+            cloned = cv2.seamlessClone(patch, target, contour, (cx, cy), cv2.NORMAL_CLONE)
+            # Keep the protected foreground and a soft outer boundary intact.
+            blended = np.clip(target.astype(np.float32)*(1-feather) + cloned.astype(np.float32)*feather, 0, 255).astype(np.uint8)
+        except cv2.error:
+            pass
     result = original.copy()
-    result[y1:y2, x1:x2] = np.clip(roi*(1-alpha) + swapped[y1:y2, x1:x2]*alpha, 0, 255).astype(np.uint8)
+    result[top:bottom, left:right] = blended
     return result
 
 def swap_video(source, image_file, silent, final, audio_source=None):

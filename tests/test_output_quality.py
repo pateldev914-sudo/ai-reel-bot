@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import cv2
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,6 +60,51 @@ class OutputQualityTests(unittest.TestCase):
         namespace["_smooth_face_keypoints"](face, [{"bbox": np.array([0, 0, 100, 100]),
                                                   "kps": np.zeros((5, 2))}])
         self.assertTrue(np.allclose(face.kps, 30.0))
+
+    def blend_helpers(self):
+        tree = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
+        nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef)
+                 and n.name in {"_face_contour_mask", "_protect_face_blend"}]
+        namespace = {"np": np, "cv2": cv2,
+                     "FFHQ_512": np.array([[.3769,.4686],[.6229,.4691],[.5012,.6133],
+                                           [.3931,.7254],[.6115,.7249]], dtype=np.float32)*512}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "server.py", "exec"), namespace)
+        return namespace
+
+    def test_dense_contour_follows_landmarks_and_five_point_fallback(self):
+        helpers = self.blend_helpers()
+        angles = np.linspace(0, 2*np.pi, 106, endpoint=False)
+        points = np.stack([40+15*np.cos(angles), 40+24*np.sin(angles)], axis=1).astype(np.float32)
+        face = SimpleNamespace(landmark_2d_106=points, kps=np.zeros((5, 2)))
+        mask = helpers["_face_contour_mask"](face, (80, 80, 3))
+        self.assertGreater(mask[40, 40], 0)
+        self.assertEqual(mask[40, 60], 0)
+        face.landmark_2d_106 = None
+        face.kps = helpers["FFHQ_512"] / 8
+        self.assertGreater(cv2.countNonZero(helpers["_face_contour_mask"](face, (80, 80, 3))), 0)
+
+    def test_foreground_non_skin_edge_is_protected(self):
+        helpers = self.blend_helpers()
+        angles = np.linspace(0, 2*np.pi, 106, endpoint=False)
+        face = SimpleNamespace(landmark_2d_106=np.stack([40+25*np.cos(angles), 40+28*np.sin(angles)], axis=1),
+                               kps=np.array([[30,30],[50,30],[40,40],[33,52],[47,52]]))
+        original = np.full((80,80,3), (100,140,180), dtype=np.uint8)
+        original[35:45, 15:65] = (20,20,20)
+        swapped = np.full_like(original, (110,150,190))
+        result = helpers["_protect_face_blend"](original, swapped, face)
+        self.assertTrue(np.allclose(result[40,40], original[40,40], atol=2))
+
+    def test_clone_and_border_fallback_do_not_throw(self):
+        helpers = self.blend_helpers()
+        angles = np.linspace(0, 2*np.pi, 106, endpoint=False)
+        original = np.full((80,80,3), (100,140,180), dtype=np.uint8)
+        swapped = np.full_like(original, (110,150,190))
+        for center in (40, 2):
+            face = SimpleNamespace(landmark_2d_106=np.stack([center+20*np.cos(angles), 40+25*np.sin(angles)], axis=1),
+                                   kps=np.array([[center-8,30],[center+8,30],[center,40],[center-5,52],[center+5,52]]))
+            self.assertEqual(helpers["_protect_face_blend"](original, swapped, face).shape, original.shape)
+        source = (ROOT / "server.py").read_text(encoding="utf-8")
+        self.assertIn("cv2.seamlessClone(patch, target, contour", source)
 
     def test_restoration_model_is_pinned_cached_and_used(self):
         source = (ROOT / "server.py").read_text(encoding="utf-8")
