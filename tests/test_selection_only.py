@@ -185,6 +185,11 @@ class InstagramTokenNormalizationTests(unittest.TestCase):
 
 
 class ApifyInputTests(unittest.TestCase):
+    def test_profile_discovery_requests_multiple_reels_per_creator(self):
+        payloads = main._profile_payloads(make_config())
+        self.assertEqual(len(payloads), 8)
+        self.assertTrue(all(p['resultsLimit'] == main.APIFY_PROFILE_RESULTS_LIMIT for p in payloads))
+        self.assertGreater(main.APIFY_PROFILE_RESULTS_LIMIT, 1)
     def test_exact_eight_creator_urls_no_search_or_hashtag_fallback(self):
         config = make_config()
         payload = main.apify_input(config)
@@ -216,7 +221,7 @@ class ApifyInputTests(unittest.TestCase):
     def test_direct_lookup_uses_posts_mode(self):
         payload = main.apify_input(make_config(), direct_urls=["https://www.instagram.com/reel/x/"])
         self.assertEqual(payload["resultsType"], "posts")
-        self.assertEqual(payload["resultsLimit"], 1)
+        self.assertEqual(payload["resultsLimit"], len(payload["directUrls"]))
 
 
 class ApifyRetryTests(unittest.TestCase):

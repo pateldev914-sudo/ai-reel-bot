@@ -34,6 +34,7 @@ MAX_SWAP_CANDIDATES = 5
 FACE_SWAP_FAILURE_STATUS = "skipped_no_face"
 APIFY_TIMEOUT_SECONDS = 60
 APIFY_MEMORY_MBYTES = 2048
+APIFY_PROFILE_RESULTS_LIMIT = 10
 SWAP_TIMEOUT_SECONDS = 1800
 HTTP_TIMEOUT = (20, 120)
 GRAPH_VERSION_DEFAULT = "v27.0"
@@ -729,7 +730,7 @@ def _profile_payloads(c: Config, rotation_index: int = 0) -> list[dict[str, Any]
         {
             "directUrls": [f"https://www.instagram.com/{username}/reels/"],
             "resultsType": "posts",
-            "resultsLimit": 1,
+            "resultsLimit": APIFY_PROFILE_RESULTS_LIMIT,
         }
         for username in rotated
     ]
@@ -845,7 +846,7 @@ def fetch_trending_reels(c: Config, rotation_index: int = 0) -> list[dict[str, A
             parsed.path.lower().startswith(prefix) for prefix in ("/p/", "/reel/", "/reels/", "/tv/")
         ) and url not in direct_urls:
             direct_urls.append(url)
-        if len(direct_urls) >= MAX_SWAP_CANDIDATES:
+        if len(direct_urls) >= APIFY_PROFILE_RESULTS_LIMIT * len(c.reel_usernames):
             break
     if direct_urls:
         details = _run_apify(c, apify_input(c, direct_urls=direct_urls), actor_id=c.actor_id,
@@ -930,6 +931,7 @@ def choose_reel_candidates(items: list[dict[str, Any]], posted_ids: set[str], *,
     except ValueError as exc:
         summary = ", ".join(f"{reason}={count}" for reason, count in sorted(rejection_counts.items()))
         if "No eligible" in str(exc):
+            log.warning("No eligible Reel candidates among %d records: %s.", len(items), summary or "no records")
             return []
         raise PipelineError(f"{exc} (candidate rejections: {summary or 'none'})") from exc
     # Keep the run-level contract explicit: the five candidates sent into the
