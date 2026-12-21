@@ -138,6 +138,7 @@ jobs:
       REPO_PAT: ${{ secrets.REPO_PAT }}
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       DISCOVERED_REELS_PATH: reel-discovery/discovered_reels.json
+      SHARED_DISCOVERY_FAILED: ${{ needs.discover-reels.result == 'failure' }}
       QUEUE_MODE: "true"
       HF_SKIP_HEAVY_STAGES: "true"
     steps:

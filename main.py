@@ -1344,6 +1344,11 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
                     continue
                 raise
             except hf_pipeline.HFPipelineError as exc:
+                # Preserve the local worker's specific rejection through the
+                # HF wrapper so content failures can advance to the next Reel.
+                cause = exc.__cause__
+                if isinstance(cause, PipelineError):
+                    raise PipelineError(str(cause)) from exc
                 raise PipelineError(str(exc)) from exc
         else:
             if last_quota_error is not None:
@@ -1569,6 +1574,8 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
         )
         log.info("Shared discovery supplied %d eligible candidates.", len(candidates))
     if not candidates:
+        if os.getenv("SHARED_DISCOVERY_FAILED", "").lower() == "true":
+            raise PipelineError("Shared discovery failed; refusing repeated per-account Apify requests.")
         feed_items = filter_creator_reels(fetch_trending_reels(c, rotation_index), c.reel_usernames)
         candidates = choose_reel_candidates(feed_items, posted, limit=MAX_SWAP_CANDIDATES)
     if not candidates:

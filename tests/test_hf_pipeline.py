@@ -373,6 +373,20 @@ class HFStageTests(unittest.TestCase):
                     client_factory=factory, file_handler=lambda path: path, output_dir=Path(temp),
                 )
 
+    def test_local_content_rejection_keeps_cause(self):
+        import main
+        with tempfile.TemporaryDirectory() as temp:
+            source, identity, _outfit, _motion, _face = self._make_files(temp)
+            def reject(*_):
+                raise main.PipelineError(main.INSUFFICIENT_FACE_MESSAGE)
+            with self.assertRaises(hf_pipeline.HFPipelineError) as caught:
+                hf_pipeline.run_space_pipeline(
+                    source, identity, outfit_space_id="", motion_space_id="", face_space_id="",
+                    local_cpu_fallback=reject, output_dir=Path(temp), skip_heavy_stages=True,
+                )
+            self.assertIsInstance(caught.exception.__cause__, main.PipelineError)
+            self.assertTrue(main._is_permanent_content_rejection(caught.exception.__cause__))
+
     def test_face_space_failure_uses_local_cpu_fallback_on_transferred_video(self):
         with tempfile.TemporaryDirectory() as temp:
             source, identity, outfit, motion, face = self._make_files(temp)

@@ -76,6 +76,15 @@ class RetryAndCaptionTests(unittest.TestCase):
                 main._run_apify(config(), {})
         post.assert_called_once()
 
+    def test_failed_shared_discovery_does_not_repeat_apify_per_account(self):
+        with tempfile.TemporaryDirectory() as temp, \
+             patch.dict(os.environ, {"SHARED_DISCOVERY_FAILED": "true", "DISCOVERED_REELS_PATH": ""}), \
+             patch.object(main, "_validate_instagram_token_at_start"), \
+             patch.object(main, "fetch_trending_reels") as fetch:
+            with self.assertRaisesRegex(main.PipelineError, "refusing repeated"):
+                main.run_pipeline(config(), Path(temp) / "history.json")
+            fetch.assert_not_called()
+
     def test_candidate_selection_is_bounded_to_five(self):
         items = [reel(f"candidate-{index}", 100 - index, "caption") for index in range(6)]
         with patch.object(main.reel_selection, "validate_public_mp4", return_value=True):
