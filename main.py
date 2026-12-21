@@ -948,8 +948,13 @@ def _fetch_business_discovery(c: Config, rotation_index: int = 0,
         if response.status_code != 200 or not isinstance(payload, dict):
             error = payload.get("error", {}) if isinstance(payload, dict) else {}
             error = error if isinstance(error, dict) else {}
-            log.warning("Business Discovery for %s failed (HTTP %s, code=%s, subcode=%s); continuing.",
-                        username, response.status_code, error.get("code"), error.get("error_subcode"))
+            message = str(error.get("message") or "no Meta error message")
+            for secret in (c.ig_access_token,):
+                if secret:
+                    message = message.replace(secret, "<redacted>")
+            message = re.sub(r"https?://\S+", "<url>", " ".join(message.split()))[:500]
+            log.warning("Business Discovery for %s failed (HTTP %s, code=%s, subcode=%s): %s; continuing.",
+                        username, response.status_code, error.get("code"), error.get("error_subcode"), message)
             continue
         discovery = payload.get("business_discovery")
         media = discovery.get("media") if isinstance(discovery, dict) else None
