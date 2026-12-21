@@ -107,7 +107,7 @@ class Config:
             if len(requested) != len(DEFAULT_REEL_USERNAMES) or {x.casefold() for x in requested} != {x.casefold() for x in DEFAULT_REEL_USERNAMES}:
                 raise PipelineError("APIFY_REEL_USERNAMES must match the exact eight-creator allowlist.")
         c = cls(
-            apify_token=os.getenv("APIFY_TOKEN", "").strip(),
+            apify_token=(_apify_tokens(os.getenv("APIFY_TOKENS", ""), os.getenv("APIFY_TOKEN", "")) or ("",))[0],
             actor_id=(os.getenv("APIFY_ACTOR_ID") or DEFAULT_APIFY_ACTOR_ID).strip(),
             search_mode="reel",
             keywords=(),
@@ -743,6 +743,25 @@ def _feed_payloads(c: Config, rotation_index: int = 0) -> list[dict[str, Any]]:
     """Build only allowlisted creator-profile inputs, in fair rotating order."""
     return _profile_payloads(c, rotation_index)
 
+def _apify_tokens(pool: str, fallback: str = "") -> tuple[str, ...]:
+    """Prefer the configured pool; never include credentials in diagnostics."""
+    tokens = [part.strip() for part in re.split(r"[,\n]+", pool) if part.strip()]
+    if not tokens and fallback.strip():
+        tokens = [fallback.strip()]
+    return tuple(dict.fromkeys(tokens))
+
+
+# Avoid reusing a token that has already hit a hard quota in this process.
+_apify_exhausted: set[str] = set()
+
+
+def _apify_quota_error(status: int, detail: Any) -> bool:
+    text = str(detail).casefold()
+    return status == 402 or (status == 403 and any(
+        phrase in text for phrase in ("quota", "usage hard limit", "usage limit", "credits exhausted")
+    ))
+
+
 def _run_apify(
     c: Config,
     payload: dict[str, Any],
@@ -752,48 +771,87 @@ def _run_apify(
 ) -> list[dict[str, Any]]:
     actor = quote((actor_id or c.actor_id).replace("/", "~"), safe="~")
     url = f"https://api.apify.com/v2/acts/{actor}/run-sync-get-dataset-items"
-    for attempt in range(3):
-        try:
-            r = requests.post(url, params={
-                    "clean": "true",
-                    "format": "json",
-                    "timeout": timeout_seconds,
-                    "memory": APIFY_MEMORY_MBYTES,
-                },
-                headers={"Authorization": f"Bearer {c.apify_token}"},
-                json=payload, timeout=(30, timeout_seconds + 30))
-        except requests.Timeout as exc:
-            raise PipelineError(f"Apify request timed out after {timeout_seconds} seconds: {exc}")
-        except requests.ConnectionError as exc:
-            if attempt < 2:
-                delay = (5, 15)[attempt]
-                log.warning("Apify transport attempt %d/3 failed; retrying in %ds: %s",
-                            attempt + 1, delay, exc)
-                time.sleep(delay)
-                continue
-            raise PipelineError(f"Apify request timed out or lost its connection after 3 attempts: {exc}")
-
-        if r.status_code >= 400:
+    tokens = _apify_tokens(os.getenv("APIFY_TOKENS", ""), c.apify_token or os.getenv("APIFY_TOKEN", ""))
+    if not tokens:
+        raise PipelineError("APIFY_TOKEN or APIFY_TOKENS is required.")
+    for token_index, token in enumerate(tokens, start=1):
+        fingerprint = hashlib.sha256(token.encode()).hexdigest()
+        if fingerprint in _apify_exhausted:
+            continue
+        for attempt in range(3):
             try:
-                error_data = r.json()
-                detail = error_data.get("error") or error_data.get("message") or error_data.get("type") or ""
-            except (ValueError, AttributeError):
-                detail = ""
-            transient = r.status_code in {425, 429} or r.status_code >= 500
-            if transient and attempt < 2:
-                delay = (5, 15)[attempt]
-                log.warning("Apify HTTP %d attempt %d/3 failed; retrying in %ds: %s",
-                            r.status_code, attempt + 1, delay, detail)
-                time.sleep(delay)
-                continue
-            raise PipelineError(f"Apify HTTP {r.status_code}: {str(detail)[:400] or 'no error detail'}.")
+                r = requests.post(url, params={
+                        "clean": "true", "format": "json", "timeout": timeout_seconds,
+                        "memory": APIFY_MEMORY_MBYTES,
+                    }, headers={"Authorization": f"Bearer {token}"},
+                    json=payload, timeout=(30, timeout_seconds + 30))
+            except requests.Timeout as exc:
+                raise PipelineError(f"Apify request timed out after {timeout_seconds} seconds.") from exc
+            except requests.ConnectionError as exc:
+                if attempt < 2:
+                    delay = (5, 15)[attempt]
+                    log.warning("Apify transport attempt %d/3 failed; retrying in %ds", attempt + 1, delay)
+                    time.sleep(delay)
+                    continue
+                raise PipelineError("Apify request lost its connection after 3 attempts.") from exc
 
-        data = r.json()
-        if isinstance(data, dict):
-            data = data.get("items") or data.get("data") or []
-        if not isinstance(data, list):
-            raise PipelineError("Apify response was not a list.")
-        return [x for x in data if isinstance(x, dict)]
+            if r.status_code >= 400:
+                try:
+                    detail = r.json()
+                except ValueError:
+                    detail = ""
+                if _apify_quota_error(r.status_code, detail):
+                    _apify_exhausted.add(fingerprint)
+                    log.warning("Apify token %d/%d reached its quota (HTTP %d); trying remaining tokens.",
+                                token_index, len(tokens), r.status_code)
+                    break
+                transient = r.status_code in {425, 429} or r.status_code >= 500
+                if transient and attempt < 2:
+                    delay = (5, 15)[attempt]
+                    log.warning("Apify HTTP %d attempt %d/3 failed; retrying in %ds",
+                                r.status_code, attempt + 1, delay)
+                    time.sleep(delay)
+                    continue
+                # Do not expose response bodies that may contain credentials.
+                raise PipelineError(f"Apify HTTP {r.status_code}: request rejected.")
+
+            data = r.json()
+            if isinstance(data, dict):
+                data = data.get("items") or data.get("data") or []
+            if not isinstance(data, list):
+                raise PipelineError("Apify response was not a list.")
+            return [x for x in data if isinstance(x, dict)]
+    raise PipelineError("Apify monthly usage hard limit exceeded for all configured tokens.")
+
+
+def _shared_discovery_path() -> Path | None:
+    value = os.getenv("DISCOVERED_REELS_PATH", "").strip()
+    return Path(value) if value else None
+
+
+def _load_shared_discovery() -> list[dict[str, Any]] | None:
+    path = _shared_discovery_path()
+    if path is None or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PipelineError("Shared discovery artifact could not be read.") from exc
+    if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+        raise PipelineError("Shared discovery artifact must contain a list of Reel records.")
+    return data
+
+
+def discover_reels(path: Path) -> None:
+    """Write one allowlisted discovery snapshot for the current workflow run."""
+    c = Config.from_env(live=False)
+    posted = _all_history_source_ids({})
+    items = filter_creator_reels(fetch_trending_reels(c), c.reel_usernames)
+    candidates = choose_reel_candidates(items, posted, limit=max(1, len(items)), validate_url=False)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps([item["raw"] for item in candidates], ensure_ascii=False), encoding="utf-8")
+    log.info("Shared discovery saved %d unposted Reel records.", len(candidates))
+
 
 def _is_transient_apify_error(exc: PipelineError) -> bool:
     message = str(exc)
@@ -1503,8 +1561,16 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     history["creator_rotation_index"] = (rotation_index + 1) % len(c.reel_usernames)
     save_history(history, history_path)
     posted = _all_history_source_ids(history)
-    feed_items = filter_creator_reels(fetch_trending_reels(c, rotation_index), c.reel_usernames)
-    candidates = choose_reel_candidates(feed_items, posted, limit=MAX_SWAP_CANDIDATES)
+    shared_items = _load_shared_discovery()
+    candidates = []
+    if shared_items is not None:
+        candidates = choose_reel_candidates(
+            filter_creator_reels(shared_items, c.reel_usernames), posted, limit=MAX_SWAP_CANDIDATES
+        )
+        log.info("Shared discovery supplied %d eligible candidates.", len(candidates))
+    if not candidates:
+        feed_items = filter_creator_reels(fetch_trending_reels(c, rotation_index), c.reel_usernames)
+        candidates = choose_reel_candidates(feed_items, posted, limit=MAX_SWAP_CANDIDATES)
     if not candidates:
         raise PipelineError("No eligible unposted Reel from the eight selected creators.")
 
@@ -1617,6 +1683,8 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fetch, face-swap, and publish one Instagram Reel.")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--discover-reels", type=Path, metavar="PATH",
+                      help="Write a shared, non-publishing Reel discovery artifact.")
     mode.add_argument("--dry-run", action="store_true", help="Validate locally without APIs or publishing.")
     mode.add_argument("--selection-only", action="store_true",
                       help="Real Apify fetch + selection + public MP4 reachability; no swap or publishing.")
@@ -1631,7 +1699,9 @@ def main() -> int:
             log.info("Skipping disabled account %s.", account_id)
             return 0
         history_path = selected_history_path(account)
-        if args.dry_run:
+        if args.discover_reels:
+            discover_reels(args.discover_reels)
+        elif args.dry_run:
             Config.from_env(live=False)
             dry_run()
         elif args.selection_only:

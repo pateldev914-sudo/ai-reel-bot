@@ -130,6 +130,54 @@ class AccountMatrixTests(unittest.TestCase):
         self.assertIn("max-parallel: 1", workflow)
         self.assertNotIn("schedule:", workflow.split("permissions:", 1)[0])
 
+    def test_shared_discovery_consumption_and_workflow(self):
+        import tempfile
+        from unittest.mock import patch
+        import main
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "discovered_reels.json"
+            item = {"shortCode": "fresh", "ownerUsername": main.DEFAULT_REEL_USERNAMES[0],
+                    "type": "Video", "videoUrl": "https://example.test/fresh.mp4", "duration": 12}
+            path.write_text(json.dumps([item]), encoding="utf-8")
+            with patch.dict(os.environ, {"DISCOVERED_REELS_PATH": str(path)}):
+                self.assertEqual(main._load_shared_discovery(), [item])
+                self.assertEqual(main.choose_reel_candidates(main._load_shared_discovery(), {"fresh"},
+                                                              validate_url=False), [])
+                self.assertEqual(main.choose_reel_candidates(main._load_shared_discovery(), set(),
+                                                              validate_url=False)[0]["id"], "fresh")
+        workflow = (ROOT / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
+        self.assertIn("  discover-reels:", workflow)
+        self.assertIn("actions/upload-artifact@v4", workflow)
+        self.assertIn("actions/download-artifact@v4", workflow)
+        self.assertIn("needs: [resolve-accounts, discover-reels]", workflow)
+
+    def test_pipeline_uses_shared_candidates_without_live_apify(self):
+        import tempfile
+        from unittest.mock import patch
+        import main
+        from test_creator_retry import config
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            artifact = root / "discovered_reels.json"
+            item = {"shortCode": "fresh", "ownerUsername": main.DEFAULT_REEL_USERNAMES[0],
+                    "type": "Video", "videoUrl": "https://example.test/fresh.mp4", "duration": 12}
+            artifact.write_text(json.dumps([item]), encoding="utf-8")
+            with patch.dict(os.environ, {"DISCOVERED_REELS_PATH": str(artifact)}), \
+                 patch.object(main, "_validate_instagram_token_at_start"), \
+                 patch.object(main, "fetch_trending_reels") as fetch, \
+                 patch.object(main.reel_selection, "validate_public_mp4", return_value=True), \
+                 patch.object(main, "_prepare_identity_image", return_value=root / "face.png"), \
+                 patch.object(main, "swap_face", return_value=""), \
+                 patch.object(main, "_upload_video_to_github_release", return_value=("https://example.test/v.mp4", 1)), \
+                 patch.object(main, "create_ig_reel_container", return_value="container"), \
+                 patch.object(main, "wait_for_ig_container"), \
+                 patch.object(main, "publish_ig_reel", return_value="media"), \
+                 patch.object(main, "_delete_release_asset"), \
+                 patch.dict(os.environ, {"GITHUB_TOKEN": "test"}):
+                self.assertEqual(main.run_pipeline(config(), root / "history.json"), "media")
+            fetch.assert_not_called()
+            self.assertEqual(json.loads((root / "history.json").read_text())["posted"][0]["source_id"], "fresh")
+
     def test_notebook_prompts_account_and_uploads_to_its_queue(self):
         notebook = json.loads((ROOT / "colab_batch_generator.ipynb").read_text(encoding="utf-8"))
         source = "\n".join("".join(cell.get("source", [])) for cell in notebook["cells"])

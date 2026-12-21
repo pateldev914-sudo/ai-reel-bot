@@ -47,6 +47,35 @@ class RetryAndCaptionTests(unittest.TestCase):
             self.assertEqual(len(main.fetch_trending_reels(config())), 1)
         self.assertEqual(run.call_count, 8)
 
+    def test_apify_token_pool_fails_over_on_quota(self):
+        class Response:
+            def __init__(self, status, payload):
+                self.status_code, self.payload = status, payload
+            def json(self):
+                return self.payload
+
+        for status in (402, 403):
+            with self.subTest(status=status), patch.dict(os.environ, {"APIFY_TOKENS": "first,second"}, clear=False), \
+                 patch.object(main, "_apify_exhausted", set()), \
+                 patch.object(main.requests, "post", side_effect=[
+                     Response(status, {"error": {"message": "Monthly usage hard limit exceeded"}}),
+                     Response(200, [{"id": "ok"}]),
+                     Response(200, [{"id": "again"}]),
+                 ]) as post:
+                self.assertEqual(main._run_apify(config(), {}), [{"id": "ok"}])
+                self.assertEqual(main._run_apify(config(), {}), [{"id": "again"}])
+                self.assertEqual([call.kwargs["headers"]["Authorization"] for call in post.call_args_list],
+                                 ["Bearer first", "Bearer second", "Bearer second"])
+
+    def test_non_quota_403_does_not_rotate(self):
+        response = type("Response", (), {"status_code": 403, "json": lambda self: {"message": "permission denied"}})()
+        with patch.dict(os.environ, {"APIFY_TOKENS": "first,second"}), \
+             patch.object(main, "_apify_exhausted", set()), \
+             patch.object(main.requests, "post", return_value=response) as post:
+            with self.assertRaisesRegex(main.PipelineError, "HTTP 403"):
+                main._run_apify(config(), {})
+        post.assert_called_once()
+
     def test_candidate_selection_is_bounded_to_five(self):
         items = [reel(f"candidate-{index}", 100 - index, "caption") for index in range(6)]
         with patch.object(main.reel_selection, "validate_public_mp4", return_value=True):
