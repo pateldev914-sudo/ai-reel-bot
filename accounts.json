@@ -79,7 +79,7 @@
     "face_image_url_default": "https://raw.githubusercontent.com/pateldev914-sudo/ai-reel-bot/main/assets/faces/face_4.png"
   },
   "account_5": {
-    "enabled": false,
+    "enabled": true,
     "ig_user_id_env": "IG_USER_ID_5",
     "ig_access_token_env": "IG_ACCESS_TOKEN_5",
     "face_image_url_env": "FACE_IMAGE_URL_5",
