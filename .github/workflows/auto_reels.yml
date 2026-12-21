@@ -17,7 +17,7 @@ on:
         description: "Target one account or all enabled accounts"
         required: true
         type: choice
-        default: account_1
+        default: all
         options:
           - account_1
           - account_2
@@ -52,7 +52,7 @@ jobs:
       - name: Resolve enabled account matrix
         id: resolve
         env:
-          ACCOUNT_SELECTOR: ${{ inputs.account_id || 'account_1' }}
+          ACCOUNT_SELECTOR: ${{ inputs.account_id || 'all' }}
         run: python account_config.py --resolve "$ACCOUNT_SELECTOR" >> "$GITHUB_OUTPUT"
 
   publish-reel:
@@ -232,7 +232,8 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add history*.json
+          history_file="$(python -c 'import json,os; print(json.load(open("accounts.json", encoding="utf-8"))[os.environ["ACCOUNT_ID"]]["history_file"])')"
+          if [ -f "$history_file" ]; then git add -- "$history_file"; fi
           if git diff --cached --quiet; then
             echo "No history changes to commit."
           else

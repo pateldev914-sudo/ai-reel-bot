@@ -33,6 +33,20 @@ def reel(code, plays, caption):
 
 
 class RetryAndCaptionTests(unittest.TestCase):
+    def test_apify_hard_limit_stops_further_creator_requests(self):
+        error = main.PipelineError("Apify HTTP 403: Monthly usage hard limit exceeded")
+        with patch.object(main, "_run_apify", side_effect=error) as run:
+            with self.assertRaisesRegex(main.PipelineError, "monthly usage hard limit exceeded"):
+                main.fetch_trending_reels(config())
+        run.assert_called_once()
+
+    def test_apify_transient_failure_still_tries_other_creators(self):
+        with patch.object(main, "_run_apify", side_effect=[
+            main.PipelineError("Apify HTTP 408: timed out"), [reel("available", 1, "caption")], *([[]] * 6)
+        ]) as run:
+            self.assertEqual(len(main.fetch_trending_reels(config())), 1)
+        self.assertEqual(run.call_count, 8)
+
     def test_candidate_selection_is_bounded_to_five(self):
         items = [reel(f"candidate-{index}", 100 - index, "caption") for index in range(6)]
         with patch.object(main.reel_selection, "validate_public_mp4", return_value=True):

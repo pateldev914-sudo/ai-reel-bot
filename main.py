@@ -818,6 +818,11 @@ def fetch_trending_reels(c: Config, rotation_index: int = 0) -> list[dict[str, A
         try:
             results = _run_apify(c, payload, actor_id=c.actor_id, timeout_seconds=APIFY_TIMEOUT_SECONDS)
         except PipelineError as exc:
+            if "monthly usage hard limit exceeded" in str(exc).casefold():
+                raise PipelineError(
+                    "Apify monthly usage hard limit exceeded. Replenish the account's quota "
+                    "or add a ready-queue asset before the next run."
+                ) from exc
             last_apify_error = exc
             log.warning("Apify creator source %s failed; trying the next allowlisted creator: %s", username, exc)
             continue
