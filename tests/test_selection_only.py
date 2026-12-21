@@ -184,6 +184,61 @@ class InstagramTokenNormalizationTests(unittest.TestCase):
         self.assertEqual(config.reel_usernames, main.DEFAULT_REEL_USERNAMES)
 
 
+class BusinessDiscoveryTests(unittest.TestCase):
+    def test_normalization_and_private_creator_resilience(self):
+        class Response:
+            def __init__(self, status, payload):
+                self.status_code, self.payload = status, payload
+            def json(self):
+                return self.payload
+
+        media = {"id": "123", "shortcode": "abc_1", "media_type": "VIDEO",
+                 "media_product_type": "REELS", "media_url": "https://cdn.example/video",
+                 "caption": "Style", "like_count": 12, "comments_count": 3, "timestamp": "2026-01-01"}
+        responses = [Response(400, {"error": {"code": 100, "error_subcode": 2207013}}),
+                     Response(200, {}), Response(200, {"business_discovery": {"media": {"data": [
+                         media, {**media, "id": "124", "media_url": "http://cdn.example/bad"},
+                         {**media, "id": "125", "media_type": "IMAGE", "media_product_type": "FEED"},
+                     ]}}}), *([Response(200, {})] * 5)]
+        with patch.object(main.requests, "get", side_effect=responses) as get, \
+             patch.object(main, "_probe_reel_duration", return_value=12):
+            items = main._fetch_business_discovery(make_config(), rotation_index=2)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["ownerUsername"], main.DEFAULT_REEL_USERNAMES[4])
+        self.assertEqual(items[0]["videoUrl"], media["media_url"])
+        self.assertEqual(items[0]["videoDuration"], 12)
+        self.assertEqual(items[0]["likesCount"], 12)
+        self.assertEqual(get.call_count, 8)
+        self.assertIn("business_discovery.username(", get.call_args_list[0].kwargs["params"]["fields"])
+
+    def test_optional_apify_only_when_discovery_empty(self):
+        config = dataclasses.replace(make_config(), apify_token="")
+        with patch.dict("os.environ", {"APIFY_TOKEN": "", "APIFY_TOKENS": ""}), \
+             patch.object(main, "_fetch_business_discovery", return_value=[]), \
+             patch.object(main, "_fetch_apify_reels") as apify:
+            self.assertEqual(main.fetch_trending_reels(config), [])
+            apify.assert_not_called()
+        with patch.dict("os.environ", {"APIFY_TOKENS": "fallback"}), \
+             patch.object(main, "_fetch_business_discovery", return_value=[]) as discovery, \
+             patch.object(main, "_fetch_apify_reels", return_value=[ITEM]) as apify:
+            self.assertEqual(main.fetch_trending_reels(config), [ITEM])
+            apify.assert_called_once()
+            discovery.return_value = [ITEM]
+            self.assertEqual(main.fetch_trending_reels(config), [ITEM])
+            apify.assert_called_once()
+
+    def test_posted_ids_and_invalid_urls_do_not_probe(self):
+        media = {"id": "123", "shortcode": "abc", "media_type": "VIDEO",
+                 "media_url": "https://cdn.example/video"}
+        class Response:
+            status_code = 200
+            def json(self):
+                return {"business_discovery": {"media": {"data": [media]}}}
+        with patch.object(main.requests, "get", return_value=Response()), \
+             patch.object(main, "_probe_reel_duration") as probe:
+            self.assertEqual(main._fetch_business_discovery(make_config(), posted_ids={"abc"}), [])
+            probe.assert_not_called()
+
 class ApifyInputTests(unittest.TestCase):
     def test_profile_discovery_requests_multiple_reels_per_creator(self):
         payloads = main._profile_payloads(make_config())
@@ -230,7 +285,7 @@ class ApifyRetryTests(unittest.TestCase):
         result = {**ITEM, "ownerUsername": main.DEFAULT_REEL_USERNAMES[1]}
         outcomes = [main.PipelineError("Apify HTTP 408"), [result], *([[]] * 6)]
         with patch.object(main, "_run_apify", side_effect=outcomes) as run:
-            items = main.fetch_trending_reels(config)
+            items = main._fetch_apify_reels(config)
         self.assertEqual(items, [result])
         self.assertEqual(run.call_count, 8)
         self.assertTrue(all("search" not in call.args[1] for call in run.call_args_list))

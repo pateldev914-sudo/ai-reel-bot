@@ -13,6 +13,25 @@ import main
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class DiscoveryWorkflowTests(unittest.TestCase):
+    def test_discovery_uses_master_instagram_credentials_without_required_apify(self):
+        workflow = (Path(main.__file__).resolve().parent / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
+        discovery = workflow.split("  discover-reels:", 1)[1].split("  publish-reel:", 1)[0]
+        self.assertIn("IG_USER_ID: ${{ secrets.IG_USER_ID }}", discovery)
+        self.assertIn("IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}", discovery)
+        self.assertIn("IG_GRAPH_API_VERSION:", discovery)
+        self.assertNotIn("Missing GitHub Actions secret: APIFY", workflow)
+
+    def test_live_config_does_not_require_apify(self):
+        env = {"APIFY_TOKEN": "", "APIFY_TOKENS": "", "IG_USER_ID": "123",
+               "IG_ACCESS_TOKEN": "EAAexample", "FACE_IMAGE_URL": "https://example.com/face.png",
+               "SWAP_API_KEY": "example", "SWAP_API_URL": "https://example.com/swap",
+               "ACCOUNT_ID": "account_1"}
+        with patch.dict(os.environ, env, clear=True):
+            config = main.Config.from_env(live=True)
+        self.assertEqual(config.apify_token, "")
+
+
 class AccountMatrixTests(unittest.TestCase):
     def test_accounts_schema_preserves_account_one_and_disables_accounts_two_to_ten(self):
         accounts = account_config.load_accounts()

@@ -9,7 +9,7 @@ on:
         type: boolean
         default: true
       selection_only:
-        description: "Real Apify fetch + selection + MP4 reachability only (no swap/publish). Uncheck dry_run."
+        description: "Meta discovery + selection + MP4 validation only (no swap/publish). Uncheck dry_run."
         required: true
         type: boolean
         default: false
@@ -60,6 +60,9 @@ jobs:
     if: inputs.dry_run == false && inputs.selection_only == false && needs.resolve-accounts.outputs.account_count != '0'
     runs-on: ubuntu-latest
     env:
+      IG_USER_ID: ${{ secrets.IG_USER_ID }}
+      IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+      IG_GRAPH_API_VERSION: ${{ vars.IG_GRAPH_API_VERSION || 'v27.0' }}
       APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
       APIFY_TOKENS: ${{ secrets.APIFY_TOKENS }}
       APIFY_ACTOR_ID: ${{ vars.APIFY_ACTOR_ID || 'apify~instagram-scraper' }}
@@ -73,6 +76,8 @@ jobs:
         with:
           python-version: "3.10"
       - run: python -m pip install -r requirements.txt
+      - name: Install video probe
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - name: Discover allowlisted Reels once
         run: python main.py --discover-reels discovered_reels.json
       - name: Share discovery snapshot
@@ -196,22 +201,24 @@ jobs:
           print(f"Required live secrets are present for {os.environ['ACCOUNT_ID']}.")
           PY
 
-      - name: Validate selection-only secret before spending runner time
+      - name: Validate selection-only credentials and video probe
         if: inputs.selection_only
         run: |
           python - <<'PY'
-          import os, sys
-          if not (os.getenv("APIFY_TOKEN", "").strip() or os.getenv("APIFY_TOKENS", "").strip()):
-              print("Missing GitHub Actions secret: APIFY_TOKEN or APIFY_TOKENS")
+          import main, os, sys
+          main.activate_account_environment()
+          missing = [name for name in ("IG_USER_ID", "IG_ACCESS_TOKEN") if not os.getenv(name, "").strip()]
+          if missing:
+              print("Missing Instagram credentials: " + ", ".join(missing))
               sys.exit(1)
-          print("An Apify credential is present.")
           PY
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
       - name: Manual dry-run
         if: inputs.dry_run && inputs.selection_only == false
         run: python main.py --dry-run --account-id "$ACCOUNT_ID"
 
-      - name: Manual selection-only (real Apify, no publishing)
+      - name: Manual selection-only (Meta discovery, no publishing)
         if: inputs.selection_only
         run: python main.py --selection-only --account-id "$ACCOUNT_ID"
 

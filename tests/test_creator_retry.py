@@ -33,18 +33,27 @@ def reel(code, plays, caption):
 
 
 class RetryAndCaptionTests(unittest.TestCase):
+    def test_discovery_without_apify_credentials(self):
+        from dataclasses import replace
+        config_without_apify = replace(config(), apify_token="")
+        with patch.dict(os.environ, {"APIFY_TOKEN": "", "APIFY_TOKENS": ""}), \
+             patch.object(main, "_fetch_business_discovery", return_value=[reel("ok", 1, "caption")]), \
+             patch.object(main, "_fetch_apify_reels") as apify:
+            self.assertEqual(main.fetch_trending_reels(config_without_apify)[0]["shortCode"], "ok")
+            apify.assert_not_called()
+
     def test_apify_hard_limit_stops_further_creator_requests(self):
         error = main.PipelineError("Apify HTTP 403: Monthly usage hard limit exceeded")
         with patch.object(main, "_run_apify", side_effect=error) as run:
             with self.assertRaisesRegex(main.PipelineError, "monthly usage hard limit exceeded"):
-                main.fetch_trending_reels(config())
+                main._fetch_apify_reels(config())
         run.assert_called_once()
 
     def test_apify_transient_failure_still_tries_other_creators(self):
         with patch.object(main, "_run_apify", side_effect=[
             main.PipelineError("Apify HTTP 408: timed out"), [reel("available", 1, "caption")], *([[]] * 6)
         ]) as run:
-            self.assertEqual(len(main.fetch_trending_reels(config())), 1)
+            self.assertEqual(len(main._fetch_apify_reels(config())), 1)
         self.assertEqual(run.call_count, 8)
 
     def test_apify_token_pool_fails_over_on_quota(self):

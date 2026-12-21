@@ -1,6 +1,7 @@
 from __future__ import annotations
-import argparse, hashlib, json, logging, mimetypes, os, re, shutil, struct, sys, tempfile, time, zlib
+import argparse, hashlib, json, logging, math, mimetypes, os, re, shutil, struct, subprocess, sys, tempfile, time, zlib
 from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -127,7 +128,7 @@ class Config:
             raise PipelineError("SWAP_PROVIDER must be fal, replicate, custom, or local.")
         if live:
             values = {
-                "APIFY_TOKEN": c.apify_token, "SWAP_API_KEY": c.swap_api_key,
+                "SWAP_API_KEY": c.swap_api_key,
                 "SWAP_API_URL": c.swap_api_url, "FACE_IMAGE_URL": c.face_image_url,
                 "IG_USER_ID": c.ig_user_id, "IG_ACCESS_TOKEN": c.ig_access_token,
             }
@@ -846,7 +847,7 @@ def discover_reels(path: Path) -> None:
     """Write one allowlisted discovery snapshot for the current workflow run."""
     c = Config.from_env(live=False)
     posted = _all_history_source_ids({})
-    items = filter_creator_reels(fetch_trending_reels(c), c.reel_usernames)
+    items = filter_creator_reels(fetch_trending_reels(c, posted_ids=posted), c.reel_usernames)
     candidates = choose_reel_candidates(items, posted, limit=max(1, len(items)), validate_url=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps([item["raw"] for item in candidates], ensure_ascii=False), encoding="utf-8")
@@ -864,9 +865,137 @@ def _is_transient_apify_error(exc: PipelineError) -> bool:
         ))
     )
 
-def fetch_trending_reels(c: Config, rotation_index: int = 0) -> list[dict[str, Any]]:
-    if not c.apify_token:
-        raise PipelineError("APIFY_TOKEN is required.")
+def _probe_reel_duration(media_url: str) -> float | None:
+    """Read the actual video duration. Graph business_discovery does not expose it."""
+    executable = shutil.which("ffprobe")
+    if not executable:
+        raise PipelineError("ffprobe is required for Instagram discovery. Install FFmpeg.")
+    try:
+        result = subprocess.run(
+            [executable, "-v", "error", "-protocol_whitelist", "https,tls,tcp,crypto",
+             "-show_entries", "format=duration:stream=codec_type,duration", "-of", "json", media_url],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        if result.returncode != 0:
+            return None
+        data = json.loads(result.stdout)
+        streams = data.get("streams") or []
+        if not any(stream.get("codec_type") == "video" for stream in streams):
+            return None
+        value = float((data.get("format") or {}).get("duration") or
+                      next((stream.get("duration") for stream in streams
+                            if stream.get("codec_type") == "video" and stream.get("duration")), 0))
+        return value if math.isfinite(value) and value > 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError):
+        return None
+
+
+def _normalize_business_media(media: dict[str, Any], username: str) -> dict[str, Any] | None:
+    if not isinstance(media, dict) or not (
+        str(media.get("media_type", "")).upper() == "VIDEO" or
+        str(media.get("media_product_type", "")).upper() == "REELS"
+    ):
+        return None
+    url = str(media.get("media_url") or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        return None
+    native_id = str(media.get("id") or "").strip()
+    shortcode = str(media.get("shortcode") or "").strip()
+    if not native_id and not shortcode:
+        return None
+    item = {"id": native_id or shortcode, "shortCode": shortcode or native_id,
+            "ownerUsername": username, "type": "Video", "productType": "clips",
+            "videoUrl": url, "caption": str(media.get("caption") or ""),
+            "likesCount": media.get("like_count") or 0,
+            "commentsCount": media.get("comments_count") or 0,
+            "timestamp": media.get("timestamp") or ""}
+    if shortcode and re.fullmatch(r"[A-Za-z0-9_-]+", shortcode):
+        item["url"] = f"https://www.instagram.com/reel/{shortcode}/"
+    return item
+
+
+def _fetch_business_discovery(c: Config, rotation_index: int = 0,
+                              posted_ids: set[str] | None = None) -> list[dict[str, Any]]:
+    if not c.ig_user_id or not c.ig_access_token:
+        raise PipelineError("Instagram discovery requires IG_USER_ID and IG_ACCESS_TOKEN.")
+    if c.ig_access_token.startswith("IGAA"):
+        raise PipelineError("Business Discovery requires a Facebook Login token with Instagram permissions.")
+    if not re.fullmatch(r"[0-9]+", c.ig_user_id):
+        raise PipelineError("Instagram discovery requires a numeric IG_USER_ID.")
+    posted_ids = posted_ids or set()
+    names = c.reel_usernames
+    start = rotation_index % len(names)
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for username in names[start:] + names[:start]:
+        fields = (f"business_discovery.username({username})"
+                  "{media.limit(12){id,shortcode,media_type,media_product_type,media_url,"
+                  "thumbnail_url,caption,like_count,comments_count,timestamp}}")
+        try:
+            response = requests.get(
+                f"https://graph.facebook.com/{c.graph_version}/{c.ig_user_id}",
+                params={"fields": fields},
+                headers={"Authorization": f"Bearer {c.ig_access_token}"}, timeout=HTTP_TIMEOUT,
+            )
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = {}
+        except requests.RequestException as exc:
+            log.warning("Business Discovery for %s failed (%s); continuing.", username, type(exc).__name__)
+            continue
+        if response.status_code != 200 or not isinstance(payload, dict):
+            error = payload.get("error", {}) if isinstance(payload, dict) else {}
+            error = error if isinstance(error, dict) else {}
+            log.warning("Business Discovery for %s failed (HTTP %s, code=%s, subcode=%s); continuing.",
+                        username, response.status_code, error.get("code"), error.get("error_subcode"))
+            continue
+        discovery = payload.get("business_discovery")
+        media = discovery.get("media") if isinstance(discovery, dict) else None
+        records = media.get("data") if isinstance(media, dict) else None
+        if not isinstance(records, list):
+            log.warning("Business Discovery returned no media for %s; continuing.", username)
+            continue
+        normalized = []
+        for record in records:
+            item = _normalize_business_media(record, username)
+            if not item:
+                continue
+            identifiers = {item["id"], item["shortCode"]}
+            if identifiers & (posted_ids | seen):
+                continue
+            seen.update(identifiers)
+            normalized.append(item)
+        count = 0
+        # Probe concurrently with a small bound so one slow CDN cannot stall discovery.
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            durations = executor.map(_probe_reel_duration, (item["videoUrl"] for item in normalized))
+            for item, duration in zip(normalized, durations):
+                if duration is None or duration < 1 or duration > MAX_REEL_SECONDS:
+                    continue
+                item["videoDuration"] = duration
+                items.append(item)
+                count += 1
+        log.info("Business Discovery found %d eligible videos for %s.", count, username)
+    return items
+
+
+def fetch_trending_reels(c: Config, rotation_index: int = 0,
+                         posted_ids: set[str] | None = None) -> list[dict[str, Any]]:
+    items = _fetch_business_discovery(c, rotation_index, posted_ids)
+    if items:
+        return items
+    if _apify_tokens(os.getenv("APIFY_TOKENS", ""), c.apify_token or os.getenv("APIFY_TOKEN", "")):
+        log.warning("Business Discovery returned no eligible videos; trying optional Apify fallback.")
+        return _fetch_apify_reels(c, rotation_index)
+    log.info("Business Discovery returned no eligible videos; Apify fallback is not configured.")
+    return []
+
+
+def _fetch_apify_reels(c: Config, rotation_index: int = 0) -> list[dict[str, Any]]:
+    if not (c.apify_token or os.getenv("APIFY_TOKENS", "").strip()):
+        raise PipelineError("APIFY_TOKEN or APIFY_TOKENS is required.")
     items: list[dict[str, Any]] = []
     last_apify_error: PipelineError | None = None
     owner_by_permalink: dict[str, str] = {}
@@ -1499,7 +1628,7 @@ def dry_run() -> None:
     log.info("DRY RUN PASS: exact creator allowlist, no hashtag fallback, and safe caption cleanup; no network calls.")
 
 def selection_only(c: Config | None = None, history_path: Path = HISTORY_PATH) -> dict[str, Any]:
-    """Real Apify fetch + selection + public-MP4 reachability only.
+    """Meta discovery + selection + public-MP4 reachability only.
 
     No face-swap, Instagram container/publish, or history write. Logs only
     reel id, duration, media domain and reachability (never a signed URL).
@@ -1509,7 +1638,7 @@ def selection_only(c: Config | None = None, history_path: Path = HISTORY_PATH) -
     posted = _all_history_source_ids(history)
     try:
         reel = choose_reel(filter_creator_reels(
-            fetch_trending_reels(c, int(history.get("creator_rotation_index", 0))), c.reel_usernames
+            fetch_trending_reels(c, int(history.get("creator_rotation_index", 0)), posted), c.reel_usernames
         ), posted)  # validate_url=True
     except PipelineError:
         log.info("selection_only reel_id=none duration=none domain=none reachable=false")
@@ -1573,10 +1702,10 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
             filter_creator_reels(shared_items, c.reel_usernames), posted, limit=MAX_SWAP_CANDIDATES
         )
         log.info("Shared discovery supplied %d eligible candidates.", len(candidates))
-    if not candidates:
+    if not candidates and shared_items is None:
         if os.getenv("SHARED_DISCOVERY_FAILED", "").lower() == "true":
-            raise PipelineError("Shared discovery failed; refusing repeated per-account Apify requests.")
-        feed_items = filter_creator_reels(fetch_trending_reels(c, rotation_index), c.reel_usernames)
+            raise PipelineError("Shared discovery failed; refusing repeated per-account discovery requests.")
+        feed_items = filter_creator_reels(fetch_trending_reels(c, rotation_index, posted), c.reel_usernames)
         candidates = choose_reel_candidates(feed_items, posted, limit=MAX_SWAP_CANDIDATES)
     if not candidates:
         raise PipelineError("No eligible unposted Reel from the eight selected creators.")
@@ -1595,8 +1724,9 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
             log.info("Face-swap candidate %d/%d: Reel %s (%.2f seconds).",
                      index, len(candidates), reel["id"], reel["duration"])
             try:
+                source_media_url = video_url(reel["raw"]) or reel["url"]
                 swapped_url = swap_face(
-                    reel["url"], c.face_image_url, c, caption, identity_image_path=identity_image,
+                    source_media_url, c.face_image_url, c, caption, identity_image_path=identity_image,
                     hf_token_index=hf_token_index, hf_token_index_callback=persist_hf_token_index,
                 )
             except (PipelineError, ValueError, RuntimeError, requests.RequestException) as exc:
