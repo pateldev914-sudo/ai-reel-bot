@@ -1311,12 +1311,12 @@ def build_seo_caption(is_collab: bool = False, seed: str = "", post_number: int 
         ),
     }
     tag_sets = {
-        "festive": ("#IndianFashion #SareeStyle #FestiveLook #VirtualCreator", "#EthnicWear #SareeInspo #FestiveStyle #VirtualCreator"),
-        "streetwear": ("#StreetwearIndia #DenimStyle #CasualOutfit #VirtualCreator", "#OOTDIndia #StreetStyle #DenimInspo #VirtualCreator"),
-        "party": ("#PartyWear #GlamStyle #EveningLook #VirtualCreator", "#PartyOutfit #IndianFashion #StyleInspo #VirtualCreator"),
-        "beauty": ("#GRWM #BeautyIndia #SoftGlam #VirtualCreator", "#MakeupInspo #BeautyCreator #OOTDIndia #VirtualCreator"),
-        "lifestyle": ("#AestheticReels #LifestyleIndia #StyleInspo #VirtualCreator", "#IndianFashion #DailyStyle #OOTDIndia #VirtualCreator"),
-        "fashion": ("#IndianFashion #OOTDIndia #StyleInspo #VirtualCreator", "#OutfitIdeas #FashionCreator #AestheticReels #VirtualCreator"),
+        "festive": ("#IndianFashion #SareeStyle #FestiveLook #OOTDIndia", "#EthnicWear #SareeInspo #FestiveStyle #OOTDIndia"),
+        "streetwear": ("#StreetwearIndia #DenimStyle #CasualOutfit #OOTDIndia", "#OOTDIndia #StreetStyle #DenimInspo #IndianFashion"),
+        "party": ("#PartyWear #GlamStyle #EveningLook #OOTDIndia", "#PartyOutfit #IndianFashion #StyleInspo #OOTDIndia"),
+        "beauty": ("#GRWM #BeautyIndia #SoftGlam #OOTDIndia", "#MakeupInspo #BeautyCreator #OOTDIndia #IndianFashion"),
+        "lifestyle": ("#AestheticReels #LifestyleIndia #StyleInspo #OOTDIndia", "#IndianFashion #DailyStyle #OOTDIndia #StyleInspo"),
+        "fashion": ("#IndianFashion #OOTDIndia #StyleInspo #OutfitIdeas", "#OutfitIdeas #FashionCreator #AestheticReels #OOTDIndia"),
     }
     index = (sequence - 1) % len(hooks[category])
     lines = [hooks[category][index]]

@@ -281,7 +281,8 @@ class RetryAndCaptionTests(unittest.TestCase):
             tags = [word for word in caption.split() if word.startswith("#")]
             self.assertGreaterEqual(len(tags), 3)
             self.assertLessEqual(len(tags), 5)
-            self.assertIn("#VirtualCreator", tags)
+            self.assertIn("#OOTDIndia", tags)
+            self.assertNotIn("#VirtualCreator", tags)
 
     def test_caption_strips_mentions_preserves_safe_hashtags_and_falls_back(self):
         self.assertEqual(main.clean_caption("New look by @creator! #fashion #reels"),

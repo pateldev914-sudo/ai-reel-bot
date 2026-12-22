@@ -41,7 +41,8 @@ class QueueModeTests(unittest.TestCase):
         hashtags = [word for word in lines[-1].split() if word.startswith("#")]
         self.assertGreaterEqual(len(hashtags), 3)
         self.assertLessEqual(len(hashtags), 5)
-        self.assertIn("#VirtualCreator", hashtags)
+        self.assertIn("#OOTDIndia", hashtags)
+        self.assertNotIn("#VirtualCreator", hashtags)
         viral = main.build_seo_caption(False, "streetwear denim", 1)
         self.assertIn("streetwear", viral.casefold())
         self.assertNotIn("AI virtual creator styling showcase", viral)
