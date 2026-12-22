@@ -331,6 +331,36 @@ def _protect_face_blend(original, swapped, face):
     result[top:bottom, left:right] = blended
     return result
 
+def _leading_black_trim_frames(cap, fps, max_seconds=0.2, threshold=8.0):
+    """Skip only a short black fade at the head and leave later frames untouched."""
+    limit = max(1, int(round(float(fps) * max_seconds)))
+    first_visible = None
+    for index in range(limit + 1):
+        ok, frame = cap.read()
+        if not ok:
+            break
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if float(np.mean(gray)) >= threshold:
+            first_visible = index
+            break
+    if first_visible is None or first_visible == 0:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        return 0
+    if not cap.set(cv2.CAP_PROP_POS_FRAMES, first_visible):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        return 0
+    return first_visible
+
+
+def _polish_frame(frame):
+    """Apply restrained full-resolution sharpening and vibrance without resizing."""
+    blurred = cv2.GaussianBlur(frame, (0, 0), 0.8)
+    crisp = cv2.addWeighted(frame, 1.10, blurred, -0.10, 0)
+    hsv = cv2.cvtColor(crisp, cv2.COLOR_BGR2HSV)
+    hsv[:, :, 1] = np.clip(hsv[:, :, 1].astype(np.float32) * 1.025, 0, 255).astype(np.uint8)
+    return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+
+
 def swap_video(source, image_file, silent, final, audio_source=None):
     audio_source = audio_source or source
     final.unlink(missing_ok=True)
@@ -349,6 +379,8 @@ def swap_video(source, image_file, silent, final, audio_source=None):
         cap.release(); raise ValueError('Source video has invalid FPS or dimensions.')
     if reported and reported/fps > MAX_SECONDS+0.1:
         cap.release(); raise ValueError('Source exceeds 90 seconds; no trimming was performed.')
+    trim_frames = _leading_black_trim_frames(cap, fps)
+    audio_offset = trim_frames / fps
     if max(width, height) > MAX_LONG_EDGE:
         scale = MAX_LONG_EDGE/max(width, height)
         width, height = round(width*scale/2)*2, round(height*scale/2)*2
@@ -378,6 +410,7 @@ def swap_video(source, image_file, silent, final, audio_source=None):
                     frame_swapped = True
             previous_tracks = next_tracks
             if frame_swapped: swapped_frames += 1
+            frame = _polish_frame(frame)
             writer.write(frame); total_frames += 1
     finally:
         cap.release(); writer.release()
@@ -388,9 +421,11 @@ def swap_video(source, image_file, silent, final, audio_source=None):
         raise
     duration = total_frames/fps
     source_has_audio = _has_audio_stream(audio_source)
-    cmd = [imageio_ffmpeg.get_ffmpeg_exe(), '-y', '-hide_banner', '-loglevel', 'error', '-i', str(silent), '-i', str(audio_source),
+    cmd = [imageio_ffmpeg.get_ffmpeg_exe(), '-y', '-hide_banner', '-loglevel', 'error',
+           '-i', str(silent), '-ss', f'{audio_offset:.6f}', '-i', str(audio_source),
            '-map', '0:v:0', '-map', '1:a?', '-c:v', 'libx264', '-preset', 'medium', '-crf', '18', '-pix_fmt', 'yuv420p',
-           '-c:a', 'aac', '-b:a', '192k', '-t', f'{duration:.6f}', '-movflags', '+faststart', str(final)]
+           '-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-af', 'aresample=async=1:first_pts=0',
+           '-t', f'{duration:.6f}', '-movflags', '+faststart', str(final)]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if result.returncode or not final.exists() or not final.stat().st_size:
         final.unlink(missing_ok=True)

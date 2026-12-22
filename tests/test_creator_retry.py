@@ -266,6 +266,23 @@ class RetryAndCaptionTests(unittest.TestCase):
             history = json.loads(history_path.read_text(encoding="utf-8"))
             self.assertEqual(history["skipped"], [])
 
+    def test_dynamic_captions_follow_source_vibe_and_rotate_between_posts(self):
+        festive = main.build_seo_caption(seed="Saree festive ethnic wear", post_number=21)
+        festive_next = main.build_seo_caption(seed="Saree festive ethnic wear", post_number=22)
+        street = main.build_seo_caption(seed="denim streetwear casual", post_number=23)
+        beauty = main.build_seo_caption(seed="GRWM skincare makeup", post_number=24,
+                                        persona="beauty lifestyle")
+        self.assertNotEqual(festive, festive_next)
+        self.assertNotEqual(festive_next, street)
+        self.assertIn("saree", festive.casefold())
+        self.assertIn("streetwear", street.casefold())
+        self.assertIn("grwm", beauty.casefold())
+        for caption in (festive, festive_next, street, beauty):
+            tags = [word for word in caption.split() if word.startswith("#")]
+            self.assertGreaterEqual(len(tags), 3)
+            self.assertLessEqual(len(tags), 5)
+            self.assertIn("#VirtualCreator", tags)
+
     def test_caption_strips_mentions_preserves_safe_hashtags_and_falls_back(self):
         self.assertEqual(main.clean_caption("New look by @creator! #fashion #reels"),
                          "New look by #fashion #reels")

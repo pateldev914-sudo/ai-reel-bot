@@ -19,6 +19,49 @@ class OutputQualityTests(unittest.TestCase):
         self.assertIn("'-pix_fmt', 'yuv420p'", source)
         self.assertIn("'-c:a', 'aac', '-b:a', '192k'", source)
 
+    def test_short_black_leading_fade_is_trimmed_and_long_black_opening_is_kept(self):
+        tree = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
+        node = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                    and n.name == "_leading_black_trim_frames")
+        class Capture:
+            def __init__(self, frames):
+                self.frames, self.position, self.seek = frames, 0, None
+            def read(self):
+                if self.position >= len(self.frames):
+                    return False, None
+                frame = self.frames[self.position]
+                self.position += 1
+                return True, frame
+            def set(self, prop, value):
+                self.position, self.seek = int(value), int(value)
+                return True
+        namespace = {"cv2": cv2, "np": np}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "server.py", "exec"), namespace)
+        black = np.zeros((20, 20, 3), dtype=np.uint8)
+        visible = np.full((20, 20, 3), 80, dtype=np.uint8)
+        cap = Capture([black, black, black, visible, visible])
+        self.assertEqual(namespace["_leading_black_trim_frames"](cap, 30), 3)
+        self.assertEqual(cap.position, 3)
+        long_black = Capture([black] * 20 + [visible])
+        self.assertEqual(namespace["_leading_black_trim_frames"](long_black, 30), 0)
+        self.assertEqual(long_black.position, 0)
+
+    def test_crispness_polish_preserves_native_hd_shape_and_audio_offset(self):
+        source = (ROOT / "server.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        node = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                    and n.name == "_polish_frame")
+        namespace = {"cv2": cv2, "np": np}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "server.py", "exec"), namespace)
+        frame = np.full((1920, 1080, 3), (50, 120, 200), dtype=np.uint8)
+        polished = namespace["_polish_frame"](frame)
+        self.assertEqual(polished.shape, (1920, 1080, 3))
+        self.assertTrue(np.isfinite(polished).all())
+        self.assertIn("audio_offset = trim_frames / fps", source)
+        self.assertIn("'-ss', f'{audio_offset:.6f}'", source)
+        self.assertIn("'-ac', '2'", source)
+        self.assertIn("'-af', 'aresample=async=1:first_pts=0'", source)
+
     def test_workflow_is_dispatch_only_with_no_native_schedule(self):
         workflow = (ROOT / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
         triggers = workflow.split("permissions:", 1)[0]

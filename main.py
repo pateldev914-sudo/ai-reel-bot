@@ -661,7 +661,8 @@ def run_queue_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     next_number = int(history.get("published_count", len(history.get("posted", [])))) + 1
     collab_slot = is_collab_post(next_number - 1)
     caption = build_seo_caption(
-        is_collab=collab_slot, seed=str(asset.get("label") or ""), post_number=next_number
+        is_collab=collab_slot, seed=str(asset.get("label") or ""), post_number=next_number,
+        persona=os.getenv("ACCOUNT_PERSONA", "")
     )
     container_id = create_ig_reel_container(c, video_url, caption)
     wait_for_ig_container(c, container_id)
@@ -1149,30 +1150,76 @@ def is_collab_post(published_count: int) -> bool:
     return next_number % 10 in {0, 5}
 
 
-def build_seo_caption(is_collab: bool = False, seed: str = "", post_number: int = 1) -> str:
-    """Create a concise, mention-free fashion discovery caption for a queued Reel."""
-    hooks = (
-        "Save this outfit inspo for your next outing ✨",
-        "Send this to your bestie who needs this look 👗",
-        "Save this look for your next style moodboard ✨",
-        "Share this outfit idea with someone who loves fashion 💌",
+def build_seo_caption(is_collab: bool = False, seed: str = "", post_number: int = 1,
+                     persona: str = "") -> str:
+    """Build a rotating caption from public source cues and optional account persona."""
+    sequence = max(1, int(post_number))
+    cues = f"{clean_caption(seed, fallback='')} {persona}".casefold()
+    categories = (
+        ("festive", ("saree", "sari", "ethnic", "festive", "lehenga", "kurta")),
+        ("streetwear", ("streetwear", "denim", "sneaker", "casual", "jeans", "oversized")),
+        ("party", ("party", "glam", "evening", "night out", "dress", "heels")),
+        ("beauty", ("beauty", "grwm", "makeup", "skincare", "glow", "lipstick")),
+        ("lifestyle", ("aesthetic", "lifestyle", "coffee", "travel", "morning", "vibe")),
     )
-    hook = hooks[(max(1, int(post_number)) - 1) % len(hooks)]
-    seed_text = clean_caption(seed, fallback="")
-    seed_lower = seed_text.casefold()
-    if any(term in seed_lower for term in ("saree", "sari", "ethnic", "festive")):
-        keywords = "Indian ethnic wear, festive saree styling, and elegant outfit ideas."
-    elif any(term in seed_lower for term in ("streetwear", "sneaker", "casual")):
-        keywords = "Modern streetwear outfit ideas, everyday styling, and aesthetic fashion."
-    else:
-        keywords = "Indian fashion styling, modern outfit ideas, and aesthetic Reel inspiration."
-
-    lines = [hook, keywords]
+    category = next((name for name, terms in categories if any(term in cues for term in terms)), "fashion")
+    hooks = {
+        "festive": (
+            "Indian festive fashion, styled for your next celebration ✨ Save this look for outfit inspo.",
+            "Saree styling idea for festive season ✨ Save this Indian ethnic wear look.",
+            "Indian ethnic wear with a festive finish ✨ Keep this styling inspo saved.",
+            "Festive saree styling inspo ✨ Send this look to someone planning an outfit.",
+            "A fresh Indian festive look ✨ Save it for your next celebration.",
+        ),
+        "streetwear": (
+            "Modern streetwear outfit idea ✨ Save this casual look for later.",
+            "Denim styling inspo for an easy everyday fit ✨ Save this look.",
+            "Casual Indian street style ✨ Send this outfit idea to your style friend.",
+            "Everyday streetwear with a clean finish ✨ Keep this fit inspo handy.",
+            "A relaxed denim outfit idea ✨ Save it for your next styling day.",
+        ),
+        "party": (
+            "Party outfit inspo with a glam finish ✨ Save this look for later.",
+            "Evening wear styling idea ✨ Send this look to your going-out friend.",
+            "A polished party look ✨ Save it for your next night out.",
+            "Glam outfit inspiration for the evening ✨ Keep this look saved.",
+            "Party styling with a little extra shine ✨ Save this outfit idea.",
+        ),
+        "beauty": (
+            "GRWM beauty and outfit inspo ✨ Save this look for your next get-ready day.",
+            "Everyday makeup with a soft glam finish ✨ Keep this beauty inspo saved.",
+            "Beauty and lifestyle styling idea ✨ Send this GRWM look to a friend.",
+            "A fresh makeup and outfit mood ✨ Save it for your next GRWM.",
+            "Soft glam beauty inspo ✨ Keep this look handy for later.",
+        ),
+        "lifestyle": (
+            "Aesthetic lifestyle and outfit inspo ✨ Save this mood for later.",
+            "Everyday fashion with an easy lifestyle feel ✨ Send this look to a friend.",
+            "A little style inspiration for your day ✨ Keep this look saved.",
+            "Fashion and lifestyle moodboard inspo ✨ Save this idea for later.",
+            "A soft aesthetic outfit moment ✨ Share this styling mood with a friend.",
+        ),
+        "fashion": (
+            "Indian fashion and outfit styling inspo ✨ Save this look for later.",
+            "A modern outfit idea with an aesthetic finish ✨ Send it to a style friend.",
+            "Fashion creator styling inspiration ✨ Keep this look saved for later.",
+            "A fresh Indian fashion mood ✨ Save this outfit idea for another day.",
+            "Everyday style inspo with a polished finish ✨ Share this look with a friend.",
+        ),
+    }
+    tag_sets = {
+        "festive": ("#IndianFashion #SareeStyle #FestiveLook #VirtualCreator", "#EthnicWear #SareeInspo #FestiveStyle #VirtualCreator"),
+        "streetwear": ("#StreetwearIndia #DenimStyle #CasualOutfit #VirtualCreator", "#OOTDIndia #StreetStyle #DenimInspo #VirtualCreator"),
+        "party": ("#PartyWear #GlamStyle #EveningLook #VirtualCreator", "#PartyOutfit #IndianFashion #StyleInspo #VirtualCreator"),
+        "beauty": ("#GRWM #BeautyIndia #SoftGlam #VirtualCreator", "#MakeupInspo #BeautyCreator #OOTDIndia #VirtualCreator"),
+        "lifestyle": ("#AestheticReels #LifestyleIndia #StyleInspo #VirtualCreator", "#IndianFashion #DailyStyle #OOTDIndia #VirtualCreator"),
+        "fashion": ("#IndianFashion #OOTDIndia #StyleInspo #VirtualCreator", "#OutfitIdeas #FashionCreator #AestheticReels #VirtualCreator"),
+    }
+    index = (sequence - 1) % len(hooks[category])
+    lines = [hooks[category][index]]
     if is_collab:
-        lines.append(
-            "AI-generated styling showcase; product details are illustrative, not a personal review or sponsorship claim."
-        )
-    lines.append("#fashion #style #ootd #indianfashion #ootdindia #aestheticreels #outfitideas")
+        lines.append("AI virtual creator styling showcase.")
+    lines.append(tag_sets[category][(sequence - 1) % 2])
     return "\n".join(lines)
 
 def _history_source_ids(history: dict[str, Any]) -> set[str]:
@@ -1766,7 +1813,8 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     next_number = int(history.get("published_count", len(history.get("posted", [])))) + 1
     collab_slot = is_collab_post(next_number - 1)
     caption = build_seo_caption(
-        is_collab=collab_slot, seed=caption, post_number=next_number
+        is_collab=collab_slot, seed=caption, post_number=next_number,
+        persona=os.getenv("ACCOUNT_PERSONA", "")
     )
     log.info("Face-swap passed. Output file: static/output.mp4")
 

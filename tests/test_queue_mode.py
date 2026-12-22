@@ -30,20 +30,22 @@ class QueueModeTests(unittest.TestCase):
         self.assertEqual(main._select_ready_queue_asset(assets, {"posted": [], "published_count": 0}), assets[0])
         self.assertEqual(main._select_ready_queue_asset([assets[0]], {"posted": [], "published_count": 4}), assets[0])
 
-    def test_seo_caption_has_hook_keywords_transparent_collab_disclosure_and_seven_hashtags(self):
+    def test_seo_caption_matches_vibe_discloses_virtual_creator_and_limits_hashtags(self):
         caption = main.build_seo_caption(True, "@brand festive saree styling", 5)
         lines = caption.splitlines()
-        self.assertEqual(len(lines), 4)
-        self.assertTrue(lines[0].startswith(("Save", "Send", "Share")))
-        self.assertIn("Indian ethnic wear", lines[1])
-        self.assertIn("AI-generated styling showcase", lines[2])
-        self.assertIn("not a personal review or sponsorship claim", lines[2])
+        self.assertEqual(len(lines), 3)
+        self.assertIn("festive", lines[0].casefold())
+        self.assertTrue(any(term in lines[0].casefold() for term in ("saree", "festive", "ethnic")))
+        self.assertIn("AI virtual creator styling showcase", lines[1])
         self.assertNotIn("@", caption)
-        hashtags = [word for word in lines[3].split() if word.startswith("#")]
-        self.assertGreaterEqual(len(hashtags), 6)
-        self.assertLessEqual(len(hashtags), 8)
-        viral = main.build_seo_caption(False, "", 1)
-        self.assertNotIn("AI-generated styling showcase", viral)
+        hashtags = [word for word in lines[-1].split() if word.startswith("#")]
+        self.assertGreaterEqual(len(hashtags), 3)
+        self.assertLessEqual(len(hashtags), 5)
+        self.assertIn("#VirtualCreator", hashtags)
+        viral = main.build_seo_caption(False, "streetwear denim", 1)
+        self.assertIn("streetwear", viral.casefold())
+        self.assertNotIn("AI virtual creator styling showcase", viral)
+        self.assertIn("#DenimStyle", viral)
 
     def test_reel_container_requests_feed_sharing_and_thumbnail_offset(self):
         response = type("Response", (), {"status_code": 200, "json": lambda self: {"id": "container-1"}})()
@@ -100,7 +102,7 @@ class QueueModeTests(unittest.TestCase):
 
             create.assert_called_once()
             self.assertEqual(create.call_args.args[1], asset["browser_download_url"])
-            self.assertIn("AI-generated styling showcase", create.call_args.args[2])
+            self.assertIn("AI virtual creator styling showcase", create.call_args.args[2])
             wait.assert_called_once_with(queue_config(), "container")
             publish.assert_called_once_with(queue_config(), "container")
             delete.assert_called_once_with("gh-test", 42)
