@@ -147,35 +147,131 @@ def _face_iou(a, b):
     area_b = max(0.0, b[2]-b[0]) * max(0.0, b[3]-b[1])
     return intersection / max(area_a + area_b - intersection, 1.0)
 
-def _smooth_face_keypoints(face, previous_tracks, used_tracks=None, alpha=0.25):
-    """EMA-smooth keypoints only when a nearby track plausibly represents the same face."""
+ONE_EURO_MIN_CUTOFF = 1.0
+ONE_EURO_BETA = 0.05
+ONE_EURO_D_CUTOFF = 1.0
+SCENE_CUT_JUMP_RATIO = 0.35
+
+
+def _one_euro_alpha(cutoff, dt):
+    """Low-pass alpha for a cutoff frequency (Hz) at frame interval dt (s)."""
+    cutoff = np.maximum(np.asarray(cutoff, dtype=np.float32), 1e-6)
+    tau = 1.0 / (2.0 * np.pi * cutoff)
+    return 1.0 / (1.0 + tau / max(float(dt), 1e-9))
+
+
+class OneEuroFilter2D:
+    """2D One-Euro adaptive low-pass filter (Casiez et al., CHI 2012).
+
+    A low min_cutoff suppresses static detector wobble while the cutoff rises
+    with the low-passed speed (beta * |dx|), so fast head turns are tracked
+    with negligible latency instead of the lag of a fixed EMA.
+    """
+
+    def __init__(self, min_cutoff=ONE_EURO_MIN_CUTOFF, beta=ONE_EURO_BETA,
+                 d_cutoff=ONE_EURO_D_CUTOFF):
+        self.min_cutoff = float(min_cutoff)
+        self.beta = float(beta)
+        self.d_cutoff = float(d_cutoff)
+        self.reset()
+
+    def reset(self):
+        self._x = None
+        self._raw = None
+        self._dx = None
+        self._t = None
+        return self
+
+    def filter(self, points, timestamp):
+        points = np.asarray(points, dtype=np.float32)
+        if points.size == 0:
+            return points.copy()
+        if self._x is None or self._x.shape != points.shape:
+            self._x = points.copy()
+            self._raw = points.copy()
+            self._dx = np.zeros_like(points)
+            self._t = float(timestamp)
+            return self._x.copy()
+        dt = float(timestamp) - self._t
+        if dt <= 1e-9:
+            return self._x.copy()
+        raw_dx = (points - self._raw) / dt
+        alpha_d = _one_euro_alpha(self.d_cutoff, dt)
+        self._dx = alpha_d * raw_dx + (1.0 - alpha_d) * self._dx
+        cutoff = self.min_cutoff + self.beta * np.abs(self._dx)
+        alpha = _one_euro_alpha(cutoff, dt)
+        self._x = alpha * points + (1.0 - alpha) * self._x
+        self._raw = points.copy()
+        self._t = float(timestamp)
+        return self._x.copy()
+
+
+def _smooth_face_keypoints(face, previous_tracks, used_tracks=None, frame_width=None, timestamp=0.0,
+                           reset_ratio=SCENE_CUT_JUMP_RATIO,
+                           min_cutoff=ONE_EURO_MIN_CUTOFF, beta=ONE_EURO_BETA,
+                           d_cutoff=ONE_EURO_D_CUTOFF):
+    """Apply a per-face 2D One-Euro filter to keypoints and 106 landmarks.
+
+    Filter state travels with the face track and is reset only on a genuine
+    scene cut (detected face centre jumping > 35% of frame width).
+    """
     used_tracks = used_tracks if used_tracks is not None else set()
     bbox = np.asarray(face.bbox, dtype=np.float32)
     keypoints = np.asarray(face.kps, dtype=np.float32)
+    landmarks = getattr(face, 'landmark_2d_106', None)
+    landmarks = np.asarray(landmarks, dtype=np.float32) if landmarks is not None else None
+    if landmarks is not None and (landmarks.shape != (106, 2) or not np.isfinite(landmarks).all()):
+        landmarks = None
+    center = (bbox[:2] + bbox[2:]) / 2.0
+    diagonal = max(float(np.linalg.norm(bbox[2:] - bbox[:2])), 1.0)
+    width_px = max(float(frame_width), 1.0) if frame_width is not None else None
     candidates = []
     for index, previous in enumerate(previous_tracks):
         if index in used_tracks:
             continue
         old_box = np.asarray(previous['bbox'], dtype=np.float32)
-        old_center = (old_box[:2] + old_box[2:]) / 2
-        center = (bbox[:2] + bbox[2:]) / 2
-        diagonal = max(float(np.linalg.norm(bbox[2:] - bbox[:2])), 1.0)
-        center_distance = float(np.linalg.norm(center - old_center)) / diagonal
-        old_size = np.maximum(old_box[2:] - old_box[:2], 1)
-        size = np.maximum(bbox[2:] - bbox[:2], 1)
+        old_center = (old_box[:2] + old_box[2:]) / 2.0
+        jump_px = float(np.linalg.norm(center - old_center))
+        center_distance = jump_px / diagonal
+        old_size = np.maximum(old_box[2:] - old_box[:2], 1.0)
+        size = np.maximum(bbox[2:] - bbox[:2], 1.0)
         area_ratio = float(np.prod(old_size) / np.prod(size))
         overlap = _face_iou(bbox, old_box)
-        if (overlap >= 0.15 or center_distance <= 0.20) and 0.5 <= area_ratio <= 2.0:
-            candidates.append((overlap - center_distance * 0.1, index, previous, center_distance))
+        # Keep tracking through fast head turns (up to 35% of frame width) so
+        # moderate jumps never discard the adaptive filter state. Larger jumps
+        # still pair with the previous track, but are flagged as scene cuts.
+        if 0.5 <= area_ratio <= 2.0 and (width_px is not None or overlap >= 0.15 or center_distance <= 0.20):
+            candidates.append((overlap - center_distance * 0.1, index, previous, jump_px))
+    previous = None
+    jump_px = 0.0
     if candidates:
-        _, index, previous, velocity = max(candidates, key=lambda item: item[0])
-        old_points = np.asarray(previous['kps'], dtype=np.float32)
-        if old_points.shape == keypoints.shape:
-            if velocity <= 0.08:
-                face.kps = alpha * old_points + (1.0 - alpha) * keypoints
-            used_tracks.add(index)
-            keypoints = np.asarray(face.kps, dtype=np.float32)
-    return {'bbox': bbox.copy(), 'kps': keypoints.copy()}
+        _, index, previous, jump_px = max(candidates, key=lambda item: item[0])
+        used_tracks.add(index)
+    scene_cut = (previous is not None and width_px is not None
+                 and jump_px > reset_ratio * width_px)
+    if (previous is None or scene_cut or 'kps_filter' not in previous
+            or 'landmark_filter' not in previous):
+        kps_filter = OneEuroFilter2D(min_cutoff, beta, d_cutoff)
+        landmark_filter = OneEuroFilter2D(min_cutoff, beta, d_cutoff)
+    else:
+        kps_filter = previous['kps_filter']
+        landmark_filter = previous['landmark_filter']
+    filtered_kps = kps_filter.filter(keypoints, timestamp)
+    face.kps = np.asarray(filtered_kps, dtype=np.float32)
+    filtered_landmarks = None
+    if landmarks is not None:
+        filtered_landmarks = landmark_filter.filter(landmarks, timestamp)
+        face.landmark_2d_106 = np.asarray(filtered_landmarks, dtype=np.float32)
+    return {
+        'bbox': bbox.copy(),
+        'kps': np.asarray(face.kps, dtype=np.float32).copy(),
+        'center': center.copy(),
+        'landmark_2d_106': None if filtered_landmarks is None else np.asarray(filtered_landmarks, dtype=np.float32).copy(),
+        'kps_filter': kps_filter,
+        'landmark_filter': landmark_filter,
+        'timestamp': float(timestamp),
+        'scene_cut': bool(scene_cut),
+    }
 
 def _match_face_skin_tone(target_frame, swapped_frame, face, strength=0.7):
     """Match swapped face luminance/chroma to the target and feather the correction."""
@@ -276,20 +372,45 @@ def _face_contour_mask(face, shape):
     cv2.fillConvexPoly(mask, hull, 255, lineType=cv2.LINE_AA)
     return mask
 
+LAB_MATCH_STRENGTH = 0.85
+BLEND_EDGE_BAND_RATIO = 0.12
+
+def _match_face_lab(target, patch, sample_mask, strength=LAB_MATCH_STRENGTH):
+    """Match patch luminance and skin chroma to the target in CIELAB space."""
+    if sample_mask is None or int(np.count_nonzero(sample_mask)) < 12:
+        return patch
+    target_lab = cv2.cvtColor(target, cv2.COLOR_BGR2LAB).astype(np.float32)
+    patch_lab = cv2.cvtColor(patch, cv2.COLOR_BGR2LAB).astype(np.float32)
+    target_values = target_lab[sample_mask]
+    patch_values = patch_lab[sample_mask]
+    target_mean, target_std = target_values.mean(axis=0), target_values.std(axis=0)
+    patch_mean, patch_std = patch_values.mean(axis=0), np.maximum(patch_values.std(axis=0), 1.0)
+    scale = np.clip(target_std / patch_std, 0.5, 2.0)
+    matched = (patch_lab - patch_mean) * scale + target_mean
+    matched = patch_lab * (1.0 - strength) + matched * strength
+    matched = np.clip(matched, 0.0, 255.0).astype(np.uint8)
+    return cv2.cvtColor(matched, cv2.COLOR_LAB2BGR)
+
 def _protect_face_blend(original, swapped, face):
-    """Protect likely foreground occlusions and blend within the facial contour."""
+    """LAB-match and feathered-alpha composite the swap strictly inside the jawline.
+
+    The 106-landmark contour is a hard boundary. Inside it, skin luminance and
+    chroma are matched to the surrounding target in LAB space, then composited
+    with a solid 1.0 inner core and a Gaussian-feathered outer 12% edge.
+    Foreground edges (fingers, hair) stay protected from the swap.
+    """
     mask = _face_contour_mask(face, original.shape)
     x, y, w, h = cv2.boundingRect(mask)
     if w < 4 or h < 4:
         return original
-    # Restrict all filtering and cloning to a padded region.
+    # Restrict all filtering and blending to a padded region.
     pad = max(4, round(min(w, h)*0.06))
     height, width = original.shape[:2]
     left, top = max(0, x-pad), max(0, y-pad)
     right, bottom = min(width, x+w+pad), min(height, y+h+pad)
     target = original[top:bottom, left:right]
     patch = swapped[top:bottom, left:right]
-    contour = mask[top:bottom, left:right].copy()
+    contour = mask[top:bottom, left:right]
     ycc = cv2.cvtColor(target, cv2.COLOR_BGR2YCrCb)
     hsv = cv2.cvtColor(target, cv2.COLOR_BGR2HSV)
     skin = ((ycc[:, :, 0] > 20) & (ycc[:, :, 1] >= 125) & (ycc[:, :, 1] <= 190)
@@ -300,33 +421,46 @@ def _protect_face_blend(original, swapped, face):
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     gradient = cv2.magnitude(gx, gy)
     # Preserve facial features so eyes and lips are not mistaken for occlusions.
+    # Only eyes and mouth corners get a skin-test exemption; the nose stays
+    # under normal skin/edge protection so dark occluders (fingers, hair)
+    # crossing the face centre cannot bleed through.
     features = np.zeros(contour.shape, dtype=np.uint8)
     kps = np.asarray(getattr(face, 'kps', []), dtype=np.float32)
     if kps.shape == (5, 2) and np.isfinite(kps).all():
         radius = max(2, round(min(w, h)*0.09))
-        for px, py in kps:
+        for index in (0, 1, 3, 4):
+            px, py = kps[index]
             cv2.circle(features, (round(float(px-left)), round(float(py-top))), radius, 255, -1)
     edges = (gradient > 85) & (features == 0)
     barriers = cv2.dilate(edges.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-    # Non-skin pixels and strong edges retain the original foreground.
+    # Non-skin pixels and strong edges (fingers, hair) retain the original foreground.
     allowed = (skin | (features > 0)) & ~barriers
     protection = cv2.GaussianBlur(allowed.astype(np.float32), (0, 0), 0.8)
-    contour = np.clip(contour.astype(np.float32) * protection, 0, 255).astype(np.uint8)
-    if cv2.countNonZero(contour) < 8:
+    inside = contour > 0
+    if not np.any(inside & (protection > 0.05)):
         return original
-    feather = cv2.GaussianBlur(contour.astype(np.float32)/255, (0, 0), max(1., min(w, h)*0.015))[:, :, None]
-    blended = np.clip(target.astype(np.float32)*(1-feather) + patch.astype(np.float32)*feather, 0, 255).astype(np.uint8)
-    # OpenCV requires a complete mask bounding box inside the destination.
-    bx, by, bw, bh = cv2.boundingRect(contour)
-    cx, cy = bx + bw//2, by + bh//2
-    safe = (bx > 0 and by > 0 and bx+bw < target.shape[1] and by+bh < target.shape[0])
-    if safe:
-        try:
-            cloned = cv2.seamlessClone(patch, target, contour, (cx, cy), cv2.NORMAL_CLONE)
-            # Keep the protected foreground and a soft outer boundary intact.
-            blended = np.clip(target.astype(np.float32)*(1-feather) + cloned.astype(np.float32)*feather, 0, 255).astype(np.uint8)
-        except cv2.error:
-            pass
+    # Match skin tone + luminance in LAB, sampled only inside the 106-pt contour.
+    sample_mask = inside & allowed
+    if int(sample_mask.sum()) < 12:
+        sample_mask = inside
+    matched = _match_face_lab(target, patch, sample_mask)
+    # Multi-scale feather: ramp inward from the contour boundary across the
+    # outer 12% edge band, then combine fine + coarse Gaussian blur passes.
+    inside_u8 = inside.astype(np.uint8)
+    dist = cv2.distanceTransform(inside_u8, cv2.DIST_L2, 5)
+    edge_band = max(2.0, min(w, h) * BLEND_EDGE_BAND_RATIO)
+    ramp = np.clip(dist / edge_band, 0.0, 1.0)
+    ramp = ramp * ramp * (3.0 - 2.0 * ramp)
+    fine = cv2.GaussianBlur(ramp, (0, 0), max(0.8, edge_band * 0.18))
+    coarse = cv2.GaussianBlur(ramp, (0, 0), max(1.5, edge_band * 0.45))
+    feather = np.clip(0.65 * fine + 0.35 * coarse, 0.0, 1.0)
+    feather = np.where(dist >= edge_band, 1.0, feather)
+    # Hard-clip to the landmark contour so the swap never bleeds outside the
+    # jawline, and multiply by occlusion protection for fingers/hair.
+    alpha = feather * inside_u8.astype(np.float32) * protection
+    alpha = np.clip(alpha, 0.0, 1.0)[:, :, None]
+    blended = np.clip(target.astype(np.float32)*(1.0-alpha) + matched.astype(np.float32)*alpha,
+                      0, 255).astype(np.uint8)
     result = original.copy()
     result[top:bottom, left:right] = blended
     return result
@@ -401,7 +535,9 @@ def swap_video(source, image_file, silent, final, audio_source=None):
             next_tracks = []
             used_tracks = set()
             for target_face in analysis.get(frame) or []:
-                next_tracks.append(_smooth_face_keypoints(target_face, previous_tracks, used_tracks))
+                next_tracks.append(_smooth_face_keypoints(
+                    target_face, previous_tracks, used_tracks,
+                    frame_width=width, timestamp=total_frames / fps))
                 swapped_frame = model.get(frame, target_face, source_face, paste_back=True)
                 if swapped_frame is not None:
                     restored_frame = _restore_face(swapped_frame, target_face, restorer)
