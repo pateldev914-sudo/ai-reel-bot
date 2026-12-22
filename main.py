@@ -890,28 +890,111 @@ def _probe_reel_duration(media_url: str) -> float | None:
         return None
 
 
+_INSTAGRAM_PERMALINK_PATH = re.compile(r"^/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)/?$")
+
+
+def _instagram_shortcode_from_permalink(permalink: Any) -> str:
+    """Return the Reel shortcode from a public Instagram permalink, or ''."""
+    value = str(permalink or "").strip()
+    parsed = urlparse(value)
+    if parsed.scheme != "https" or parsed.hostname not in {"instagram.com", "www.instagram.com"}:
+        return ""
+    if parsed.username or parsed.password:
+        return ""
+    match = _INSTAGRAM_PERMALINK_PATH.fullmatch(parsed.path)
+    return match.group(1) if match else ""
+
+
+class _YtDlpQuietLogger:
+    def debug(self, message: str) -> None:
+        pass
+
+    def info(self, message: str) -> None:
+        pass
+
+    def warning(self, message: str) -> None:
+        pass
+
+    def error(self, message: str) -> None:
+        pass
+
+
+def _resolve_permalink_video(permalink: str) -> str:
+    """Resolve a public Instagram Reel permalink to a direct HTTPS MP4 URL with yt-dlp."""
+    if not _instagram_shortcode_from_permalink(permalink):
+        raise PipelineError("Reel permalink is not a public Instagram URL.")
+    try:
+        import yt_dlp
+    except ImportError:
+        raise PipelineError("yt-dlp is required to resolve Reels from permalinks.") from None
+    options = {
+        "quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
+        "format": "best[ext=mp4]/best", "socket_timeout": 30, "http_headers": DOWNLOAD_HEADERS,
+        "logger": _YtDlpQuietLogger(),
+    }
+    try:
+        with yt_dlp.YoutubeDL(options) as downloader:
+            info = downloader.extract_info(permalink, download=False)
+    except Exception as exc:
+        raise PipelineError(f"yt-dlp could not resolve permalink ({type(exc).__name__}).") from None
+    if isinstance(info, dict) and info.get("entries"):
+        info = next((entry for entry in info["entries"] if isinstance(entry, dict)), None)
+    if not isinstance(info, dict) or str(info.get("ext") or "").lower() != "mp4":
+        raise PipelineError("yt-dlp did not return an MP4 video for permalink.")
+    formats = info.get("requested_formats") if isinstance(info.get("requested_formats"), list) else []
+    candidates = [str(fmt.get("url") or "") for fmt in formats if isinstance(fmt, dict)
+                  and str(fmt.get("vcodec") or "none").lower() != "none"]
+    candidates.append(str(info.get("url") or ""))
+    for candidate in candidates:
+        parsed = urlparse(candidate.strip())
+        if parsed.scheme == "https" and parsed.hostname and not parsed.username and not parsed.password:
+            return candidate.strip()
+    raise PipelineError("yt-dlp returned no direct HTTPS video URL for permalink.")
+
+
+def _resolve_permalink_or_empty(permalink: str) -> str:
+    for attempt in range(3):
+        try:
+            return _resolve_permalink_video(permalink)
+        except PipelineError:
+            if attempt < 2:
+                time.sleep((1.5, 4.0)[attempt])
+    return ""
+
+
 def _normalize_business_media(media: dict[str, Any], username: str) -> dict[str, Any] | None:
     if not isinstance(media, dict) or not (
         str(media.get("media_type", "")).upper() == "VIDEO" or
         str(media.get("media_product_type", "")).upper() == "REELS"
     ):
         return None
-    url = str(media.get("media_url") or "").strip()
-    parsed = urlparse(url)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+    media_url = str(media.get("media_url") or "").strip()
+    permalink = str(media.get("permalink") or "").strip()
+    permalink_shortcode = _instagram_shortcode_from_permalink(permalink)
+    shortcode = permalink_shortcode or str(media.get("shortcode") or "").strip()
+    if shortcode and not re.fullmatch(r"[A-Za-z0-9_-]+", shortcode):
+        shortcode = ""
+    if media_url:
+        parsed = urlparse(media_url)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+            return None
+    elif not permalink_shortcode:
+        # Meta omits media_url for Reels; accept a public permalink and resolve the MP4 later.
         return None
     native_id = str(media.get("id") or "").strip()
-    shortcode = str(media.get("shortcode") or "").strip()
     if not native_id and not shortcode:
         return None
     item = {"id": native_id or shortcode, "shortCode": shortcode or native_id,
             "ownerUsername": username, "type": "Video", "productType": "clips",
-            "videoUrl": url, "caption": str(media.get("caption") or ""),
+            "videoUrl": media_url, "caption": str(media.get("caption") or ""),
             "likesCount": media.get("like_count") or 0,
             "commentsCount": media.get("comments_count") or 0,
-            "timestamp": media.get("timestamp") or ""}
-    if shortcode and re.fullmatch(r"[A-Za-z0-9_-]+", shortcode):
+            "timestamp": media.get("timestamp") or "",
+            "thumbnailUrl": str(media.get("thumbnail_url") or "")}
+    if shortcode:
         item["url"] = f"https://www.instagram.com/reel/{shortcode}/"
+    if not media_url:
+        item["permalink"] = item.get("url") or permalink
     return item
 
 
@@ -930,7 +1013,7 @@ def _fetch_business_discovery(c: Config, rotation_index: int = 0,
     seen: set[str] = set()
     for username in names[start:] + names[:start]:
         fields = (f"business_discovery.username({username})"
-                  "{media.limit(12){id,shortcode,media_type,media_product_type,media_url,"
+                  "{media.limit(12){id,permalink,media_type,media_product_type,media_url,"
                   "thumbnail_url,caption,like_count,comments_count,timestamp}}")
         try:
             response = requests.get(
@@ -972,6 +1055,26 @@ def _fetch_business_discovery(c: Config, rotation_index: int = 0,
                 continue
             seen.update(identifiers)
             normalized.append(item)
+        if any(not item.get("videoUrl") for item in normalized):
+            # Meta omits media_url for Reels; resolve those from their public permalinks at a
+            # gentle concurrency so Instagram does not rate-limit anonymous yt-dlp lookups.
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                resolved_urls = list(executor.map(
+                    _resolve_permalink_or_empty,
+                    (item.get("permalink") or item.get("url") or ""
+                     for item in normalized if not item.get("videoUrl")),
+                ))
+            resolved = iter(resolved_urls)
+            for item in normalized:
+                if item.get("videoUrl"):
+                    continue
+                url = next(resolved)
+                if url:
+                    item["videoUrl"] = url
+                else:
+                    log.warning("Business Discovery could not resolve Reel %s from its permalink; continuing.",
+                                item["id"])
+            normalized = [item for item in normalized if item.get("videoUrl")]
         count = 0
         # Probe concurrently with a small bound so one slow CDN cannot stall discovery.
         with ThreadPoolExecutor(max_workers=4) as executor:
