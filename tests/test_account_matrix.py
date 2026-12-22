@@ -1,7 +1,9 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -33,13 +35,13 @@ class DiscoveryWorkflowTests(unittest.TestCase):
 
 
 class AccountMatrixTests(unittest.TestCase):
-    def test_accounts_schema_preserves_account_one_and_disables_accounts_two_to_ten(self):
+    def test_accounts_schema_enables_accounts_one_to_five_and_disables_six_to_ten(self):
         accounts = account_config.load_accounts()
         self.assertEqual(list(accounts), [f"account_{i}" for i in range(1, 11)])
         creators = list(main.DEFAULT_REEL_USERNAMES)
         for index, (account_id, config) in enumerate(accounts.items(), start=1):
             self.assertEqual(config["creators"], creators)
-            self.assertEqual(config["enabled"], index <= 4)
+            self.assertEqual(config["enabled"], index <= 5)
             self.assertEqual(config["ig_user_id_env"], "IG_USER_ID" if index == 1 else f"IG_USER_ID_{index}")
             self.assertEqual(config["ig_access_token_env"], "IG_ACCESS_TOKEN" if index == 1 else f"IG_ACCESS_TOKEN_{index}")
             self.assertEqual(config["face_image_url_env"], "FACE_IMAGE_URL" if index == 1 else f"FACE_IMAGE_URL_{index}")
@@ -137,11 +139,11 @@ class AccountMatrixTests(unittest.TestCase):
             ["python", str(ROOT / "account_config.py"), "--resolve", "all"], text=True
         )
         self.assertIn('account_matrix={"account_id":["account_1"]}', single)
-        self.assertIn('account_matrix={"account_id":["account_1","account_2","account_3","account_4"]}', all_enabled)
+        self.assertIn('account_matrix={"account_id":["account_1","account_2","account_3","account_4","account_5"]}', all_enabled)
         accounts = account_config.load_accounts()
         accounts["account_2"]["enabled"] = False
         accounts["account_4"]["enabled"] = False
-        self.assertEqual(account_config.resolve_target_accounts("all", accounts), ["account_1", "account_3"])
+        self.assertEqual(account_config.resolve_target_accounts("all", accounts), ["account_1", "account_3", "account_5"])
         self.assertEqual(account_config.resolve_target_accounts("account_2", accounts), [])
         workflow = (ROOT / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
         self.assertIn("account_config.py --resolve", workflow)
@@ -204,6 +206,101 @@ class AccountMatrixTests(unittest.TestCase):
         self.assertIn("accounts.json", source)
         self.assertIn("queue_tag = account['queue_tag']", source)
         self.assertIn("releases/tags/{queue_tag}", source)
+
+
+class BusinessDiscoveryPermalinkTests(unittest.TestCase):
+    def make_config(self):
+        return main.Config(
+            "test-token", "apify~instagram-scraper", "reel", (), 5,
+            "local", "", "", "", "",
+            "https://example.test/face.jpg", "17841469217595419", "test-token", "v27.0",
+        )
+
+    def test_normalization_accepts_permalink_when_media_url_is_omitted(self):
+        media = {
+            "id": "18133806046926289",
+            "permalink": "https://www.instagram.com/reel/DhLVjNwCmZQ/",
+            "media_type": "VIDEO",
+            "media_product_type": "REELS",
+            "thumbnail_url": "https://scontent.cdninstagram.com/thumb.jpg",
+            "caption": "Style",
+            "like_count": 23157,
+            "comments_count": 237,
+            "timestamp": "2026-12-20T16:32:00+0000",
+        }
+        item = main._normalize_business_media(media, "_.ri.ti.ka._")
+        self.assertIsNotNone(item)
+        self.assertEqual(item["videoUrl"], "")
+        self.assertEqual(item["shortCode"], "DhLVjNwCmZQ")
+        self.assertEqual(item["url"], "https://www.instagram.com/reel/DhLVjNwCmZQ/")
+        self.assertEqual(item["permalink"], "https://www.instagram.com/reel/DhLVjNwCmZQ/")
+        self.assertEqual(item["id"], "18133806046926289")
+        self.assertEqual(item["ownerUsername"], "_.ri.ti.ka._")
+
+    def test_normalization_rejects_missing_media_url_without_instagram_permalink(self):
+        self.assertIsNone(main._normalize_business_media(
+            {"id": "1", "media_type": "VIDEO", "media_product_type": "REELS"}, "_.ri.ti.ka._"))
+        self.assertIsNone(main._normalize_business_media(
+            {"id": "1", "media_type": "VIDEO", "permalink": "https://example.test/reel/abc/"}, "_.ri.ti.ka._"))
+
+    def test_fetch_resolves_omitted_media_url_from_permalink(self):
+        class Response:
+            def __init__(self, status_code, payload):
+                self.status_code, self.payload = status_code, payload
+
+            def json(self):
+                return self.payload
+
+        media = {
+            "id": "18133806046926289",
+            "permalink": "https://www.instagram.com/reel/DhLVjNwCmZQ/",
+            "media_type": "VIDEO",
+            "media_product_type": "REELS",
+            "thumbnail_url": "https://scontent.cdninstagram.com/thumb.jpg",
+            "caption": "Style",
+            "like_count": 23157,
+            "comments_count": 237,
+            "timestamp": "2026-12-20T16:32:00+0000",
+        }
+        responses = [Response(200, {"business_discovery": {"media": {"data": [media]}}})] + [
+            Response(200, {}) for _ in range(len(main.DEFAULT_REEL_USERNAMES) - 1)
+        ]
+        with patch.object(main.requests, "get", side_effect=responses) as get, \
+             patch.object(main, "_resolve_permalink_video", return_value="https://scontent.cdninstagram.com/resolved.mp4") as resolve, \
+             patch.object(main, "_probe_reel_duration", return_value=18.0):
+            items = main._fetch_business_discovery(self.make_config())
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["videoUrl"], "https://scontent.cdninstagram.com/resolved.mp4")
+        self.assertEqual(items[0]["shortCode"], "DhLVjNwCmZQ")
+        self.assertEqual(items[0]["videoDuration"], 18.0)
+        resolve.assert_called_once_with("https://www.instagram.com/reel/DhLVjNwCmZQ/")
+        fields = get.call_args_list[0].kwargs["params"]["fields"]
+        self.assertIn("permalink", fields)
+        self.assertNotIn("shortcode", fields)
+
+    def test_resolver_extracts_direct_mp4_from_ytdlp_and_rejects_bad_permalinks(self):
+        info = {"ext": "mp4", "url": "https://instagram.famd8-1.fna.fbcdn.net/v/video.mp4?sig=1",
+                "requested_formats": []}
+
+        class FakeYDL:
+            def __init__(self, options):
+                self.options = options
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def extract_info(self, url, download=False):
+                return info
+
+        fake_module = types.SimpleNamespace(YoutubeDL=FakeYDL)
+        with patch.dict(sys.modules, {"yt_dlp": fake_module}):
+            self.assertEqual(
+                main._resolve_permalink_video("https://www.instagram.com/reel/DhLVjNwCmZQ/"), info["url"])
+            with self.assertRaises(main.PipelineError):
+                main._resolve_permalink_video("https://example.test/reel/DhLVjNwCmZQ/")
 
 
 if __name__ == "__main__":
