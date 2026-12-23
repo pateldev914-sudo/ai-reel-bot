@@ -1,4 +1,5 @@
 import ast
+import math
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -83,6 +84,9 @@ class OutputQualityTests(unittest.TestCase):
         self.assertIn("frame_width=width, timestamp=total_frames / fps", source)
         self.assertIn("_restore_face(swapped_frame, target_face, restorer)", source)
         self.assertIn("_protect_face_blend(frame, matched, target_face)", source)
+        self.assertIn("OCCLUSION_PERIMETER_RATIO = 0.15", source)
+        self.assertIn("ROLL_UPRIGHT_THRESHOLD_DEG = 20.0", source)
+        self.assertIn("_eye_roll_degrees(points)", source)
 
     @staticmethod
     def make_face(center, jitter=0.0, landmark_jitter=0.0):
@@ -184,14 +188,26 @@ class OutputQualityTests(unittest.TestCase):
 
     def blend_helpers(self):
         tree = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
-        names = {"_face_contour_mask", "_match_face_lab", "_protect_face_blend"}
-        constants = {"FFHQ_512", "LAB_MATCH_STRENGTH", "BLEND_EDGE_BAND_RATIO"}
+        names = {"_eye_roll_degrees", "_restore_face", "_face_contour_mask", "_match_face_lab", "_protect_face_blend"}
+        constants = {"FFHQ_512", "LAB_MATCH_STRENGTH", "BLEND_EDGE_BAND_RATIO",
+                     "OCCLUSION_PERIMETER_RATIO", "ROLL_UPRIGHT_THRESHOLD_DEG"}
         nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
         assigns = [n for n in tree.body if isinstance(n, ast.Assign) and any(
             isinstance(t, ast.Name) and t.id in constants for t in n.targets)]
-        namespace = {"np": np, "cv2": cv2}
+        namespace = {"np": np, "cv2": cv2, "math": math}
         exec(compile(ast.Module(body=assigns + nodes, type_ignores=[]), "server.py", "exec"), namespace)
         return namespace
+
+    @staticmethod
+    def face_geometry(original, helpers, face):
+        """Return contour inside mask, inward distance and perimeter ring band."""
+        mask = helpers["_face_contour_mask"](face, original.shape)
+        inside = mask > 0
+        x, y, w, h = cv2.boundingRect(mask)
+        dist = cv2.distanceTransform(inside.astype(np.uint8), cv2.DIST_L2, 5)
+        edge_band = max(2.0, min(w, h) * helpers["BLEND_EDGE_BAND_RATIO"])
+        perimeter_band = max(edge_band, min(w, h) * helpers["OCCLUSION_PERIMETER_RATIO"])
+        return inside, dist, edge_band, perimeter_band
 
     def test_dense_contour_follows_landmarks_and_five_point_fallback(self):
         helpers = self.blend_helpers()
@@ -257,19 +273,127 @@ class OutputQualityTests(unittest.TestCase):
         self.assertAlmostEqual(edge_profile[0], 1.0, delta=0.25)
         self.assertLessEqual(edge_profile[-1], 0.1)
 
-    def test_foreground_non_skin_edge_is_protected(self):
+    def test_interior_lips_teeth_eyes_and_brows_stay_solid_alpha_one(self):
         helpers = self.blend_helpers()
         angles = np.linspace(0, 2*np.pi, 106, endpoint=False)
-        face = SimpleNamespace(landmark_2d_106=np.stack([40+25*np.cos(angles), 40+28*np.sin(angles)], axis=1),
-                               kps=np.array([[30,30],[50,30],[40,40],[33,52],[47,52]]))
-        original = np.full((80,80,3), (100,140,180), dtype=np.uint8)
-        original[35:45, 15:65] = (20,20,20)
-        swapped = np.full_like(original, (110,150,190))
+        face = SimpleNamespace(
+            landmark_2d_106=np.stack([80+52*np.cos(angles), 80+58*np.sin(angles)], axis=1).astype(np.float32),
+            kps=np.array([[60, 66], [100, 66], [80, 80], [70, 100], [90, 100]], dtype=np.float32))
+        original = np.full((160, 160, 3), (100, 140, 180), dtype=np.uint8)
+        # Non-skin, high-gradient facial features inside the inner face.
+        original[56:60, 52:68] = (25, 20, 20)     # left eyebrow
+        original[56:60, 92:108] = (25, 20, 20)    # right eyebrow
+        original[63:71, 52:68] = (10, 10, 10)     # left eye / lashes
+        original[63:71, 92:108] = (10, 10, 10)    # right eye / lashes
+        original[65:69, 56:62] = (245, 245, 245)  # eye highlight / sclera
+        original[78:84, 76:84] = (50, 45, 45)     # nose shadow
+        original[94:108, 64:96] = (20, 20, 220)   # red lips
+        original[98:103, 72:88] = (245, 245, 245) # teeth
+        swapped = np.full_like(original, (150, 120, 200))
+        inside, dist, edge_band, perimeter_band = self.face_geometry(original, helpers, face)
+        interior = inside & (dist >= perimeter_band)
+        sample_mask = interior if int(interior.sum()) >= 12 else inside
+        matched = helpers["_match_face_lab"](original, swapped, sample_mask)
         result = helpers["_protect_face_blend"](original, swapped, face)
-        # A finger/hair strip crossing the face stays original across the contour.
-        self.assertTrue(np.allclose(result[40,40], original[40,40], atol=2))
-        self.assertTrue(np.allclose(result[40,58], original[40,58], atol=2))
-        self.assertFalse(np.array_equal(result[25,40], original[25,40]))
+
+        self.assertGreater(float(perimeter_band), float(edge_band))
+        # The entire deep interior is a solid alpha = 1.0 lock on the LAB match.
+        self.assertTrue(np.array_equal(result[interior], matched[interior]))
+        delta = matched.astype(np.float32) - original.astype(np.float32)
+        usable = interior & (np.abs(delta).max(axis=2) > 80.0)
+        alpha = ((result.astype(np.float32) - original.astype(np.float32))
+                 / np.where(np.abs(delta) > 1e-6, delta, 1.0))
+        regions = {
+            "eyebrows": (slice(56, 60), slice(52, 108)),
+            "eyes": (slice(63, 71), slice(52, 108)),
+            "nose": (slice(78, 84), slice(76, 84)),
+            "lips": (slice(94, 108), slice(64, 96)),
+            "teeth": (slice(98, 103), slice(72, 88)),
+        }
+        for name, (rows, cols) in regions.items():
+            region = np.zeros(inside.shape, dtype=bool)
+            region[rows, cols] = True
+            selected = region & usable
+            self.assertGreater(int(selected.sum()), 0, name)
+            self.assertTrue(np.all(interior[selected]), name)
+            self.assertGreaterEqual(float(alpha[selected].min()), 0.99, name)
+
+    def test_occlusion_protection_is_restricted_to_outer_perimeter_ring(self):
+        helpers = self.blend_helpers()
+        angles = np.linspace(0, 2*np.pi, 106, endpoint=False)
+        face = SimpleNamespace(
+            landmark_2d_106=np.stack([80+52*np.cos(angles), 80+58*np.sin(angles)], axis=1).astype(np.float32),
+            kps=np.array([[60, 66], [100, 66], [80, 80], [70, 100], [90, 100]], dtype=np.float32))
+        original = np.full((160, 160, 3), (100, 140, 180), dtype=np.uint8)
+        # Non-skin dark strip at the jawline/hairline ring and another across the face centre.
+        original[74:86, 28:36] = (20, 20, 20)
+        original[74:86, 60:100] = (20, 20, 20)
+        swapped = np.full_like(original, (150, 120, 200))
+        inside, dist, edge_band, perimeter_band = self.face_geometry(original, helpers, face)
+        interior = inside & (dist >= perimeter_band)
+        self.assertTrue(bool(inside[80, 32]))
+        self.assertLess(float(dist[80, 32]), float(edge_band))
+        self.assertTrue(bool(interior[80, 80]))
+        matched = helpers["_match_face_lab"](original, swapped, interior)
+        result = helpers["_protect_face_blend"](original, swapped, face)
+        # Outer 15% ring keeps foreground occlusion (finger/hair) pixels untouched.
+        self.assertTrue(np.allclose(result[80, 32], original[80, 32], atol=2))
+        # The same non-skin dark strip crossing the interior is fully replaced.
+        self.assertTrue(np.allclose(result[80, 80], matched[80, 80], atol=1))
+        self.assertGreater(int(result[80, 80].sum()), 200)
+        self.assertTrue(np.array_equal(result[~inside], original[~inside]))
+
+    def test_restoration_aligns_tilted_and_upside_down_faces_upright_before_gfpgan(self):
+        helpers = self.blend_helpers()
+        self.assertAlmostEqual(float(helpers["_eye_roll_degrees"](
+            np.array([[0.0, 0.0], [10.0, 10.0]], dtype=np.float32))), 45.0, places=4)
+
+        class FakeRestorer:
+            def __init__(self):
+                self.tensor = None
+                self.weight = None
+            def get_inputs(self):
+                return [SimpleNamespace(name='input', type='tensor(float)'),
+                        SimpleNamespace(name='weight', type='tensor(float)')]
+            def run(self, _, inputs):
+                self.tensor = inputs['input'].copy()
+                self.weight = inputs['weight'].copy()
+                return [inputs['input'].copy()]
+
+        rel = np.array([[-24, -10], [24, -10], [0, 4], [-12, 18], [12, 18]], dtype=np.float32)
+        for degrees in (75.0, 90.0, 135.0, 180.0, -90.0):
+            angle = math.radians(degrees)
+            rotation = np.array([[math.cos(angle), -math.sin(angle)],
+                                 [math.sin(angle), math.cos(angle)]], dtype=np.float32)
+            points = (np.array([128, 128], dtype=np.float32) + rel @ rotation.T).astype(np.float32)
+            frame = np.full((256, 256, 3), 128, dtype=np.uint8)
+            cv2.circle(frame, tuple(int(round(v)) for v in points[0]), 6, (0, 0, 255), -1)
+            cv2.circle(frame, tuple(int(round(v)) for v in points[1]), 6, (0, 255, 0), -1)
+            cv2.circle(frame, tuple(int(round(v)) for v in points[2]), 5, (255, 0, 0), -1)
+            face = SimpleNamespace(kps=points, landmark_2d_106=None,
+                                   bbox=np.array([88, 88, 168, 168], dtype=np.float32))
+            session = FakeRestorer()
+            result = helpers["_restore_face"](frame, face, session)
+            self.assertEqual(result.shape, frame.shape)
+            self.assertTrue(np.isfinite(result).all())
+            self.assertIsNotNone(session.tensor)
+            self.assertEqual(session.tensor.shape, (1, 3, 512, 512))
+            self.assertAlmostEqual(float(session.weight[0]), 0.7, places=5)
+            rgb = session.tensor[0]
+            red = (rgb[0] > 0.5) & (rgb[1] < -0.25) & (rgb[2] < -0.25)
+            green = (rgb[1] > 0.5) & (rgb[0] < -0.25) & (rgb[2] < -0.25)
+            self.assertGreater(int(red.sum()), 20)
+            self.assertGreater(int(green.sum()), 20)
+            ry, rx = np.nonzero(red)
+            gy, gx = np.nonzero(green)
+            crop_roll = math.degrees(math.atan2(float(gy.mean() - ry.mean()), float(gx.mean() - rx.mean())))
+            # GFPGAN always receives an upright (horizontal eye-line) face.
+            self.assertLess(abs(crop_roll), 8.0, f"{degrees} deg face reached GFPGAN at {crop_roll:.1f} deg")
+            # Rotating the restored face back puts the markers on the original eyes.
+            for index, channel in ((0, 2), (1, 1)):
+                px, py = (int(round(float(v))) for v in points[index])
+                self.assertGreater(int(result[py, px, channel]), int(max(result[py, px, (channel + 1) % 3],
+                                                                           result[py, px, (channel + 2) % 3])))
 
     def test_blend_border_and_empty_contour_fallbacks_do_not_throw(self):
         helpers = self.blend_helpers()
@@ -291,7 +415,9 @@ class OutputQualityTests(unittest.TestCase):
         self.assertRegex(source, r"RESTORE_SHA = '[0-9a-f]{64}'")
         self.assertIn("digest(RESTORE_FILE) != RESTORE_SHA", source)
         self.assertIn("ort.InferenceSession(str(RESTORE_FILE)", source)
-        self.assertIn("cv2.warpAffine(frame, matrix, (512, 512)", source)
+        self.assertIn("cv2.warpAffine(working, matrix, (512, 512)", source)
+        self.assertIn("cv2.getRotationMatrix2D((float(pivot[0]), float(pivot[1])), roll, 1.0)", source)
+        self.assertIn("cv2.getRotationMatrix2D((float(pivot[0]), float(pivot[1])), -roll, 1.0)", source)
 
 
 if __name__ == "__main__":

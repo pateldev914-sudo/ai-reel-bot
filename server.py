@@ -1,5 +1,5 @@
 from __future__ import annotations
-import hashlib, ipaddress, os, shutil, socket, subprocess, tempfile, threading, time, zipfile
+import hashlib, ipaddress, math, os, shutil, socket, subprocess, tempfile, threading, time, zipfile
 from pathlib import Path
 from urllib.parse import urlparse
 import cv2, imageio_ffmpeg, insightface, numpy as np, requests
@@ -310,15 +310,38 @@ FFHQ_512 = np.array([[.37691676, .46864664], [.62285697, .46912813],
                      [.50123859, .61331904], [.39308822, .72541100],
                      [.61150205, .72490465]], dtype=np.float32) * 512
 
+ROLL_UPRIGHT_THRESHOLD_DEG = 20.0
+
+def _eye_roll_degrees(points):
+    """Return the eye-line roll in degrees (positive = right eye lower)."""
+    left, right = np.asarray(points[0], dtype=np.float32), np.asarray(points[1], dtype=np.float32)
+    return math.degrees(math.atan2(float(right[1] - left[1]), float(right[0] - left[0])))
+
 def _restore_face(frame, face, session):
-    """Restore a five-point aligned swapped crop, then feather it into the frame."""
+    """Restore a five-point aligned swapped crop, then feather it into the frame.
+
+    GFPGANv1.4 is trained on upright faces and warps features on strongly rolled
+    inputs. When the detected eye line is tilted past ROLL_UPRIGHT_THRESHOLD_DEG
+    (sideways or upside-down), the frame is rotated upright around the face
+    before alignment/restoration, then rotated back cleanly before blending.
+    """
     points = np.asarray(face.kps, dtype=np.float32)
     if points.shape != (5, 2):
         return frame
-    matrix, _ = cv2.estimateAffinePartial2D(points, FFHQ_512, method=cv2.LMEDS)
+    roll = _eye_roll_degrees(points)
+    upright = abs(roll) > ROLL_UPRIGHT_THRESHOLD_DEG
+    size = (frame.shape[1], frame.shape[0])
+    working, working_points = frame, points
+    pivot = points.mean(axis=0)
+    if upright:
+        forward = cv2.getRotationMatrix2D((float(pivot[0]), float(pivot[1])), roll, 1.0)
+        working = cv2.warpAffine(frame, forward, size, flags=cv2.INTER_LINEAR,
+                                 borderMode=cv2.BORDER_REFLECT_101)
+        working_points = cv2.transform(points[None], forward)[0]
+    matrix, _ = cv2.estimateAffinePartial2D(working_points, FFHQ_512, method=cv2.LMEDS)
     if matrix is None:
         return frame
-    crop = cv2.warpAffine(frame, matrix, (512, 512), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+    crop = cv2.warpAffine(working, matrix, (512, 512), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
     tensor = ((crop[:, :, ::-1].astype(np.float32) / 127.5) - 1).transpose(2, 0, 1)[None].copy()
     inputs = {}
     for spec in session.get_inputs():
@@ -337,9 +360,16 @@ def _restore_face(frame, face, session):
     mask = ((((xx - 256) / 165) ** 2 + ((yy - 307) / 199) ** 2) <= 1).astype(np.float32)
     mask = cv2.GaussianBlur(mask, (0, 0), 12)
     inverse = cv2.invertAffineTransform(matrix)
-    size = (frame.shape[1], frame.shape[0])
-    alpha = cv2.warpAffine(mask, inverse, size, flags=cv2.INTER_LINEAR)[:, :, None] * 0.75
-    patch = cv2.warpAffine(restored, inverse, size, flags=cv2.INTER_LINEAR)
+    patch = cv2.warpAffine(restored, inverse, size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    alpha = cv2.warpAffine(mask, inverse, size, flags=cv2.INTER_LINEAR) * 0.75
+    if upright:
+        # Undo the upright rotation on both the restored face and its mask so
+        # the feathered blend lands on the original rolled orientation.
+        back = cv2.getRotationMatrix2D((float(pivot[0]), float(pivot[1])), -roll, 1.0)
+        patch = cv2.warpAffine(patch, back, size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        alpha = cv2.warpAffine(alpha, back, size, flags=cv2.INTER_LINEAR,
+                               borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    alpha = np.clip(alpha, 0.0, 1.0)[:, :, None]
     return np.clip(frame.astype(np.float32) * (1-alpha) + patch.astype(np.float32) * alpha, 0, 255).astype(np.uint8)
 
 def _face_contour_mask(face, shape):
@@ -374,6 +404,7 @@ def _face_contour_mask(face, shape):
 
 LAB_MATCH_STRENGTH = 0.85
 BLEND_EDGE_BAND_RATIO = 0.12
+OCCLUSION_PERIMETER_RATIO = 0.15
 
 def _match_face_lab(target, patch, sample_mask, strength=LAB_MATCH_STRENGTH):
     """Match patch luminance and skin chroma to the target in CIELAB space."""
@@ -394,10 +425,12 @@ def _match_face_lab(target, patch, sample_mask, strength=LAB_MATCH_STRENGTH):
 def _protect_face_blend(original, swapped, face):
     """LAB-match and feathered-alpha composite the swap strictly inside the jawline.
 
-    The 106-landmark contour is a hard boundary. Inside it, skin luminance and
-    chroma are matched to the surrounding target in LAB space, then composited
-    with a solid 1.0 inner core and a Gaussian-feathered outer 12% edge.
-    Foreground edges (fingers, hair) stay protected from the swap.
+    The 106-landmark contour is a hard boundary. Skin luminance and chroma are
+    matched to the surrounding target in LAB space, then composited with a
+    solid 1.0 inner core and a Gaussian-feathered outer 12% edge. Foreground
+    occlusion protection (fingers, hair, dark non-skin edges) is confined to
+    the outer 15% perimeter ring, so the entire interior face -- including
+    eyes, eyebrows, nose, lips and teeth -- is always composited at alpha 1.0.
     """
     mask = _face_contour_mask(face, original.shape)
     x, y, w, h = cv2.boundingRect(mask)
@@ -411,6 +444,14 @@ def _protect_face_blend(original, swapped, face):
     target = original[top:bottom, left:right]
     patch = swapped[top:bottom, left:right]
     contour = mask[top:bottom, left:right]
+    inside = contour > 0
+    inside_u8 = inside.astype(np.uint8)
+    # Distance inward from the jawline contour, shared by the feather and the
+    # outer perimeter ring that alone is allowed to suppress occluders.
+    dist = cv2.distanceTransform(inside_u8, cv2.DIST_L2, 5)
+    edge_band = max(2.0, min(w, h) * BLEND_EDGE_BAND_RATIO)
+    perimeter_band = max(edge_band, min(w, h) * OCCLUSION_PERIMETER_RATIO)
+    perimeter = inside & (dist < perimeter_band)
     ycc = cv2.cvtColor(target, cv2.COLOR_BGR2YCrCb)
     hsv = cv2.cvtColor(target, cv2.COLOR_BGR2HSV)
     skin = ((ycc[:, :, 0] > 20) & (ycc[:, :, 1] >= 125) & (ycc[:, :, 1] <= 190)
@@ -420,10 +461,9 @@ def _protect_face_blend(original, swapped, face):
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     gradient = cv2.magnitude(gx, gy)
-    # Preserve facial features so eyes and lips are not mistaken for occlusions.
-    # Only eyes and mouth corners get a skin-test exemption; the nose stays
-    # under normal skin/edge protection so dark occluders (fingers, hair)
-    # crossing the face centre cannot bleed through.
+    # Hairline/jawline ring only: preserve dark non-skin pixels and strong
+    # foreground edges crossing the perimeter, while feature circles keep the
+    # eyes and mouth corners from being mistaken for hair or fingers there.
     features = np.zeros(contour.shape, dtype=np.uint8)
     kps = np.asarray(getattr(face, 'kps', []), dtype=np.float32)
     if kps.shape == (5, 2) and np.isfinite(kps).all():
@@ -433,31 +473,29 @@ def _protect_face_blend(original, swapped, face):
             cv2.circle(features, (round(float(px-left)), round(float(py-top))), radius, 255, -1)
     edges = (gradient > 85) & (features == 0)
     barriers = cv2.dilate(edges.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-    # Non-skin pixels and strong edges (fingers, hair) retain the original foreground.
     allowed = (skin | (features > 0)) & ~barriers
-    protection = cv2.GaussianBlur(allowed.astype(np.float32), (0, 0), 0.8)
-    inside = contour > 0
-    if not np.any(inside & (protection > 0.05)):
-        return original
-    # Match skin tone + luminance in LAB, sampled only inside the 106-pt contour.
-    sample_mask = inside & allowed
+    occlusion = cv2.GaussianBlur(allowed.astype(np.float32), (0, 0), 0.8)
+    # Match skin tone + luminance in LAB, sampled from the solid interior first.
+    sample_mask = inside & (dist >= perimeter_band)
     if int(sample_mask.sum()) < 12:
         sample_mask = inside
     matched = _match_face_lab(target, patch, sample_mask)
     # Multi-scale feather: ramp inward from the contour boundary across the
     # outer 12% edge band, then combine fine + coarse Gaussian blur passes.
-    inside_u8 = inside.astype(np.uint8)
-    dist = cv2.distanceTransform(inside_u8, cv2.DIST_L2, 5)
-    edge_band = max(2.0, min(w, h) * BLEND_EDGE_BAND_RATIO)
     ramp = np.clip(dist / edge_band, 0.0, 1.0)
     ramp = ramp * ramp * (3.0 - 2.0 * ramp)
     fine = cv2.GaussianBlur(ramp, (0, 0), max(0.8, edge_band * 0.18))
     coarse = cv2.GaussianBlur(ramp, (0, 0), max(1.5, edge_band * 0.45))
     feather = np.clip(0.65 * fine + 0.35 * coarse, 0.0, 1.0)
     feather = np.where(dist >= edge_band, 1.0, feather)
-    # Hard-clip to the landmark contour so the swap never bleeds outside the
-    # jawline, and multiply by occlusion protection for fingers/hair.
-    alpha = feather * inside_u8.astype(np.float32) * protection
+    # Occlusion protection is applied only in the outer perimeter ring and
+    # relaxes back to full alpha before the ring ends; every interior pixel
+    # keeps alpha 1.0 so lips, teeth, eyes and brows never turn into holes.
+    # Outside the landmark contour alpha stays 0.
+    ring_fade = np.clip((perimeter_band - dist) / max(perimeter_band - edge_band, 1e-6), 0.0, 1.0)
+    ring_protection = occlusion * ring_fade + (1.0 - ring_fade)
+    alpha = np.where(perimeter, feather * ring_protection, 1.0)
+    alpha = np.where(inside, alpha, 0.0)
     alpha = np.clip(alpha, 0.0, 1.0)[:, :, None]
     blended = np.clip(target.astype(np.float32)*(1.0-alpha) + matched.astype(np.float32)*alpha,
                       0, 255).astype(np.uint8)
