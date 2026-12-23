@@ -28,12 +28,34 @@
       "instagram_media_id": "18126694223079245",
       "posted_at": "2026-12-23T05:06:57.281709+00:00",
       "content_mode": "viral_aesthetic"
+    },
+    {
+      "source_id": "DgrCiVWkQP_",
+      "source_reel_url": "https://www.instagram.com/p/DgrCiVWkQP_/",
+      "instagram_media_id": "17998296630026097",
+      "posted_at": "2026-12-23T16:12:39.983599+00:00",
+      "content_mode": "brand_collab"
     }
   ],
-  "skipped": [],
-  "creator_rotation_index": 7,
+  "skipped": [
+    {
+      "source_id": "Df4fzSuEcis",
+      "source_reel_url": "https://www.instagram.com/p/Df4fzSuEcis/",
+      "status": "skipped_no_face",
+      "reason": "insufficient_face_detection",
+      "skipped_at": "2026-12-23T16:10:24.785666+00:00"
+    },
+    {
+      "source_id": "DgePf-giMc1",
+      "source_reel_url": "https://www.instagram.com/p/DgePf-giMc1/",
+      "status": "skipped_no_face",
+      "reason": "insufficient_face_detection",
+      "skipped_at": "2026-12-23T16:10:40.679519+00:00"
+    }
+  ],
+  "creator_rotation_index": 0,
   "hf_token_index": 0,
   "token_fingerprint": "e9348f4d901e72b3",
   "token_first_seen_at": "2026-12-22T04:04:32.582679+00:00",
-  "published_count": 4
+  "published_count": 5
 }
