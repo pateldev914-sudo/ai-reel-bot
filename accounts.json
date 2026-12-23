@@ -99,7 +99,7 @@
     "face_image_url_default": "https://raw.githubusercontent.com/pateldev914-sudo/ai-reel-bot/main/assets/faces/face_5.png"
   },
   "account_6": {
-    "enabled": false,
+    "enabled": true,
     "ig_user_id_env": "IG_USER_ID_6",
     "ig_access_token_env": "IG_ACCESS_TOKEN_6",
     "face_image_url_env": "FACE_IMAGE_URL_6",
@@ -119,7 +119,7 @@
     "face_image_url_default": "https://raw.githubusercontent.com/pateldev914-sudo/ai-reel-bot/main/assets/faces/face_6.png"
   },
   "account_7": {
-    "enabled": false,
+    "enabled": true,
     "ig_user_id_env": "IG_USER_ID_7",
     "ig_access_token_env": "IG_ACCESS_TOKEN_7",
     "face_image_url_env": "FACE_IMAGE_URL_7",
