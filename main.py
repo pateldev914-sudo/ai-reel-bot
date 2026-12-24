@@ -45,6 +45,9 @@ LOCAL_WORKER_TIMEOUT_SECONDS = 14400
 HTTP_TIMEOUT = (20, 120)
 GRAPH_VERSION_DEFAULT = "v27.0"
 TOKEN_VALIDATION_GRAPH_VERSION = "v21.0"
+TOKEN_REFRESH_THRESHOLD_DAYS = 15
+TOKEN_REFRESH_THRESHOLD_SECONDS = TOKEN_REFRESH_THRESHOLD_DAYS * 24 * 60 * 60
+TOKEN_NOMINAL_LIFETIME_SECONDS = 60 * 24 * 60 * 60
 DEFAULT_REPLICATE_MODEL_VERSION = "104b4a39315349db50880757bc8c1c996c5309e3aa11286b0a3c84dab81fd440"
 log = logging.getLogger("ai_reel_bot")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(message)s")
@@ -315,14 +318,188 @@ def _write_github_env(name: str, value: str) -> None:
         handle.write(f"{name}={value}\n")
 
 
-def refresh_instagram_token_for_actions() -> str:
-    """Validate/refresh the token and export it for later steps in this run.
+def _token_fingerprint(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
 
-    A refreshed token is persisted only when REPO_PAT is available. The PAT
-    must have repository Actions secrets read/write permission.
+
+def _facebook_token_debug_details(token: str, app_id: str, app_secret: str) -> dict[str, Any]:
+    """Return Meta debug_token metadata, trying app credentials then the token itself."""
+    url = f"https://graph.facebook.com/{_graph_version()}/debug_token"
+    attempts: list[dict[str, str]] = []
+    if app_id and app_secret:
+        attempts.append({"input_token": token, "access_token": f"{app_id}|{app_secret}"})
+    # debug_token also accepts an app developer's own user token, which lets
+    # expiry checks keep working even when app credentials are misconfigured.
+    attempts.append({"input_token": token, "access_token": token})
+    app_token = f"{app_id}|{app_secret}" if app_id and app_secret else ""
+    credentials = tuple(x for x in (token, app_secret, app_token) if x)
+    errors: list[str] = []
+    for params in attempts:
+        try:
+            response = requests.get(url, params=params, timeout=20)
+        except requests.RequestException as exc:
+            errors.append(f"request failed ({type(exc).__name__})")
+            continue
+        if response.status_code != 200:
+            errors.append(str(_meta_failure("Meta Facebook token debug", response, credentials)))
+            continue
+        try:
+            payload = response.json()
+        except (ValueError, AttributeError):
+            errors.append("invalid JSON response")
+            continue
+        details = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(details, dict) and details.get("is_valid"):
+            return details
+        errors.append("token reported invalid")
+    raise PipelineError("; ".join(errors) or "Meta Facebook token debug failed")
+
+
+def _history_token_age_seconds(token: str, history_path: Path, now: datetime) -> int | None:
+    try:
+        history = json.loads(Path(history_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(history, dict) or history.get("token_fingerprint") != _token_fingerprint(token):
+        return None
+    try:
+        first_seen = datetime.fromisoformat(str(history["token_first_seen_at"]).replace("Z", "+00:00"))
+        if first_seen.tzinfo is None:
+            first_seen = first_seen.replace(tzinfo=timezone.utc)
+    except (KeyError, ValueError, TypeError):
+        return None
+    return max(0, int((now - first_seen.astimezone(timezone.utc)).total_seconds()))
+
+
+def _instagram_token_remaining_seconds(
+    token: str, family: str, app_id: str, app_secret: str,
+    history_path: Path, now: datetime | None = None,
+) -> float | None:
+    """Best-effort token lifetime: Meta debug_token, then tracked token age."""
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    if family == "facebook":
+        try:
+            details = _facebook_token_debug_details(token, app_id, app_secret)
+        except PipelineError as exc:
+            log.warning("Meta token expiry lookup failed; using tracked token age instead: %s", exc)
+        else:
+            try:
+                expires_at = int(details.get("expires_at") or 0)
+            except (TypeError, ValueError):
+                expires_at = 0
+            if not expires_at:
+                return float("inf")
+            return float(expires_at - int(now.timestamp()))
+    age = _history_token_age_seconds(token, Path(history_path), now)
+    if age is None:
+        return None
+    # Long-lived Meta tokens last 60 days; age since first_seen is a safe lower
+    # bound on age, so this never overstates the remaining lifetime.
+    return float(TOKEN_NOMINAL_LIFETIME_SECONDS - age)
+
+
+def _refresh_instagram_token(
+    token: str, family: str, app_id: str, app_secret: str, ig_user_id: str,
+) -> str:
+    """Renew a long-lived token through Meta's provider-specific refresh endpoint."""
+    if family == "facebook":
+        if not app_id or not app_secret:
+            raise PipelineError(
+                "Cannot refresh a Facebook Login token without IG_APP_ID and IG_APP_SECRET; "
+                "add the 32-character Meta App Secret before the token expires."
+            )
+        if len(app_secret) != 32:
+            raise PipelineError(
+                f"IG_APP_SECRET is {len(app_secret)} characters but Meta App Secrets are 32 characters, "
+                "so fb_exchange_token cannot renew the token until the GitHub secret is corrected."
+            )
+        try:
+            candidate, lifetime = _exchange_facebook_token(token, app_id, app_secret)
+        except PipelineError as error:
+            raise PipelineError(f"Facebook token refresh via fb_exchange_token failed: {error}") from None
+    elif family == "instagram_login":
+        try:
+            candidate, lifetime = _refresh_instagram_login_token(token)
+        except PipelineError as error:
+            message = str(error).casefold()
+            if any(term in message for term in (
+                "24 hour", "24-hour", "24hours", "at least 24", "older than 24",
+            )):
+                log.info("Instagram Login token is not yet old enough for ig_refresh_token; keeping it.")
+                return token
+            raise PipelineError(
+                f"Instagram Login token refresh via ig_refresh_token failed: {error}"
+            ) from None
+    else:
+        raise PipelineError(f"Unsupported token family for refresh: {family}")
+    if lifetime < TOKEN_REFRESH_THRESHOLD_SECONDS:
+        raise PipelineError(
+            f"Meta returned a refreshed token with only {lifetime // 86400} days of lifetime "
+            f"(minimum {TOKEN_REFRESH_THRESHOLD_DAYS} days)."
+        )
+    try:
+        _detect_and_validate_token(candidate, ig_user_id)
+    except PipelineError as error:
+        raise PipelineError(f"Refreshed Instagram token failed account validation: {error}") from None
+    return candidate
+
+
+def _update_github_actions_secret(secret_name: str, value: str) -> None:
+    """Persist a refreshed token to GitHub Actions secrets using REPO_PAT."""
+    repo_pat = os.getenv("REPO_PAT", "").strip()
+    if not repo_pat:
+        raise PipelineError(
+            f"REPO_PAT is required to persist the refreshed token to GitHub secret {secret_name}."
+        )
+    try:
+        from nacl.encoding import Base64Encoder
+        from nacl.public import PublicKey, SealedBox
+    except ImportError as exc:
+        raise PipelineError("PyNaCl is required to persist the refreshed token.") from exc
+
+    base = f"https://api.github.com/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/actions/secrets"
+    headers = {
+        "Authorization": f"Bearer {repo_pat}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    try:
+        key_response = requests.get(f"{base}/public-key", headers=headers, timeout=20)
+        if key_response.status_code != 200:
+            raise PipelineError(f"GitHub public-key request failed (HTTP {key_response.status_code}); check REPO_PAT permissions.")
+        public_key_data = key_response.json()
+        public_key = PublicKey(public_key_data["key"].encode("ascii"), encoder=Base64Encoder)
+        encrypted = SealedBox(public_key).encrypt(value.encode("utf-8"))
+        encrypted_value = Base64Encoder.encode(encrypted).decode("ascii")
+        update_response = requests.put(
+            f"{base}/{secret_name}",
+            headers=headers,
+            json={"encrypted_value": encrypted_value, "key_id": public_key_data["key_id"]},
+            timeout=20,
+        )
+    except PipelineError:
+        raise
+    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+        raise PipelineError(f"GitHub secret update failed ({type(exc).__name__}).") from None
+    if update_response.status_code not in (201, 204):
+        raise PipelineError(f"GitHub secret update failed (HTTP {update_response.status_code}); check REPO_PAT permissions.")
+    log.info("GitHub Actions secret %s was updated with the refreshed token.", secret_name)
+
+
+def refresh_instagram_token_for_actions() -> str:
+    """Validate the token, renew it inside the 15-day window, and export it.
+
+    A refreshed token is persisted to the GitHub secret that supplied the
+    current token (master IG_ACCESS_TOKEN for fallback accounts) using REPO_PAT.
     """
+    configured_account_id = os.getenv("ACCOUNT_ID", "account_1")
+    _, configured_account = account_config.resolve_account(configured_account_id)
+    configured_token_env = configured_account["ig_access_token_env"]
+    configured_token_value = os.getenv(configured_token_env, "").strip()
     _, account = activate_account_environment()
     token_env_name = account["ig_access_token_env"]
+    source_secret_name = configured_token_env if configured_token_value else "IG_ACCESS_TOKEN"
+
     token = _normalize_access_token(os.getenv("IG_ACCESS_TOKEN", ""))
     app_id = os.getenv("IG_APP_ID", "").strip()
     app_secret = os.getenv("IG_APP_SECRET", "").strip()
@@ -330,72 +507,47 @@ def refresh_instagram_token_for_actions() -> str:
     effective_token = token
     family = _detect_and_validate_token(token, ig_user_id)
     _write_github_env("IG_TOKEN_MODE", family)
-    if len(app_secret) == 32 and app_id:
-        if family == "facebook":
-            try:
-                candidate_token, refreshed_lifetime = _exchange_facebook_token(token, app_id, app_secret)
-                _detect_and_validate_token(candidate_token, ig_user_id)
-                if refreshed_lifetime >= 15 * 24 * 60 * 60:
-                    effective_token = candidate_token
-            except PipelineError as exchange_error:
-                log.warning(
-                    "Optional Facebook token exchange failed; keeping the validated token for this run: %s",
-                    exchange_error,
-                )
-        elif family == "instagram_login":
-            try:
-                candidate_token, refreshed_lifetime = _exchange_instagram_login_token(token, app_secret)
-                _detect_and_validate_token(candidate_token, ig_user_id)
-                if refreshed_lifetime >= 15 * 24 * 60 * 60:
-                    effective_token = candidate_token
-            except PipelineError as exchange_error:
-                log.warning(
-                    "Optional Instagram Login token exchange failed; keeping the validated token for this run: %s",
-                    exchange_error,
-                )
-    # Short app secrets are common for misconfigured Meta apps. The direct
-    # account check above is sufficient for this run, so skip token exchanges.
 
-    if effective_token != token:
-        print(f"::add-mask::{effective_token}", flush=True)
+    if app_secret and len(app_secret) != 32:
+        log.warning(
+            "IG_APP_SECRET is %d characters; Meta App Secrets are 32 characters. "
+            "Automatic token renewal will fail until the GitHub secret is corrected.",
+            len(app_secret),
+        )
 
-        repo_pat = os.getenv("REPO_PAT", "").strip()
-        if not repo_pat:
-            log.warning("REPO_PAT is not set; refreshed token will be used for this run but not saved to GitHub Secrets.")
+    remaining = _instagram_token_remaining_seconds(
+        token, family, app_id, app_secret, selected_history_path(account),
+    )
+    if remaining is None:
+        log.warning(
+            "Could not determine remaining token validity; skipping automatic refresh for this run. "
+            "The token passed direct account validation."
+        )
+    elif remaining == float("inf"):
+        log.info("Instagram token does not expire; skipping automatic refresh.")
+    elif remaining < TOKEN_REFRESH_THRESHOLD_SECONDS:
+        remaining_days = max(0.0, remaining / 86400)
+        log.info(
+            "Instagram token has %.1f days remaining (< %d-day refresh threshold); renewing it now.",
+            remaining_days, TOKEN_REFRESH_THRESHOLD_DAYS,
+        )
+        try:
+            effective_token = _refresh_instagram_token(
+                token, family, app_id, app_secret, ig_user_id,
+            )
+        except PipelineError as error:
+            raise PipelineError(
+                f"Instagram token has {remaining_days:.1f} days remaining and automatic renewal failed: {error}"
+            ) from None
+        if effective_token == token:
+            log.info("Instagram token was kept because it is newer than Meta's refresh eligibility window.")
         else:
-            try:
-                from nacl.encoding import Base64Encoder
-                from nacl.public import PublicKey, SealedBox
-            except ImportError as exc:
-                raise PipelineError("PyNaCl is required to persist the refreshed token.") from exc
-
-            base = f"https://api.github.com/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/actions/secrets"
-            headers = {
-                "Authorization": f"Bearer {repo_pat}",
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
-            }
-            try:
-                key_response = requests.get(f"{base}/public-key", headers=headers, timeout=20)
-                if key_response.status_code != 200:
-                    raise PipelineError(f"GitHub public-key request failed (HTTP {key_response.status_code}).")
-                public_key_data = key_response.json()
-                public_key = PublicKey(public_key_data["key"].encode("ascii"), encoder=Base64Encoder)
-                encrypted = SealedBox(public_key).encrypt(effective_token.encode("utf-8"))
-                encrypted_value = Base64Encoder.encode(encrypted).decode("ascii")
-                update_response = requests.put(
-                    f"{base}/{token_env_name}",
-                    headers=headers,
-                    json={"encrypted_value": encrypted_value, "key_id": public_key_data["key_id"]},
-                    timeout=20,
-                )
-            except PipelineError:
-                raise
-            except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
-                raise PipelineError(f"GitHub secret update failed ({type(exc).__name__}).") from None
-            if update_response.status_code not in (201, 204):
-                raise PipelineError(f"GitHub secret update failed (HTTP {update_response.status_code}); check REPO_PAT permissions.")
-            log.info("GitHub Actions secret %s was updated.", token_env_name)
+            _update_github_actions_secret(source_secret_name, effective_token)
+    else:
+        log.info(
+            "Instagram token has %.1f days remaining (>= %d-day refresh threshold); skipping refresh.",
+            remaining / 86400, TOKEN_REFRESH_THRESHOLD_DAYS,
+        )
 
     print(f"::add-mask::{effective_token}", flush=True)
     _write_github_env("IG_ACCESS_TOKEN", effective_token)

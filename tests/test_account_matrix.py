@@ -124,12 +124,27 @@ class AccountMatrixTests(unittest.TestCase):
                 "GITHUB_ENV": str(env_path),
                 "IG_APP_ID": "",
                 "IG_APP_SECRET": "",
-            }, clear=False), patch.object(main, "_detect_and_validate_token", return_value="facebook") as validate:
+            }, clear=False), \
+                 patch.object(main, "_detect_and_validate_token", return_value="facebook") as validate, \
+                 patch.object(main, "_instagram_token_remaining_seconds", return_value=30 * 86400):
                 self.assertEqual(main.refresh_instagram_token_for_actions(), "token-two")
             validate.assert_called_once_with("token-two", "user-two")
             exported = env_path.read_text(encoding="utf-8")
             self.assertIn("IG_ACCESS_TOKEN=token-two", exported)
             self.assertIn("IG_ACCESS_TOKEN_2=token-two", exported)
+
+    def test_publish_matrix_isolates_account_failures_and_wires_token_refresh(self):
+        workflow = (ROOT / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
+        publish = workflow.split("  publish-reel:", 1)[1]
+        strategy = publish.split("    strategy:", 1)[1].split("    env:", 1)[0]
+        self.assertIn("fail-fast: false", strategy)
+        self.assertIn("max-parallel: 1", strategy)
+        self.assertIn("Pre-flight Instagram token validation & auto-refresh", publish)
+        self.assertIn('--refresh-instagram-token --account-id "$ACCOUNT_ID"', publish)
+        self.assertIn("REPO_PAT: ${{ secrets.REPO_PAT }}", publish)
+        self.assertIn("IG_APP_ID: ${{ secrets.IG_APP_ID }}", publish)
+        self.assertIn("IG_APP_SECRET: ${{ secrets.IG_APP_SECRET }}", publish)
+        self.assertIn("timeout-minutes: 360", publish)
 
     def test_workflow_matrix_resolves_one_account_or_all_enabled_accounts(self):
         single = subprocess.check_output(
