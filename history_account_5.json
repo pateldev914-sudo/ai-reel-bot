@@ -14,12 +14,19 @@
       "instagram_media_id": "18386922394208008",
       "posted_at": "2026-12-23T05:36:28.600042+00:00",
       "content_mode": "viral_aesthetic"
+    },
+    {
+      "source_id": "DgP8cJ6JZJ7",
+      "source_reel_url": "https://www.instagram.com/p/DgP8cJ6JZJ7/",
+      "instagram_media_id": "18057982718615499",
+      "posted_at": "2026-12-24T18:43:46.740634+00:00",
+      "content_mode": "viral_aesthetic"
     }
   ],
   "skipped": [],
-  "creator_rotation_index": 5,
+  "creator_rotation_index": 6,
   "hf_token_index": 0,
   "token_fingerprint": "b1e8a29eafca3b99",
   "token_first_seen_at": "2026-12-24T05:42:03.100737+00:00",
-  "published_count": 2
+  "published_count": 3
 }
