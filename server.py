@@ -310,7 +310,7 @@ FFHQ_512 = np.array([[.37691676, .46864664], [.62285697, .46912813],
                      [.50123859, .61331904], [.39308822, .72541100],
                      [.61150205, .72490465]], dtype=np.float32) * 512
 
-FRAME_UPRIGHT_ROLL_DEG = 25.0
+FRAME_UPRIGHT_ROLL_DEG = 18.0
 
 def _eye_roll_degrees(points):
     """Return the eye-line roll in degrees (positive = right eye lower)."""
@@ -333,38 +333,93 @@ def _dominant_face_roll(faces):
     return best_roll
 
 def _upright_rotation_for_roll(roll):
-    """Nearest quarter-turn (90, 180, 270) that uprights a rolled frame."""
+    """Exact corrective rotation (degrees) for a rolled frame.
+
+    _eye_roll_degrees reports positive roll when the right eye is lower in
+    image coordinates (y grows downward). OpenCV rotates counter-clockwise for
+    positive angles, so applying the exact roll levels the eye line at 0.0 deg.
+    """
     if roll is None:
-        return 0
+        return 0.0
     roll = float(roll)
     if not math.isfinite(roll) or abs(roll) <= FRAME_UPRIGHT_ROLL_DEG:
-        return 0
-    angle = int(round(roll / 90.0)) * 90
-    if angle == 0:
-        angle = 90 if roll > 0 else -90
-    return angle % 360
+        return 0.0
+    return roll
+
+def _is_quarter_turn(angle):
+    return abs(angle - round(angle / 90.0) * 90.0) < 1e-9
+
+def _rotation_canvas_size(width, height, angle):
+    """Expanded bounding box that preserves all four corners after rotation."""
+    radians = math.radians(float(angle))
+    cos_a, sin_a = abs(math.cos(radians)), abs(math.sin(radians))
+    # Subtract a tiny float tolerance so quarter turns stay exact pixel sizes.
+    return (max(1, int(math.ceil(width * cos_a + height * sin_a - 1e-7))),
+            max(1, int(math.ceil(width * sin_a + height * cos_a - 1e-7))))
+
+def _expanded_rotation_matrix(width, height, angle, output_size):
+    output_w, output_h = output_size
+    matrix = cv2.getRotationMatrix2D(((width - 1) * 0.5, (height - 1) * 0.5),
+                                     float(angle), 1.0)
+    matrix[0, 2] += (output_w - width) * 0.5
+    matrix[1, 2] += (output_h - height) * 0.5
+    return matrix
 
 def _rotate_frame_upright(frame, angle):
-    """Rotate the whole frame before detection/inference (positive roll = CCW)."""
-    angle = int(angle) % 360
-    if angle == 90:
-        return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
-    if angle == 180:
-        return cv2.rotate(frame, cv2.ROTATE_180)
-    if angle == 270:
-        return cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
-    return frame
+    """Rotate the whole frame by an exact angle on an expanded canvas."""
+    if not math.isfinite(float(angle)):
+        return frame
+    normalized = float(angle) % 360.0
+    if normalized < 1e-9 or 360.0 - normalized < 1e-9:
+        return frame
+    if _is_quarter_turn(normalized):
+        turns = int(round(normalized / 90.0)) % 4
+        if turns == 1:
+            return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        if turns == 2:
+            return cv2.rotate(frame, cv2.ROTATE_180)
+        if turns == 3:
+            return cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+    height, width = frame.shape[:2]
+    output_size = _rotation_canvas_size(width, height, normalized)
+    matrix = _expanded_rotation_matrix(width, height, normalized, output_size)
+    return cv2.warpAffine(frame, matrix, output_size, flags=cv2.INTER_CUBIC,
+                          borderMode=cv2.BORDER_REPLICATE)
 
-def _restore_upright_frame(frame, angle):
-    """Undo _rotate_frame_upright on the composited frame."""
-    angle = int(angle) % 360
-    if angle == 90:
-        return cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
-    if angle == 180:
-        return cv2.rotate(frame, cv2.ROTATE_180)
-    if angle == 270:
-        return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
-    return frame
+def _restore_upright_frame(frame, angle, size=None):
+    """Rotate back by -angle and crop to the original (width, height)."""
+    if not math.isfinite(float(angle)):
+        return frame
+    normalized = float(angle) % 360.0
+    if normalized < 1e-9 or 360.0 - normalized < 1e-9:
+        return frame
+    if _is_quarter_turn(normalized):
+        turns = int(round(normalized / 90.0)) % 4
+        if turns == 1:
+            restored = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+        elif turns == 2:
+            restored = cv2.rotate(frame, cv2.ROTATE_180)
+        else:
+            restored = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        if size is not None:
+            target_w, target_h = int(size[0]), int(size[1])
+            if restored.shape[:2] != (target_h, target_w):
+                x = max(0, (restored.shape[1] - target_w) // 2)
+                y = max(0, (restored.shape[0] - target_h) // 2)
+                restored = restored[y:y + target_h, x:x + target_w]
+        return restored
+    if size is None:
+        height, width = frame.shape[:2]
+        matrix = cv2.getRotationMatrix2D(((width - 1) * 0.5, (height - 1) * 0.5),
+                                         -normalized, 1.0)
+        return cv2.warpAffine(frame, matrix, (width, height), flags=cv2.INTER_CUBIC,
+                              borderMode=cv2.BORDER_REPLICATE)
+    width, height = int(size[0]), int(size[1])
+    current_h, current_w = frame.shape[:2]
+    forward = _expanded_rotation_matrix(width, height, normalized, (current_w, current_h))
+    inverse = cv2.invertAffineTransform(forward)
+    return cv2.warpAffine(frame, inverse, (width, height), flags=cv2.INTER_CUBIC,
+                          borderMode=cv2.BORDER_REPLICATE)
 
 def _restore_face(frame, face, session):
     """Restore a five-point aligned swapped crop, then feather it into the frame.
@@ -442,7 +497,7 @@ FEATURE_LIPS_LANDMARK_RANGE = (52, 64)
 OCCLUSION_EDGE_THRESHOLD = 150.0
 OCCLUSION_CHROMA_DELTA = 26.0
 OCCLUSION_LUMA_DELTA = 60.0
-OCCLUSION_MIN_AREA_RATIO = 0.01
+OCCLUSION_MIN_AREA_RATIO = 0.035
 
 def _match_face_lab(target, patch, sample_mask, strength=LAB_MATCH_STRENGTH):
     """Match patch luminance and skin chroma to the target in CIELAB space."""
@@ -566,6 +621,20 @@ def _foreground_occluder_mask(target, inside, feature_lock):
             occluder |= labels == label
     return occluder
 
+def _occluder_protection_mask(occluder, face_width):
+    """Feather genuine occluders with a multi-pixel Gaussian soft halo.
+
+    The occluder core stays at 1.0 so original foreground pixels are preserved,
+    while the surrounding gradient fades over several pixels instead of a 1px
+    hard cutoff. Sigma scales with face width and is never below 5 pixels.
+    """
+    core = occluder.astype(np.float32)
+    if not core.any():
+        return core
+    sigma = max(5.0, float(face_width) * 0.03)
+    feather = cv2.GaussianBlur(core, (0, 0), sigma)
+    return np.clip(np.maximum(core, feather), 0.0, 1.0)
+
 def _protect_face_blend(original, swapped, face):
     """LAB-match and feathered-alpha composite the swap strictly inside the jawline.
 
@@ -613,10 +682,9 @@ def _protect_face_blend(original, swapped, face):
     feather = np.where(dist >= edge_band, 1.0, feather)
     alpha = np.where(inside, feather, 0.0)
     if occluder.any():
-        # Keep the occluder core completely original, with a 1-pixel soft halo.
-        protection = np.maximum(cv2.GaussianBlur(occluder.astype(np.float32), (0, 0), 0.8),
-                                occluder.astype(np.float32))
-        alpha = alpha * (1.0 - np.clip(protection, 0.0, 1.0))
+        # Preserve the occluder core and fade smoothly over its multi-pixel halo.
+        protection = _occluder_protection_mask(occluder, w)
+        alpha = alpha * (1.0 - protection)
     # Feature locks override occluder protection and the edge feather.
     alpha = np.where(features, 1.0, alpha)
     alpha = np.where(inside, alpha, 0.0)
@@ -715,7 +783,7 @@ def swap_video(source, image_file, silent, final, audio_source=None):
                     frame = _protect_face_blend(frame, matched, target_face)
                     frame_swapped = True
             if upright_angle:
-                frame = _restore_upright_frame(frame, upright_angle)
+                frame = _restore_upright_frame(frame, upright_angle, (width, height))
             previous_tracks = next_tracks
             if frame_swapped: swapped_frames += 1
             frame = _polish_frame(frame)

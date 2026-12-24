@@ -84,12 +84,15 @@ class OutputQualityTests(unittest.TestCase):
         self.assertIn("frame_width=width, timestamp=total_frames / fps", source)
         self.assertIn("_restore_face(swapped_frame, target_face, restorer)", source)
         self.assertIn("_protect_face_blend(frame, matched, target_face)", source)
-        self.assertIn("FRAME_UPRIGHT_ROLL_DEG = 25.0", source)
+        self.assertIn("FRAME_UPRIGHT_ROLL_DEG = 18.0", source)
         self.assertIn("_dominant_face_roll(faces)", source)
         self.assertIn("_rotate_frame_upright(frame, rotation)", source)
-        self.assertIn("_restore_upright_frame(frame, upright_angle)", source)
+        self.assertIn("_restore_upright_frame(frame, upright_angle, (width, height))", source)
         self.assertIn("_feature_lock_mask(face, original.shape)", source)
         self.assertIn("_foreground_occluder_mask(target, inside, feature_lock)", source)
+        self.assertIn("OCCLUSION_MIN_AREA_RATIO = 0.035", source)
+        self.assertIn("sigma = max(5.0, float(face_width) * 0.03)", source)
+        self.assertIn("_occluder_protection_mask(occluder, w)", source)
         self.assertNotIn("OCCLUSION_PERIMETER_RATIO", source)
         self.assertNotIn("ROLL_UPRIGHT_THRESHOLD_DEG", source)
 
@@ -194,9 +197,10 @@ class OutputQualityTests(unittest.TestCase):
     def blend_helpers(self):
         tree = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
         names = {"_eye_roll_degrees", "_dominant_face_roll", "_upright_rotation_for_roll",
+                 "_is_quarter_turn", "_rotation_canvas_size", "_expanded_rotation_matrix",
                  "_rotate_frame_upright", "_restore_upright_frame", "_restore_face",
                  "_face_contour_mask", "_feature_lock_mask", "_foreground_occluder_mask",
-                 "_match_face_lab", "_protect_face_blend"}
+                 "_occluder_protection_mask", "_match_face_lab", "_protect_face_blend"}
         constants = {"FFHQ_512", "LAB_MATCH_STRENGTH", "BLEND_EDGE_BAND_RATIO",
                      "FRAME_UPRIGHT_ROLL_DEG", "FEATURE_EYE_LANDMARK_RANGES",
                      "FEATURE_BROW_LANDMARK_RANGES", "FEATURE_LIPS_LANDMARK_RANGE",
@@ -397,8 +401,8 @@ class OutputQualityTests(unittest.TestCase):
         original[40:96, 72:88] = (30, 30, 160)
         # A hand corner crossing part of the left lip polygon still cannot erase lips.
         original[96:112, 60:72] = (20, 20, 20)
-        # Small natural dark detail (4x4) below the 1% occluder area threshold.
-        original[78:82, 40:44] = (40, 35, 35)
+        # Small natural dark detail (4x4) below the 3.5% occluder area threshold.
+        original[76:80, 108:112] = (40, 35, 35)
         swapped = np.full_like(original, (150, 120, 200))
         inside, dist, edge_band = self.face_geometry(original, helpers, face)
         matched, lock = self.expected_face_match(original, swapped, face, helpers)
@@ -415,9 +419,85 @@ class OutputQualityTests(unittest.TestCase):
         self.assertTrue(np.array_equal(result[103, 66], matched[103, 66]))
         self.assertFalse(np.array_equal(result[103, 66], original[103, 66]))
         # Tiny dark blemish is not a strong occluder, so the swap replaces it.
-        self.assertTrue(bool(inside[80, 42]))
-        self.assertTrue(np.array_equal(result[80, 42], matched[80, 42]))
+        self.assertTrue(bool(inside[78, 110]))
+        self.assertTrue(np.array_equal(result[78, 110], matched[78, 110]))
         self.assertTrue(np.array_equal(result[~inside], original[~inside]))
+
+        # Immediately outside the occluder edge, alpha rises over several pixels
+        # instead of jumping across a sharp 1-pixel halo.
+        base = original.astype(np.float32)
+        match_delta = matched.astype(np.float32) - base
+        result_delta = result.astype(np.float32) - base
+        denom = np.sum(match_delta * match_delta, axis=2)
+        alpha = np.sum(match_delta * result_delta, axis=2) / np.maximum(denom, 1e-6)
+        occluder = helpers["_foreground_occluder_mask"](original, inside, lock)
+        arm_edge = int(np.flatnonzero(occluder[74]).max())
+        self.assertEqual(int(lock[74, arm_edge]), 0)
+        halo = alpha[74, arm_edge + 1:arm_edge + 11]
+        self.assertTrue(bool(inside[74, arm_edge + 10]))
+        self.assertEqual(int(lock[74, arm_edge + 1:arm_edge + 11].max()), 0)
+        self.assertGreater(float(halo[0]), 0.2)
+        self.assertLess(float(halo[0]), 0.75)
+        self.assertGreaterEqual(int(np.count_nonzero((halo > 0.05) & (halo < 0.9))), 4)
+        self.assertGreater(float(halo[-1]), 0.80)
+        self.assertTrue(all(halo[i + 1] >= halo[i] - 0.03 for i in range(len(halo) - 1)), halo)
+        self.assertAlmostEqual(float(alpha[74, arm_edge]), 0.0, places=4)
+
+    def test_small_bindi_and_eyebrow_strand_do_not_trigger_occluder_cutout(self):
+        helpers = self.blend_helpers()
+        face = self.semantic_face()
+        base = np.full((160, 160, 3), (100, 140, 180), dtype=np.uint8)
+        swapped = np.full_like(base, (150, 120, 200))
+        inside, dist, edge_band = self.face_geometry(base, helpers, face)
+        lock = helpers["_feature_lock_mask"](face, base.shape)
+        face_area = int(np.count_nonzero(inside))
+        details = {
+            # 10x10 bindi and 3x40 stray hair strand are each >1% but <3.5% of
+            # the face, so the old 1% threshold would have cut them out.
+            "bindi": ((slice(39, 49), slice(75, 85)), (25, 25, 35)),
+            "eyebrow_strand": ((slice(40, 43), slice(60, 100)), (30, 25, 25)),
+        }
+        for label, (region_slice, color) in details.items():
+            original = base.copy()
+            original[region_slice] = color
+            region = np.zeros_like(inside)
+            region[region_slice] = True
+            pixels = int(np.count_nonzero(region))
+            self.assertGreater(pixels, face_area * 0.01, label)
+            self.assertLess(pixels, face_area * 0.035, label)
+            self.assertFalse(bool((region & (lock > 0)).any()), label)
+            self.assertFalse(bool((region & ~inside).any()), label)
+            occluder = helpers["_foreground_occluder_mask"](original, inside, lock)
+            self.assertFalse(bool((occluder & region).any()), label)
+            self.assertEqual(int(np.count_nonzero(occluder)), 0, label)
+
+            matched, _ = self.expected_face_match(original, swapped, face, helpers)
+            result = helpers["_protect_face_blend"](original, swapped, face)
+            core = region & inside & (dist >= edge_band) & (lock == 0)
+            self.assertTrue(bool(core.any()), label)
+            # Neither detail is protected; both are replaced by the clean swap.
+            self.assertTrue(np.array_equal(result[core], matched[core]), label)
+            self.assertFalse(np.array_equal(result[region], original[region]), label)
+
+    def test_large_occluder_uses_smooth_multi_pixel_gaussian_feather(self):
+        helpers = self.blend_helpers()
+        occluder = np.zeros((101, 101), dtype=bool)
+        occluder[35:66, 35:66] = True
+        narrow = helpers["_occluder_protection_mask"](occluder, 100)
+        wide = helpers["_occluder_protection_mask"](occluder, 400)
+        self.assertTrue(np.array_equal(narrow[occluder], np.ones(int(occluder.sum()), dtype=np.float32)))
+        self.assertTrue(np.array_equal(wide[occluder], np.ones(int(occluder.sum()), dtype=np.float32)))
+        falloff = narrow[50, 66:90]
+        wide_falloff = wide[50, 66:90]
+        # Sigma is at least 5 px, giving a gradual multi-pixel halo, not 1 px.
+        self.assertGreater(float(falloff[0]), 0.25)
+        self.assertLess(float(falloff[0]), 0.85)
+        self.assertGreaterEqual(int(np.count_nonzero((falloff > 0.02) & (falloff < 0.85))), 6)
+        self.assertTrue(all(falloff[i] >= falloff[i + 1] - 1e-6 for i in range(len(falloff) - 1)))
+        self.assertEqual(float(narrow[50, 10]), 0.0)
+        self.assertEqual(float(narrow[50, 90]), 0.0)
+        # Larger faces scale sigma with face_width * 0.03.
+        self.assertGreater(float(wide_falloff[10]), float(falloff[10]))
 
     def test_frame_roll_rotates_whole_frame_upright_before_gfpgan_and_restores_after(self):
         helpers = self.blend_helpers()
@@ -431,12 +511,14 @@ class OutputQualityTests(unittest.TestCase):
         large_face = SimpleNamespace(kps=upside_down_kps, bbox=np.array([0, 0, 50, 50], dtype=np.float32))
         dominant = helpers["_dominant_face_roll"]([small_face, large_face])
         self.assertAlmostEqual(abs(float(dominant)), 180.0, places=3)
-        self.assertEqual(helpers["_upright_rotation_for_roll"](dominant), 180)
-        self.assertEqual(helpers["_upright_rotation_for_roll"](25.0), 0)
-        self.assertEqual(helpers["_upright_rotation_for_roll"](25.1), 90)
-        self.assertEqual(helpers["_upright_rotation_for_roll"](-25.1), 270)
-        self.assertEqual(helpers["_upright_rotation_for_roll"](135.0), 180)
-        self.assertEqual(helpers["_upright_rotation_for_roll"](None), 0)
+        self.assertAlmostEqual(helpers["_upright_rotation_for_roll"](dominant), 180.0, places=4)
+        # Small rolls keep the native frame; above 18 deg apply the exact angle.
+        self.assertEqual(helpers["_upright_rotation_for_roll"](18.0), 0.0)
+        self.assertAlmostEqual(helpers["_upright_rotation_for_roll"](18.1), 18.1, places=5)
+        self.assertAlmostEqual(helpers["_upright_rotation_for_roll"](65.0), 65.0, places=5)
+        self.assertAlmostEqual(helpers["_upright_rotation_for_roll"](110.0), 110.0, places=5)
+        self.assertAlmostEqual(helpers["_upright_rotation_for_roll"](-25.1), -25.1, places=5)
+        self.assertEqual(helpers["_upright_rotation_for_roll"](None), 0.0)
 
         class FakeRestorer:
             def __init__(self):
@@ -460,22 +542,50 @@ class OutputQualityTests(unittest.TestCase):
             self.assertGreater(len(xs), 20)
             return np.array([float(xs.mean()), float(ys.mean())], dtype=np.float32)
 
+        def rolled_view(image, roll):
+            """Synthesize a camera frame whose eye line has the requested roll."""
+            height, width = image.shape[:2]
+            radians = math.radians(-roll)
+            cos_a, sin_a = abs(math.cos(radians)), abs(math.sin(radians))
+            output_w = int(math.ceil(width * cos_a + height * sin_a))
+            output_h = int(math.ceil(width * sin_a + height * cos_a))
+            matrix = cv2.getRotationMatrix2D(((width - 1) / 2, (height - 1) / 2), -roll, 1.0)
+            matrix[0, 2] += (output_w - width) / 2
+            matrix[1, 2] += (output_h - height) / 2
+            expanded = cv2.warpAffine(image, matrix, (output_w, output_h),
+                                      flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+            left = (output_w - width) // 2
+            top = (output_h - height) // 2
+            return expanded[top:top + height, left:left + width]
+
         upright_frame = np.full((256, 256, 3), 128, dtype=np.uint8)
         for point, color in zip(upright_points, colors):
             cv2.circle(upright_frame, (int(point[0]), int(point[1])), 7, color, -1)
-        for angle in (90, 180, 270):
+        corners = np.array([[[0, 0], [255, 0], [255, 255], [0, 255]]], dtype=np.float32)
+        for angle in (90.0, 180.0, 270.0, 65.0, 110.0, -65.0):
             # Rolled source frame that must be rotated upright for detection/inference.
-            rolled_frame = helpers["_restore_upright_frame"](upright_frame, angle)
+            rolled_frame = rolled_view(upright_frame, angle)
             rolled_kps = np.stack([centroid(rolled_frame, color) for color in colors])
             roll = helpers["_eye_roll_degrees"](rolled_kps)
-            self.assertGreater(abs(float(roll)), 25.0)
+            expected_delta = (float(roll) - angle + 180.0) % 360.0 - 180.0
+            self.assertLess(abs(expected_delta), 0.5, f"{angle} deg synthetic roll measured {roll}")
             rotation = helpers["_upright_rotation_for_roll"](roll)
-            self.assertEqual(rotation, angle)
+            self.assertAlmostEqual(float(rotation), float(roll), places=6)
             upright_again = helpers["_rotate_frame_upright"](rolled_frame, rotation)
-            self.assertTrue(np.array_equal(upright_again, upright_frame))
+            expected_size = helpers["_rotation_canvas_size"](256, 256, rotation)
+            self.assertEqual((upright_again.shape[1], upright_again.shape[0]), expected_size)
+            matrix = helpers["_expanded_rotation_matrix"](256, 256, rotation, expected_size)
+            moved_corners = cv2.transform(corners, matrix)[0]
+            self.assertTrue((moved_corners[:, 0] >= -1e-5).all() and
+                            (moved_corners[:, 0] <= expected_size[0] - 1.0 + 1e-5).all(), moved_corners)
+            self.assertTrue((moved_corners[:, 1] >= -1e-5).all() and
+                            (moved_corners[:, 1] <= expected_size[1] - 1.0 + 1e-5).all(), moved_corners)
             upright_kps_now = np.stack([centroid(upright_again, color) for color in colors])
+            upright_roll = helpers["_eye_roll_degrees"](upright_kps_now)
+            self.assertLess(abs(float(upright_roll)), 0.35,
+                            f"{angle} deg frame reached detection at {upright_roll:.2f} deg")
             face = SimpleNamespace(kps=upright_kps_now, landmark_2d_106=None,
-                                   bbox=np.array([76, 98, 180, 176], dtype=np.float32))
+                                   bbox=np.array([76, 98, 400, 410], dtype=np.float32))
             session = FakeRestorer()
             restored_upright = helpers["_restore_face"](upright_again, face, session)
             self.assertIsNotNone(session.tensor)
@@ -489,10 +599,12 @@ class OutputQualityTests(unittest.TestCase):
             ry, rx = np.nonzero(red)
             gy, gx = np.nonzero(green)
             crop_roll = math.degrees(math.atan2(float(gy.mean() - ry.mean()), float(gx.mean() - rx.mean())))
-            # GFPGAN always receives an upright (horizontal eye-line) face.
-            self.assertLess(abs(crop_roll), 8.0, f"{angle} deg frame reached GFPGAN at {crop_roll:.1f} deg")
-            # Rotating the composited upright frame back restores original orientation.
-            restored_rolled = helpers["_restore_upright_frame"](restored_upright, rotation)
+            # GFPGAN always receives an upright (horizontal eye-line) face, including
+            # continuous non-90-degree rolls.
+            self.assertLess(abs(crop_roll), 0.5, f"{angle} deg frame reached GFPGAN at {crop_roll:.2f} deg")
+            # Rotating the composited upright frame back by -rotation restores the
+            # original rolled canvas at exactly (width, height).
+            restored_rolled = helpers["_restore_upright_frame"](restored_upright, rotation, (256, 256))
             self.assertEqual(restored_rolled.shape, rolled_frame.shape)
             self.assertTrue(np.isfinite(restored_rolled).all())
             red_x, red_y = (int(round(float(v))) for v in rolled_kps[0])
@@ -511,7 +623,7 @@ class OutputQualityTests(unittest.TestCase):
         idx_redetect = body.index("analysis.get(upright_frame)")
         idx_model = body.index("model.get(frame, target_face, source_face")
         idx_restore_face = body.index("_restore_face(swapped_frame, target_face, restorer)")
-        idx_restore_frame = body.index("_restore_upright_frame(frame, upright_angle)")
+        idx_restore_frame = body.index("_restore_upright_frame(frame, upright_angle, (width, height))")
         self.assertLess(idx_roll, idx_rotate)
         self.assertLess(idx_rotate, idx_redetect)
         self.assertLess(idx_redetect, idx_model)
@@ -539,9 +651,11 @@ class OutputQualityTests(unittest.TestCase):
         self.assertIn("digest(RESTORE_FILE) != RESTORE_SHA", source)
         self.assertIn("ort.InferenceSession(str(RESTORE_FILE)", source)
         self.assertIn("cv2.warpAffine(frame, matrix, (512, 512)", source)
-        self.assertNotIn("getRotationMatrix2D", source)
+        restore_face = source[source.index("def _restore_face("):source.index("def _face_contour_mask(")]
+        self.assertNotIn("getRotationMatrix2D", restore_face)
+        self.assertIn("getRotationMatrix2D", source)
         self.assertIn("_rotate_frame_upright(frame, rotation)", source)
-        self.assertIn("_restore_upright_frame(frame, upright_angle)", source)
+        self.assertIn("_restore_upright_frame(frame, upright_angle, (width, height))", source)
 
 
 if __name__ == "__main__":
