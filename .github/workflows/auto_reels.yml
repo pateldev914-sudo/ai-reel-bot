@@ -92,7 +92,7 @@ jobs:
     needs: [resolve-accounts, discover-reels]
     if: always() && needs.resolve-accounts.result == 'success' && needs.resolve-accounts.outputs.account_count != '0' && (needs.discover-reels.result == 'success' || needs.discover-reels.result == 'skipped' || needs.discover-reels.result == 'failure')
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       # Each account must see the previous account's committed history before selecting.

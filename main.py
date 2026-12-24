@@ -37,6 +37,11 @@ APIFY_TIMEOUT_SECONDS = 60
 APIFY_MEMORY_MBYTES = 2048
 APIFY_PROFILE_RESULTS_LIMIT = 10
 SWAP_TIMEOUT_SECONDS = 1800
+# CPU InsightFace + GFPGAN can take over an hour on a 30s 1080p Reel; the
+# local worker timeout must exceed a full slow-runner CPU render (and match
+# the workflow job timeout headroom) or the first timeout leaves the worker
+# lock held so every remaining candidate fails with HTTP 429.
+LOCAL_WORKER_TIMEOUT_SECONDS = 14400
 HTTP_TIMEOUT = (20, 120)
 GRAPH_VERSION_DEFAULT = "v27.0"
 TOKEN_VALIDATION_GRAPH_VERSION = "v21.0"
@@ -1566,7 +1571,7 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
                         "original_audio_file": (source_video.name, audio_file, "video/mp4"),
                     },
                     data={"caption": caption},
-                    timeout=(30, 3600),
+                    timeout=(30, LOCAL_WORKER_TIMEOUT_SECONDS),
                 )
             if response.status_code >= 400:
                 detail = local_worker_error(response, "/swap-files", c)
@@ -1583,7 +1588,7 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
                     f"{api_base}/validate-files",
                     headers={"Authorization": f"Bearer {c.swap_api_key}"},
                     files={"video_file": (muxed.name, video_file, "video/mp4")},
-                    timeout=(30, 3600),
+                    timeout=(30, LOCAL_WORKER_TIMEOUT_SECONDS),
                 )
             if response.status_code >= 400:
                 detail = local_worker_error(response, "/validate-files", c)

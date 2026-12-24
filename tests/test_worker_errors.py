@@ -50,6 +50,19 @@ class WorkerErrorTests(unittest.TestCase):
         self.assertIn("video_file", argument_names)
         self.assertIn("image_file", argument_names)
 
+    def test_local_cpu_swap_timeout_allows_long_cpu_render_with_job_headroom(self):
+        main_source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("LOCAL_WORKER_TIMEOUT_SECONDS = 14400", main_source)
+        tree = ast.parse(main_source)
+        swap_face = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                         and node.name == "swap_face")
+        source = ast.get_source_segment(main_source, swap_face)
+        self.assertEqual(source.count("timeout=(30, LOCAL_WORKER_TIMEOUT_SECONDS)"), 2)
+        self.assertNotIn("3600", source)
+        workflow = (ROOT / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
+        self.assertIn("timeout-minutes: 360", workflow)
+        self.assertNotIn("timeout-minutes: 90", workflow)
+
     def test_pipeline_does_not_send_a_public_url_to_worker(self):
         tree = ast.parse((ROOT / "main.py").read_text(encoding="utf-8"))
         swap_face = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "swap_face")

@@ -480,7 +480,10 @@ def run_space_pipeline(video_path: Path, face_path: Path, *,
     try:
         fallback_path = local_cpu_fallback(motion_path, face_path)
     except Exception as exc:
-        raise HFPipelineError("HF face stage and local CPU face-swap fallback both failed.") from exc
+        reason = f"{type(exc).__name__}: {exc}".strip()[:500]
+        raise HFPipelineError(
+            f"HF face stage and local CPU face-swap fallback both failed: {reason}"
+        ) from exc
     fallback_path = Path(fallback_path)
     if not fallback_path.is_file() or fallback_path.stat().st_size == 0:
         raise HFPipelineError("Local CPU face-swap fallback returned no output video.")
