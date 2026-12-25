@@ -83,14 +83,14 @@ class OutputQualityTests(unittest.TestCase):
         self.assertIn("face.landmark_2d_106 = np.asarray(filtered_landmarks, dtype=np.float32)", source)
         self.assertIn("frame_width=width, timestamp=total_frames / fps", source)
         self.assertIn("_restore_face(swapped_frame, target_face, restorer)", source)
-        self.assertIn("_protect_face_blend(frame, matched, target_face)", source)
+        self.assertIn("previous_stats=track.get('lab_stats'), return_stats=True", source)
         self.assertIn("FRAME_UPRIGHT_ROLL_DEG = 18.0", source)
         self.assertIn("_dominant_face_roll(faces)", source)
         self.assertIn("_rotate_frame_upright(frame, rotation)", source)
         self.assertIn("_restore_upright_frame(frame, upright_angle, (width, height))", source)
-        self.assertIn("hull = center + (hull - center) * 0.94", source)
+        self.assertIn("hull = center + (hull - center) * 0.93", source)
         self.assertIn("LAB_MATCH_STRENGTH = 0.65", source)
-        self.assertIn("sigma = max(6.0, float(w) * 0.065)", source)
+        self.assertIn("sigma = max(7.0, float(w) * 0.07)", source)
         self.assertNotIn("_foreground_occluder_mask", source)
         self.assertNotIn("_feature_lock_mask", source)
         self.assertNotIn("OCCLUSION_PERIMETER_RATIO", source)
@@ -200,7 +200,7 @@ class OutputQualityTests(unittest.TestCase):
                  "_is_quarter_turn", "_rotation_canvas_size", "_expanded_rotation_matrix",
                  "_rotate_frame_upright", "_restore_upright_frame", "_restore_face",
                  "_face_contour_mask", "_match_face_lab", "_protect_face_blend"}
-        constants = {"FFHQ_512", "LAB_MATCH_STRENGTH", "BLEND_EDGE_BAND_RATIO",
+        constants = {"FFHQ_512", "LAB_MATCH_STRENGTH", "LAB_STATS_CURRENT_WEIGHT", "BLEND_EDGE_BAND_RATIO",
                      "FRAME_UPRIGHT_ROLL_DEG"}
         nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
         assigns = [n for n in tree.body if isinstance(n, ast.Assign) and any(
@@ -272,6 +272,33 @@ class OutputQualityTests(unittest.TestCase):
         self.assertLess(matched_error, raw_error * 0.40)
         self.assertLess(abs(float(matched_lab[0] - target_lab[0])), 6.0)
 
+    def test_lab_color_statistics_smooth_80_20_and_reset_after_scene_cut(self):
+        helpers = self.blend_helpers()
+        mask = np.ones((40, 40), dtype=bool)
+        patch = np.full((40, 40, 3), (140, 120, 190), dtype=np.uint8)
+        first_target = np.full((40, 40, 3), (90, 130, 170), dtype=np.uint8)
+        second_target = np.full((40, 40, 3), (150, 170, 210), dtype=np.uint8)
+        _, first_stats = helpers["_match_face_lab"](
+            first_target, patch, mask, return_stats=True)
+        _, smoothed = helpers["_match_face_lab"](
+            second_target, patch, mask, previous_stats=first_stats, return_stats=True)
+        current = cv2.cvtColor(second_target, cv2.COLOR_BGR2LAB).astype(np.float32)[mask].mean(axis=0)
+        expected = 0.8 * current + 0.2 * first_stats["target_mean"]
+        np.testing.assert_allclose(smoothed["target_mean"], expected, atol=1e-5)
+        self.assertEqual(helpers["LAB_STATS_CURRENT_WEIGHT"], 0.8)
+
+        track_helpers = self.filter_helpers()
+        tracks = []
+        face = self.make_face((200, 300))
+        tracks = [track_helpers["_smooth_face_keypoints"](
+            face, tracks, set(), frame_width=1000, timestamp=0.0)]
+        tracks[0]["lab_stats"] = first_stats
+        cut_face = self.make_face((600, 300))
+        reset = track_helpers["_smooth_face_keypoints"](
+            cut_face, tracks, set(), frame_width=1000, timestamp=1/30)
+        self.assertTrue(reset["scene_cut"])
+        self.assertIsNone(reset["lab_stats"])
+
     def test_protect_face_blend_uses_lab_matching_and_feathered_alpha_without_seamless_clone(self):
         source = (ROOT / "server.py").read_text(encoding="utf-8")
         self.assertNotIn("seamlessClone", source)
@@ -279,6 +306,8 @@ class OutputQualityTests(unittest.TestCase):
         self.assertIn("cv2.COLOR_BGR2LAB", source)
         self.assertIn("cv2.distanceTransform", source)
         self.assertIn("BLEND_EDGE_BAND_RATIO = 0.12", source)
+        self.assertIn("LAB_STATS_CURRENT_WEIGHT = 0.8", source)
+        self.assertIn("alpha = cv2.GaussianBlur(alpha, (0, 0), sigmaX=max(1.0, sigma * 0.5)", source)
         helpers = self.blend_helpers()
         face = self.semantic_face(cx=48, cy=48, rx=34, ry=38)
         original = np.full((96, 96, 3), (100, 140, 180), dtype=np.uint8)
@@ -340,7 +369,7 @@ class OutputQualityTests(unittest.TestCase):
         self.assertEqual(result.shape, original.shape)
         self.assertTrue(np.isfinite(result).all())
         self.assertFalse(np.array_equal(result[74, 74], original[74, 74]))
-        self.assertIn("sigma = max(6.0, float(w) * 0.065)", (ROOT / "server.py").read_text(encoding="utf-8"))
+        self.assertIn("sigma = max(7.0, float(w) * 0.07)", (ROOT / "server.py").read_text(encoding="utf-8"))
 
     def test_frame_roll_rotates_whole_frame_upright_before_gfpgan_and_restores_after(self):
         helpers = self.blend_helpers()
@@ -433,7 +462,7 @@ class OutputQualityTests(unittest.TestCase):
             restored_upright = helpers["_restore_face"](upright_again, face, session)
             self.assertIsNotNone(session.tensor)
             self.assertEqual(session.tensor.shape, (1, 3, 512, 512))
-            self.assertAlmostEqual(float(session.weight[0]), 0.7, places=5)
+            self.assertAlmostEqual(float(session.weight[0]), 0.72, places=5)
             rgb = session.tensor[0]
             red = (rgb[0] > 0.5) & (rgb[1] < -0.25) & (rgb[2] < -0.25)
             green = (rgb[1] > 0.5) & (rgb[0] < -0.25) & (rgb[2] < -0.25)
@@ -489,6 +518,8 @@ class OutputQualityTests(unittest.TestCase):
 
     def test_restoration_model_is_pinned_cached_and_used(self):
         source = (ROOT / "server.py").read_text(encoding="utf-8")
+        restore_face = source[source.index("def _restore_face("):source.index("def _face_contour_mask(")]
+        self.assertIn("np.array([0.72], dtype=dtype)", restore_face)
         self.assertIn("MODELS / 'GFPGANv1.4.onnx'", source)
         self.assertRegex(source, r"RESTORE_SHA = '[0-9a-f]{64}'")
         self.assertIn("digest(RESTORE_FILE) != RESTORE_SHA", source)

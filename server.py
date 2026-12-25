@@ -269,6 +269,7 @@ def _smooth_face_keypoints(face, previous_tracks, used_tracks=None, frame_width=
         'landmark_2d_106': None if filtered_landmarks is None else np.asarray(filtered_landmarks, dtype=np.float32).copy(),
         'kps_filter': kps_filter,
         'landmark_filter': landmark_filter,
+        'lab_stats': None if scene_cut or previous is None else previous.get('lab_stats'),
         'timestamp': float(timestamp),
         'scene_cut': bool(scene_cut),
     }
@@ -443,7 +444,7 @@ def _restore_face(frame, face, session):
             inputs[spec.name] = tensor
         elif spec.name == 'weight':
             dtype = np.float64 if spec.type == 'tensor(double)' else np.float32
-            inputs[spec.name] = np.array([0.7], dtype=dtype)
+            inputs[spec.name] = np.array([0.72], dtype=dtype)
         else:
             raise RuntimeError(f'Unsupported GFPGAN input: {spec.name}')
     output = np.asarray(session.run(None, inputs)[0])[0]
@@ -469,7 +470,7 @@ def _face_contour_mask(face, shape):
         hull = cv2.convexHull(points.astype(np.float32)).reshape(-1, 2)
         # Inset the hull slightly to avoid sampling beyond the visible jaw.
         center = hull.mean(axis=0)
-        hull = center + (hull - center) * 0.94
+        hull = center + (hull - center) * 0.93
     else:
         kps = np.asarray(getattr(face, 'kps', []), dtype=np.float32)
         if kps.shape != (5, 2) or not np.isfinite(kps).all():
@@ -491,30 +492,44 @@ def _face_contour_mask(face, shape):
 
 LAB_MATCH_STRENGTH = 0.65
 BLEND_EDGE_BAND_RATIO = 0.12
+LAB_STATS_CURRENT_WEIGHT = 0.8
 
-def _match_face_lab(target, patch, sample_mask, strength=LAB_MATCH_STRENGTH):
-    """Match patch luminance and skin chroma to the target in CIELAB space."""
+def _match_face_lab(target, patch, sample_mask, strength=LAB_MATCH_STRENGTH,
+                    previous_stats=None, return_stats=False):
+    """Match LAB stats to the target, smoothing same-track stats over time."""
     if sample_mask is None or int(np.count_nonzero(sample_mask)) < 12:
-        return patch
+        return (patch, previous_stats) if return_stats else patch
     target_lab = cv2.cvtColor(target, cv2.COLOR_BGR2LAB).astype(np.float32)
     patch_lab = cv2.cvtColor(patch, cv2.COLOR_BGR2LAB).astype(np.float32)
     target_values = target_lab[sample_mask]
     patch_values = patch_lab[sample_mask]
-    target_mean, target_std = target_values.mean(axis=0), target_values.std(axis=0)
-    patch_mean, patch_std = patch_values.mean(axis=0), np.maximum(patch_values.std(axis=0), 1.0)
+    current_stats = {
+        'target_mean': target_values.mean(axis=0),
+        'target_std': target_values.std(axis=0),
+        'patch_mean': patch_values.mean(axis=0),
+        'patch_std': np.maximum(patch_values.std(axis=0), 1.0),
+    }
+    stats = {}
+    for name, current in current_stats.items():
+        previous = None if previous_stats is None else previous_stats.get(name)
+        stats[name] = (current if previous is None else
+                       LAB_STATS_CURRENT_WEIGHT * current + (1.0 - LAB_STATS_CURRENT_WEIGHT) * previous)
+    target_mean, target_std = stats['target_mean'], stats['target_std']
+    patch_mean, patch_std = stats['patch_mean'], stats['patch_std']
     scale = np.clip(target_std / patch_std, 0.5, 2.0)
     matched = (patch_lab - patch_mean) * scale + target_mean
     matched = patch_lab * (1.0 - strength) + matched * strength
     matched = np.clip(matched, 0.0, 255.0).astype(np.uint8)
-    return cv2.cvtColor(matched, cv2.COLOR_LAB2BGR)
+    result = cv2.cvtColor(matched, cv2.COLOR_LAB2BGR)
+    return (result, stats) if return_stats else result
 
-def _protect_face_blend(original, swapped, face):
-    """Blend the face with a contracted 106-point contour and broad Gaussian feather."""
+def _protect_face_blend(original, swapped, face, previous_stats=None, return_stats=False):
+    """Blend a 93%-contracted face contour with multi-pass Gaussian feathering."""
     mask = _face_contour_mask(face, original.shape)
     x, y, w, h = cv2.boundingRect(mask)
     if w < 4 or h < 4:
-        return original
-    sigma = max(6.0, float(w) * 0.065)
+        return (original, previous_stats) if return_stats else original
+    sigma = max(7.0, float(w) * 0.07)
     pad = int(np.ceil(3.0 * sigma))
     height, width = original.shape[:2]
     left, top = max(0, x - pad), max(0, y - pad)
@@ -526,17 +541,20 @@ def _protect_face_blend(original, swapped, face):
     edge_band = max(2.0, min(float(w), float(h)) * BLEND_EDGE_BAND_RATIO)
     core = dist >= edge_band
     sample_mask = core if int(np.count_nonzero(core)) >= 12 else contour > 0
-    matched = _match_face_lab(target, patch, sample_mask)
+    matched, stats = _match_face_lab(target, patch, sample_mask,
+                                     previous_stats=previous_stats, return_stats=True)
     # Gaussian feather softens the contracted contour; lock the inner face core
     # fully opaque so eyes, brows, lips and bindis remain intact.
     alpha = cv2.GaussianBlur(contour, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    alpha = cv2.GaussianBlur(alpha, (0, 0), sigmaX=max(1.0, sigma * 0.5),
+                             sigmaY=max(1.0, sigma * 0.5))
     alpha = np.where(core, 1.0, alpha)
     alpha = np.clip(alpha, 0.0, 1.0)[:, :, None]
     blended = np.clip(target.astype(np.float32) * (1.0 - alpha) + matched.astype(np.float32) * alpha,
                       0, 255).astype(np.uint8)
     result = original.copy()
     result[top:bottom, left:right] = blended
-    return result
+    return (result, stats) if return_stats else result
 
 def _leading_black_trim_frames(cap, fps, max_seconds=0.2, threshold=8.0):
     """Skip only a short black fade at the head and leave later frames untouched."""
@@ -616,15 +634,18 @@ def swap_video(source, image_file, silent, final, audio_source=None):
                 if upright_faces:
                     frame, faces, upright_angle = upright_frame, upright_faces, rotation
             for target_face in faces:
-                next_tracks.append(_smooth_face_keypoints(
+                track = _smooth_face_keypoints(
                     target_face, previous_tracks, used_tracks,
-                    frame_width=width, timestamp=total_frames / fps))
+                    frame_width=width, timestamp=total_frames / fps)
                 swapped_frame = model.get(frame, target_face, source_face, paste_back=True)
                 if swapped_frame is not None:
                     restored_frame = _restore_face(swapped_frame, target_face, restorer)
                     matched = _match_face_skin_tone(frame, restored_frame, target_face)
-                    frame = _protect_face_blend(frame, matched, target_face)
+                    frame, track['lab_stats'] = _protect_face_blend(
+                        frame, matched, target_face,
+                        previous_stats=track.get('lab_stats'), return_stats=True)
                     frame_swapped = True
+                next_tracks.append(track)
             if upright_angle:
                 frame = _restore_upright_frame(frame, upright_angle, (width, height))
             previous_tracks = next_tracks
