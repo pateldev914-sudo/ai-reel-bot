@@ -469,7 +469,7 @@ def _face_contour_mask(face, shape):
         hull = cv2.convexHull(points.astype(np.float32)).reshape(-1, 2)
         # Inset the hull slightly to avoid sampling beyond the visible jaw.
         center = hull.mean(axis=0)
-        hull = center + (hull - center) * 0.97
+        hull = center + (hull - center) * 0.94
     else:
         kps = np.asarray(getattr(face, 'kps', []), dtype=np.float32)
         if kps.shape != (5, 2) or not np.isfinite(kps).all():
@@ -489,15 +489,8 @@ def _face_contour_mask(face, shape):
     cv2.fillConvexPoly(mask, hull, 255, lineType=cv2.LINE_AA)
     return mask
 
-LAB_MATCH_STRENGTH = 0.85
+LAB_MATCH_STRENGTH = 0.65
 BLEND_EDGE_BAND_RATIO = 0.12
-FEATURE_EYE_LANDMARK_RANGES = ((33, 43), (87, 97))
-FEATURE_BROW_LANDMARK_RANGES = ((43, 52), (97, 106))
-FEATURE_LIPS_LANDMARK_RANGE = (52, 64)
-OCCLUSION_EDGE_THRESHOLD = 150.0
-OCCLUSION_CHROMA_DELTA = 26.0
-OCCLUSION_LUMA_DELTA = 60.0
-OCCLUSION_MIN_AREA_RATIO = 0.035
 
 def _match_face_lab(target, patch, sample_mask, strength=LAB_MATCH_STRENGTH):
     """Match patch luminance and skin chroma to the target in CIELAB space."""
@@ -515,179 +508,29 @@ def _match_face_lab(target, patch, sample_mask, strength=LAB_MATCH_STRENGTH):
     matched = np.clip(matched, 0.0, 255.0).astype(np.uint8)
     return cv2.cvtColor(matched, cv2.COLOR_LAB2BGR)
 
-def _feature_lock_mask(face, shape):
-    """Build the hard alpha=1.0 lock for eyes, brows and the outer lips polygon.
-
-    Uses the exact landmark_2d_106 eye contours (33-42 and 87-96), outer lip
-    polygon (52-63) and brow arches (43-51 and 97-105). Those regions are always
-    taken from the swapped/restored face so eyes, teeth and lips never get holes.
-    """
-    height, width = shape[:2]
-    lock = np.zeros((height, width), dtype=np.uint8)
-    landmarks = getattr(face, 'landmark_2d_106', None)
-    points = np.asarray(landmarks, dtype=np.float32) if landmarks is not None else np.empty((0, 2))
-    if points.shape == (106, 2) and np.isfinite(points).all():
-        pts = np.rint(points).astype(np.int32)
-        pts[:, 0] = np.clip(pts[:, 0], 0, width - 1)
-        pts[:, 1] = np.clip(pts[:, 1], 0, height - 1)
-        for start, end in FEATURE_EYE_LANDMARK_RANGES:
-            cv2.fillPoly(lock, [pts[start:end]], 255)
-        lips_start, lips_end = FEATURE_LIPS_LANDMARK_RANGE
-        cv2.fillPoly(lock, [pts[lips_start:lips_end]], 255)
-        kps = np.asarray(getattr(face, 'kps', []), dtype=np.float32)
-        if kps.shape == (5, 2) and np.isfinite(kps).all():
-            eye_distance = float(np.linalg.norm(kps[1] - kps[0]))
-        else:
-            eye_distance = float(np.linalg.norm(points[42] - points[33]))
-        brow_thickness = max(2, round(max(eye_distance, 1.0) * 0.07))
-        for start, end in FEATURE_BROW_LANDMARK_RANGES:
-            cv2.polylines(lock, [pts[start:end]], False, 255, thickness=brow_thickness,
-                          lineType=cv2.LINE_8)
-        return lock
-    kps = np.asarray(getattr(face, 'kps', []), dtype=np.float32)
-    if kps.shape != (5, 2) or not np.isfinite(kps).all():
-        return lock
-    eye_distance = float(np.linalg.norm(kps[1] - kps[0]))
-    if eye_distance <= 0:
-        return lock
-    eye_radius = max(2, round(eye_distance * 0.18))
-    for index in (0, 1):
-        center = (int(round(float(kps[index, 0]))), int(round(float(kps[index, 1]))))
-        cv2.circle(lock, center, eye_radius, 255, -1, lineType=cv2.LINE_8)
-    mouth_delta = kps[4] - kps[3]
-    mouth_width = float(np.linalg.norm(mouth_delta))
-    if mouth_width > 0:
-        center = (int(round(float((kps[3, 0] + kps[4, 0]) * 0.5))),
-                  int(round(float((kps[3, 1] + kps[4, 1]) * 0.5))))
-        axes = (max(2, round(mouth_width * 0.56)), max(2, round(mouth_width * 0.28)))
-        angle = math.degrees(math.atan2(float(mouth_delta[1]), float(mouth_delta[0])))
-        cv2.ellipse(lock, center, axes, angle, 0, 360, 255, -1, lineType=cv2.LINE_8)
-    return lock
-
-def _foreground_occluder_mask(target, inside, feature_lock):
-    """Detect strong foreground occluders (hands, arms, hair) across the face.
-
-    An occluder must disagree with the surrounding cheek skin in chroma or
-    luminance, form a strong edge, or be a large shape enclosed by strong edges.
-    Tiny natural details (nostrils, creases) are dropped by the area threshold,
-    and locked eye/lip/brow features are always excluded.
-    """
-    occluder = np.zeros(inside.shape, dtype=bool)
-    area = int(np.count_nonzero(inside))
-    if area == 0 or target.size == 0:
-        return occluder
-    features = feature_lock > 0
-    ycc = cv2.cvtColor(target, cv2.COLOR_BGR2YCrCb)
-    hsv = cv2.cvtColor(target, cv2.COLOR_BGR2HSV)
-    y = ycc[:, :, 0].astype(np.float32)
-    cr = ycc[:, :, 1].astype(np.float32)
-    cb = ycc[:, :, 2].astype(np.float32)
-    skin = ((y > 25) & (cr >= 125) & (cr <= 190) & (cb >= 65) & (cb <= 145)
-            & (hsv[:, :, 1] < 220))
-    sample = inside & ~features & skin
-    if int(np.count_nonzero(sample)) < 12:
-        sample = inside & ~features
-    if int(np.count_nonzero(sample)) < 12:
-        sample = inside
-    if not sample.any():
-        return occluder
-    ref_y = float(np.median(y[sample]))
-    ref_cr = float(np.median(cr[sample]))
-    ref_cb = float(np.median(cb[sample]))
-    chroma_delta = np.sqrt((cr - ref_cr) ** 2 + (cb - ref_cb) ** 2)
-    luma_delta = np.abs(y - ref_y)
-    strong_color = (~skin) & ((chroma_delta > OCCLUSION_CHROMA_DELTA)
-                              | (luma_delta > OCCLUSION_LUMA_DELTA))
-    gray = cv2.cvtColor(target, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-    gradient = cv2.magnitude(gx, gy)
-    strong_edges = (gradient > OCCLUSION_EDGE_THRESHOLD) & inside & ~features
-    outline = cv2.morphologyEx(strong_edges.astype(np.uint8) * 255, cv2.MORPH_CLOSE,
-                               np.ones((3, 3), np.uint8))
-    minimum_area = max(6.0, area * OCCLUSION_MIN_AREA_RATIO)
-    filled = np.zeros(inside.shape, dtype=bool)
-    contours, _ = cv2.findContours(outline, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    for contour in contours:
-        if cv2.contourArea(contour) < minimum_area:
-            continue
-        region = np.zeros(inside.shape, dtype=np.uint8)
-        cv2.drawContours(region, [contour], -1, 255, thickness=-1)
-        filled |= (region > 0) & inside & ~features
-    candidate = (strong_color | filled | strong_edges) & inside & ~features
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(candidate.astype(np.uint8), 8)
-    for label in range(1, count):
-        if float(stats[label, cv2.CC_STAT_AREA]) >= minimum_area:
-            occluder |= labels == label
-    return occluder
-
-def _occluder_protection_mask(occluder, face_width):
-    """Feather genuine occluders with a multi-pixel Gaussian soft halo.
-
-    The occluder core stays at 1.0 so original foreground pixels are preserved,
-    while the surrounding gradient fades over several pixels instead of a 1px
-    hard cutoff. Sigma scales with face width and is never below 5 pixels.
-    """
-    core = occluder.astype(np.float32)
-    if not core.any():
-        return core
-    sigma = max(5.0, float(face_width) * 0.03)
-    feather = cv2.GaussianBlur(core, (0, 0), sigma)
-    return np.clip(np.maximum(core, feather), 0.0, 1.0)
-
 def _protect_face_blend(original, swapped, face):
-    """LAB-match and feathered-alpha composite the swap strictly inside the jawline.
-
-    The 106-landmark contour is a hard boundary. Skin luminance and chroma are
-    matched to the surrounding target in LAB space, then composited with a
-    textured feathered outer 12% edge. Inside the face, exact eye contours,
-    brows and the outer lips polygon from landmark_2d_106 are locked at alpha
-    1.0, while strong foreground occluders (hands, arms, hair) crossing
-    forehead, nose or cheeks are detected by chroma/luminance/edge discontinuity
-    and keep the original pixels so the swap never smears across them.
-    """
+    """Blend the face with a contracted 106-point contour and broad Gaussian feather."""
     mask = _face_contour_mask(face, original.shape)
     x, y, w, h = cv2.boundingRect(mask)
     if w < 4 or h < 4:
         return original
-    pad = max(4, round(min(w, h) * 0.06))
+    sigma = max(6.0, float(w) * 0.065)
+    pad = int(np.ceil(3.0 * sigma))
     height, width = original.shape[:2]
     left, top = max(0, x - pad), max(0, y - pad)
     right, bottom = min(width, x + w + pad), min(height, y + h + pad)
     target = original[top:bottom, left:right]
     patch = swapped[top:bottom, left:right]
-    contour = mask[top:bottom, left:right]
-    inside = contour > 0
-    feature_lock = _feature_lock_mask(face, original.shape)[top:bottom, left:right]
-    features = feature_lock > 0
-    dist = cv2.distanceTransform(inside.astype(np.uint8), cv2.DIST_L2, 5)
-    edge_band = max(2.0, min(w, h) * BLEND_EDGE_BAND_RATIO)
-    occluder = _foreground_occluder_mask(target, inside, feature_lock)
-    # Sample clean cheek skin for LAB matching, away from features and occluders.
-    sample_mask = inside & ~features & ~occluder & (dist >= edge_band)
-    if int(np.count_nonzero(sample_mask)) < 12:
-        sample_mask = inside & ~features & ~occluder
-    if int(np.count_nonzero(sample_mask)) < 12:
-        sample_mask = inside & ~features
-    if int(np.count_nonzero(sample_mask)) < 12:
-        sample_mask = inside
+    contour = (mask[top:bottom, left:right] > 0).astype(np.float32)
+    dist = cv2.distanceTransform(contour.astype(np.uint8), cv2.DIST_L2, 5)
+    edge_band = max(2.0, min(float(w), float(h)) * BLEND_EDGE_BAND_RATIO)
+    core = dist >= edge_band
+    sample_mask = core if int(np.count_nonzero(core)) >= 12 else contour > 0
     matched = _match_face_lab(target, patch, sample_mask)
-    # Multi-scale feather: ramp inward from the contour boundary across the
-    # outer 12% edge band, then combine fine + coarse Gaussian blur passes.
-    ramp = np.clip(dist / edge_band, 0.0, 1.0)
-    ramp = ramp * ramp * (3.0 - 2.0 * ramp)
-    fine = cv2.GaussianBlur(ramp, (0, 0), max(0.8, edge_band * 0.18))
-    coarse = cv2.GaussianBlur(ramp, (0, 0), max(1.5, edge_band * 0.45))
-    feather = np.clip(0.65 * fine + 0.35 * coarse, 0.0, 1.0)
-    feather = np.where(dist >= edge_band, 1.0, feather)
-    alpha = np.where(inside, feather, 0.0)
-    if occluder.any():
-        # Preserve the occluder core and fade smoothly over its multi-pixel halo.
-        protection = _occluder_protection_mask(occluder, w)
-        alpha = alpha * (1.0 - protection)
-    # Feature locks override occluder protection and the edge feather.
-    alpha = np.where(features, 1.0, alpha)
-    alpha = np.where(inside, alpha, 0.0)
+    # Gaussian feather softens the contracted contour; lock the inner face core
+    # fully opaque so eyes, brows, lips and bindis remain intact.
+    alpha = cv2.GaussianBlur(contour, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    alpha = np.where(core, 1.0, alpha)
     alpha = np.clip(alpha, 0.0, 1.0)[:, :, None]
     blended = np.clip(target.astype(np.float32) * (1.0 - alpha) + matched.astype(np.float32) * alpha,
                       0, 255).astype(np.uint8)

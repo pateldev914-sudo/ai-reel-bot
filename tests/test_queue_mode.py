@@ -58,6 +58,23 @@ class QueueModeTests(unittest.TestCase):
         self.assertEqual(post.call_args.kwargs["data"]["share_to_feed"], "true")
         self.assertEqual(post.call_args.kwargs["data"]["thumb_offset"], "1500")
 
+    def test_instagram_post_retries_explicit_transient_response(self):
+        class Response:
+            def __init__(self, status, media_id):
+                self.status_code, self.media_id = status, media_id
+            def json(self):
+                return {"id": self.media_id}
+        with patch.dict(os.environ, {"IG_TOKEN_MODE": "facebook"}), \
+             patch.object(main.time, "sleep"), \
+             patch.object(main.requests, "post", side_effect=[
+                 Response(503, ""), Response(200, "container-ok")
+             ]) as post:
+            result = main.create_ig_reel_container(
+                queue_config(), "https://cdn.example.test/video.mp4", "caption"
+            )
+        self.assertEqual(result, "container-ok")
+        self.assertEqual(post.call_count, 2)
+
     def test_ready_queue_assets_filters_mp4_and_sorts_oldest_first(self):
         response = type("Response", (), {
             "status_code": 200,

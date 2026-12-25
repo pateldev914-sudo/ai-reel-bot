@@ -94,6 +94,20 @@ class RetryAndCaptionTests(unittest.TestCase):
                 main.run_pipeline(config(), Path(temp) / "history.json")
             fetch.assert_not_called()
 
+    def test_consumed_shared_pool_refreshes_meta_for_account_without_apify(self):
+        stale = reel("already-used", 100, "caption")
+        fresh = reel("fresh-from-meta", 90, "caption")
+        with patch.dict(os.environ, {"APIFY_TOKEN": "", "APIFY_TOKENS": ""}), \
+             patch.object(main.reel_selection, "validate_public_mp4", return_value=True), \
+             patch.object(main, "_fetch_business_discovery", return_value=[fresh]) as discovery, \
+             patch.object(main, "fetch_trending_reels") as apify_path:
+            candidates = main._account_discovery_candidates(
+                config(), [stale], {stale["shortCode"]}, rotation_index=3
+            )
+        self.assertEqual([item["id"] for item in candidates], [fresh["shortCode"]])
+        discovery.assert_called_once_with(config(), 3, {stale["shortCode"]})
+        apify_path.assert_not_called()
+
     def test_candidate_selection_is_bounded_to_five(self):
         items = [reel(f"candidate-{index}", 100 - index, "caption") for index in range(6)]
         with patch.object(main.reel_selection, "validate_public_mp4", return_value=True):

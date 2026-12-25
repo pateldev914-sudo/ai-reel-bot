@@ -505,6 +505,22 @@ class BusinessDiscoveryTests(unittest.TestCase):
             self.assertEqual(main._fetch_business_discovery(make_config(), posted_ids={"abc"}), [])
             probe.assert_not_called()
 
+    def test_transient_business_discovery_http_retries_then_continues(self):
+        class Response:
+            def __init__(self, status, payload):
+                self.status_code, self.payload = status, payload
+            def json(self):
+                return self.payload
+        media = {"id": "retry-id", "shortcode": "retry-code", "media_type": "VIDEO",
+                 "media_url": "https://cdn.example.test/retry.mp4"}
+        responses = [Response(503, {}), Response(200, {"business_discovery": {"media": {"data": [media]}}})]
+        responses.extend(Response(200, {}) for _ in range(7))
+        with patch.object(main.requests, "get", side_effect=responses) as get, \
+             patch.object(main.time, "sleep"), patch.object(main, "_probe_reel_duration", return_value=9.0):
+            items = main._fetch_business_discovery(make_config())
+        self.assertEqual(len(items), 1)
+        self.assertGreaterEqual(get.call_count, 9)
+
 class ApifyInputTests(unittest.TestCase):
     def test_profile_discovery_requests_multiple_reels_per_creator(self):
         payloads = main._profile_payloads(make_config())

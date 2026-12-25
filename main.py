@@ -1028,24 +1028,30 @@ def _probe_reel_duration(media_url: str) -> float | None:
     executable = shutil.which("ffprobe")
     if not executable:
         raise PipelineError("ffprobe is required for Instagram discovery. Install FFmpeg.")
-    try:
-        result = subprocess.run(
-            [executable, "-v", "error", "-protocol_whitelist", "https,tls,tcp,crypto",
-             "-show_entries", "format=duration:stream=codec_type,duration", "-of", "json", media_url],
-            capture_output=True, text=True, timeout=30, check=False,
-        )
-        if result.returncode != 0:
-            return None
-        data = json.loads(result.stdout)
-        streams = data.get("streams") or []
-        if not any(stream.get("codec_type") == "video" for stream in streams):
-            return None
-        value = float((data.get("format") or {}).get("duration") or
-                      next((stream.get("duration") for stream in streams
-                            if stream.get("codec_type") == "video" and stream.get("duration")), 0))
-        return value if math.isfinite(value) and value > 0 else None
-    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError):
-        return None
+    for attempt in range(3):
+        try:
+            result = subprocess.run(
+                [executable, "-v", "error", "-rw_timeout", "30000000",
+                 "-user_agent", DOWNLOAD_HEADERS["User-Agent"],
+                 "-protocol_whitelist", "https,tls,tcp,crypto",
+                 "-show_entries", "format=duration:stream=codec_type,duration", "-of", "json", media_url],
+                capture_output=True, text=True, timeout=40, check=False,
+            )
+            if result.returncode == 0:
+                data = json.loads(result.stdout)
+                streams = data.get("streams") or []
+                if any(stream.get("codec_type") == "video" for stream in streams):
+                    value = float((data.get("format") or {}).get("duration") or
+                                  next((stream.get("duration") for stream in streams
+                                        if stream.get("codec_type") == "video" and stream.get("duration")), 0))
+                    if math.isfinite(value) and value > 0:
+                        return value
+            if attempt < 2:
+                time.sleep((1.0, 3.0)[attempt])
+        except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError):
+            if attempt < 2:
+                time.sleep((1.0, 3.0)[attempt])
+    return None
 
 
 _INSTAGRAM_PERMALINK_PATH = re.compile(r"^/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)/?$")
@@ -1087,7 +1093,9 @@ def _resolve_permalink_video(permalink: str) -> str:
         raise PipelineError("yt-dlp is required to resolve Reels from permalinks.") from None
     options = {
         "quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
-        "format": "best[ext=mp4]/best", "socket_timeout": 30, "http_headers": DOWNLOAD_HEADERS,
+        "format": "best[ext=mp4][vcodec!=none]/best[vcodec!=none]/best",
+        "socket_timeout": 60, "retries": 5, "extractor_retries": 3,
+        "fragment_retries": 5, "http_headers": DOWNLOAD_HEADERS,
         "logger": _YtDlpQuietLogger(),
     }
     try:
@@ -1097,26 +1105,31 @@ def _resolve_permalink_video(permalink: str) -> str:
         raise PipelineError(f"yt-dlp could not resolve permalink ({type(exc).__name__}).") from None
     if isinstance(info, dict) and info.get("entries"):
         info = next((entry for entry in info["entries"] if isinstance(entry, dict)), None)
-    if not isinstance(info, dict) or str(info.get("ext") or "").lower() != "mp4":
-        raise PipelineError("yt-dlp did not return an MP4 video for permalink.")
+    if not isinstance(info, dict):
+        raise PipelineError("yt-dlp did not return video metadata for permalink.")
     formats = info.get("requested_formats") if isinstance(info.get("requested_formats"), list) else []
+    formats += info.get("formats") if isinstance(info.get("formats"), list) else []
     candidates = [str(fmt.get("url") or "") for fmt in formats if isinstance(fmt, dict)
                   and str(fmt.get("vcodec") or "none").lower() != "none"]
     candidates.append(str(info.get("url") or ""))
     for candidate in candidates:
         parsed = urlparse(candidate.strip())
-        if parsed.scheme == "https" and parsed.hostname and not parsed.username and not parsed.password:
+        if (parsed.scheme == "https" and parsed.hostname and not parsed.username and not parsed.password
+                and not str(parsed.path).lower().endswith((".m3u8", ".mpd"))):
             return candidate.strip()
     raise PipelineError("yt-dlp returned no direct HTTPS video URL for permalink.")
 
 
 def _resolve_permalink_or_empty(permalink: str) -> str:
+    last_error = "no direct video URL returned"
     for attempt in range(3):
         try:
             return _resolve_permalink_video(permalink)
-        except PipelineError:
+        except PipelineError as exc:
+            last_error = str(exc)
             if attempt < 2:
                 time.sleep((1.5, 4.0)[attempt])
+    log.warning("yt-dlp could not resolve a public Reel after 3 attempts: %s", last_error)
     return ""
 
 
@@ -1171,18 +1184,33 @@ def _fetch_business_discovery(c: Config, rotation_index: int = 0,
     seen: set[str] = set()
     for username in names[start:] + names[:start]:
         fields = (f"business_discovery.username({username})"
-                  "{media.limit(12){id,permalink,media_type,media_product_type,media_url,"
+                  "{media.limit(25){id,permalink,media_type,media_product_type,media_url,"
                   "thumbnail_url,caption,like_count,comments_count,timestamp}}")
         try:
-            response = requests.get(
-                f"https://graph.facebook.com/{c.graph_version}/{c.ig_user_id}",
-                params={"fields": fields},
-                headers={"Authorization": f"Bearer {c.ig_access_token}"}, timeout=HTTP_TIMEOUT,
-            )
-            try:
-                payload = response.json()
-            except ValueError:
-                payload = {}
+            response = None
+            payload = {}
+            for attempt in range(3):
+                try:
+                    response = requests.get(
+                        f"https://graph.facebook.com/{c.graph_version}/{c.ig_user_id}",
+                        params={"fields": fields},
+                        headers={"Authorization": f"Bearer {c.ig_access_token}"}, timeout=HTTP_TIMEOUT,
+                    )
+                    try:
+                        payload = response.json()
+                    except ValueError:
+                        payload = {}
+                    if response.status_code not in {408, 425, 429, 500, 502, 503, 504} or attempt == 2:
+                        break
+                    time.sleep((1.0, 3.0)[attempt])
+                except requests.RequestException as exc:
+                    if attempt == 2:
+                        log.warning("Business Discovery for %s failed after retries (%s); continuing.",
+                                    username, type(exc).__name__)
+                    else:
+                        time.sleep((1.0, 3.0)[attempt])
+            if response is None:
+                continue
         except requests.RequestException as exc:
             log.warning("Business Discovery for %s failed (%s); continuing.", username, type(exc).__name__)
             continue
@@ -1216,7 +1244,7 @@ def _fetch_business_discovery(c: Config, rotation_index: int = 0,
         if any(not item.get("videoUrl") for item in normalized):
             # Meta omits media_url for Reels; resolve those from their public permalinks at a
             # gentle concurrency so Instagram does not rate-limit anonymous yt-dlp lookups.
-            with ThreadPoolExecutor(max_workers=2) as executor:
+            with ThreadPoolExecutor(max_workers=4) as executor:
                 resolved_urls = list(executor.map(
                     _resolve_permalink_or_empty,
                     (item.get("permalink") or item.get("url") or ""
@@ -1396,6 +1424,28 @@ def choose_reel_candidates(items: list[dict[str, Any]], posted_ids: set[str], *,
     # costly generation stages start with the ZeroGPU-friendly duration tiers.
     selected.sort(key=lambda reel: reel_selection.duration_priority(float(reel["duration"])))
     return selected
+
+def _account_discovery_candidates(c: Config, shared_items: list[dict[str, Any]] | None,
+                                  posted: set[str], rotation_index: int) -> list[dict[str, Any]]:
+    """Use the shared pool first, refreshing official Meta discovery if consumed."""
+    candidates: list[dict[str, Any]] = []
+    if shared_items is not None:
+        candidates = choose_reel_candidates(
+            filter_creator_reels(shared_items, c.reel_usernames), posted, limit=MAX_SWAP_CANDIDATES
+        )
+        log.info("Shared discovery supplied %d eligible candidates.", len(candidates))
+        if not candidates:
+            log.info("Shared discovery has no candidate left for this account; refreshing Meta Business Discovery.")
+            fresh_items = filter_creator_reels(
+                _fetch_business_discovery(c, rotation_index, posted), c.reel_usernames
+            )
+            candidates = choose_reel_candidates(fresh_items, posted, limit=MAX_SWAP_CANDIDATES)
+            log.info("Per-account Meta refresh supplied %d eligible candidates.", len(candidates))
+        return candidates
+    if os.getenv("SHARED_DISCOVERY_FAILED", "").lower() == "true":
+        raise PipelineError("Shared discovery failed; refusing repeated per-account discovery requests.")
+    feed_items = filter_creator_reels(fetch_trending_reels(c, rotation_index, posted), c.reel_usernames)
+    return choose_reel_candidates(feed_items, posted, limit=MAX_SWAP_CANDIDATES)
 
 def clean_caption(caption: str, fallback: str = "New reel ✨ #reels") -> str:
     cleaned = re.sub(r"(?<![\w.])@[A-Za-z0-9._]+[!?,;:]?", "", str(caption or ""))
@@ -1807,14 +1857,29 @@ def graph_url(c: Config, path: str) -> str:
     version = c.graph_version.strip() or GRAPH_VERSION_DEFAULT
     return f"https://{host}/{version}/{path.lstrip('/')}"
 
+def _instagram_post_with_retry(url: str, *, data: dict[str, Any]) -> requests.Response:
+    """Retry only explicit transient Graph responses, with bounded backoff.
+
+    Network exceptions are intentionally not replayed because the first POST may
+    have reached Meta even when its response was lost.
+    """
+    transient = {408, 425, 429, 500, 502, 503, 504}
+    for attempt in range(3):
+        response = requests.post(url, data=data, timeout=HTTP_TIMEOUT)
+        if response.status_code not in transient or attempt == 2:
+            return response
+        log.warning("Instagram Graph POST returned transient HTTP %s; retrying (%d/2).",
+                    response.status_code, attempt + 1)
+        time.sleep((2, 5)[attempt])
+    raise AssertionError("unreachable")
+
 def create_ig_reel_container(c: Config, output_url: str, caption: str) -> str:
     if not is_mp4_url(output_url):
         raise PipelineError("Instagram video_url must be a public HTTPS .mp4 URL.")
-    r = requests.post(graph_url(c, f"{c.ig_user_id}/media"),
+    r = _instagram_post_with_retry(graph_url(c, f"{c.ig_user_id}/media"),
         data={"media_type": "REELS", "video_url": output_url,
               "caption": caption, "share_to_feed": "true", "thumb_offset": "1500",
-              "access_token": c.ig_access_token},
-        timeout=HTTP_TIMEOUT)
+              "access_token": c.ig_access_token})
     if r.status_code >= 400:
         detail = response_detail(r).replace(c.ig_access_token, "<redacted>")
         raise PipelineError(f"Instagram container HTTP {r.status_code}: {detail}")
@@ -1862,9 +1927,8 @@ def wait_for_ig_container(c: Config, container_id: str) -> None:
     raise PipelineError(f"Instagram container not ready after 3 minutes: checked every 10s")
 
 def publish_ig_reel(c: Config, container_id: str) -> str:
-    r = requests.post(graph_url(c, f"{c.ig_user_id}/media_publish"),
-        data={"creation_id": container_id, "access_token": c.ig_access_token},
-        timeout=HTTP_TIMEOUT)
+    r = _instagram_post_with_retry(graph_url(c, f"{c.ig_user_id}/media_publish"),
+        data={"creation_id": container_id, "access_token": c.ig_access_token})
     if r.status_code >= 400:
         detail = response_detail(r).replace(c.ig_access_token, "<redacted>")
         raise PipelineError(f"Instagram publish HTTP {r.status_code}: {detail}")
@@ -2008,17 +2072,7 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     save_history(history, history_path)
     posted = _all_history_source_ids(history)
     shared_items = _load_shared_discovery()
-    candidates = []
-    if shared_items is not None:
-        candidates = choose_reel_candidates(
-            filter_creator_reels(shared_items, c.reel_usernames), posted, limit=MAX_SWAP_CANDIDATES
-        )
-        log.info("Shared discovery supplied %d eligible candidates.", len(candidates))
-    if not candidates and shared_items is None:
-        if os.getenv("SHARED_DISCOVERY_FAILED", "").lower() == "true":
-            raise PipelineError("Shared discovery failed; refusing repeated per-account discovery requests.")
-        feed_items = filter_creator_reels(fetch_trending_reels(c, rotation_index, posted), c.reel_usernames)
-        candidates = choose_reel_candidates(feed_items, posted, limit=MAX_SWAP_CANDIDATES)
+    candidates = _account_discovery_candidates(c, shared_items, posted, rotation_index)
     if not candidates:
         raise PipelineError("No eligible unposted Reel from the eight selected creators.")
 
