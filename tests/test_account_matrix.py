@@ -35,20 +35,21 @@ class DiscoveryWorkflowTests(unittest.TestCase):
 
 
 class AccountMatrixTests(unittest.TestCase):
-    def test_accounts_schema_enables_accounts_one_to_seven_and_disables_eight_to_ten(self):
+    def test_accounts_schema_enables_all_ten_accounts(self):
         accounts = account_config.load_accounts()
         self.assertEqual(list(accounts), [f"account_{i}" for i in range(1, 11)])
         creators = list(main.DEFAULT_REEL_USERNAMES)
         for index, (account_id, config) in enumerate(accounts.items(), start=1):
             self.assertEqual(config["creators"], creators)
-            self.assertEqual(config["enabled"], index <= 7)
+            self.assertEqual(config["enabled"], index <= 10)
             self.assertEqual(config["ig_user_id_env"], "IG_USER_ID" if index == 1 else f"IG_USER_ID_{index}")
             self.assertEqual(config["ig_access_token_env"], "IG_ACCESS_TOKEN" if index == 1 else f"IG_ACCESS_TOKEN_{index}")
             self.assertEqual(config["face_image_url_env"], "FACE_IMAGE_URL" if index == 1 else f"FACE_IMAGE_URL_{index}")
             self.assertEqual(config["history_file"], "history.json" if index == 1 else f"history_account_{index}.json")
             self.assertEqual(config["queue_tag"], "ready-queue" if index == 1 else f"ready-queue-{index}")
             self.assertEqual(config["stagger_seconds"], 0 if index == 1 else 30 * (index - 1))
-        self.assertEqual(accounts["account_1"]["enabled"], True)
+        for index in (8, 9, 10):
+            self.assertTrue(accounts[f"account_{index}"]["enabled"])
 
     def test_account_env_mapping_master_token_fallback_and_history_queue_isolation(self):
         with patch.dict(os.environ, {
@@ -154,12 +155,12 @@ class AccountMatrixTests(unittest.TestCase):
             ["python", str(ROOT / "account_config.py"), "--resolve", "all"], text=True
         )
         self.assertIn('account_matrix={"account_id":["account_1"]}', single)
-        self.assertIn('account_matrix={"account_id":["account_1","account_2","account_3","account_4","account_5","account_6","account_7"]}', all_enabled)
+        self.assertIn('account_matrix={"account_id":["account_1","account_2","account_3","account_4","account_5","account_6","account_7","account_8","account_9","account_10"]}', all_enabled)
         accounts = account_config.load_accounts()
         accounts["account_2"]["enabled"] = False
         accounts["account_4"]["enabled"] = False
         self.assertEqual(account_config.resolve_target_accounts("all", accounts),
-                         ["account_1", "account_3", "account_5", "account_6", "account_7"])
+                         ["account_1", "account_3", "account_5", "account_6", "account_7", "account_8", "account_9", "account_10"])
         self.assertEqual(account_config.resolve_target_accounts("account_2", accounts), [])
         workflow = (ROOT / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
         self.assertIn("account_config.py --resolve", workflow)
