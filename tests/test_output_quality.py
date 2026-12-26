@@ -201,7 +201,8 @@ class OutputQualityTests(unittest.TestCase):
                  "_rotate_frame_upright", "_restore_upright_frame", "_restore_face",
                  "_face_contour_mask", "_match_face_lab", "_protect_face_blend"}
         constants = {"FFHQ_512", "LAB_MATCH_STRENGTH", "LAB_STATS_CURRENT_WEIGHT", "BLEND_EDGE_BAND_RATIO",
-                     "FRAME_UPRIGHT_ROLL_DEG"}
+                     "FRAME_UPRIGHT_ROLL_DEG", "GFPGAN_FACE_WEIGHT", "RESTORE_UNSHARP_AMOUNT",
+                     "RESTORE_UNSHARP_RADIUS"}
         nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
         assigns = [n for n in tree.body if isinstance(n, ast.Assign) and any(
             isinstance(t, ast.Name) and t.id in constants for t in n.targets)]
@@ -462,7 +463,7 @@ class OutputQualityTests(unittest.TestCase):
             restored_upright = helpers["_restore_face"](upright_again, face, session)
             self.assertIsNotNone(session.tensor)
             self.assertEqual(session.tensor.shape, (1, 3, 512, 512))
-            self.assertAlmostEqual(float(session.weight[0]), 0.72, places=5)
+            self.assertAlmostEqual(float(session.weight[0]), 0.75, places=5)
             rgb = session.tensor[0]
             red = (rgb[0] > 0.5) & (rgb[1] < -0.25) & (rgb[2] < -0.25)
             green = (rgb[1] > 0.5) & (rgb[0] < -0.25) & (rgb[2] < -0.25)
@@ -519,7 +520,18 @@ class OutputQualityTests(unittest.TestCase):
     def test_restoration_model_is_pinned_cached_and_used(self):
         source = (ROOT / "server.py").read_text(encoding="utf-8")
         restore_face = source[source.index("def _restore_face("):source.index("def _face_contour_mask(")]
-        self.assertIn("np.array([0.72], dtype=dtype)", restore_face)
+        self.assertIn("GFPGAN_FACE_WEIGHT = 0.75", source)
+        self.assertIn("RESTORE_UNSHARP_AMOUNT = 0.22", source)
+        self.assertIn("RESTORE_UNSHARP_RADIUS = 1.0", source)
+        self.assertIn("np.array([GFPGAN_FACE_WEIGHT], dtype=dtype)", restore_face)
+        self.assertIn("cv2.GaussianBlur(restored, (0, 0), RESTORE_UNSHARP_RADIUS)", restore_face)
+        self.assertIn("cv2.addWeighted(restored, 1.0 + RESTORE_UNSHARP_AMOUNT,", restore_face)
+        self.assertIn("blurred, -RESTORE_UNSHARP_AMOUNT, 0)", restore_face)
+        # The 512x512 detail pass must run before inverse warping/downsampling.
+        self.assertLess(
+            restore_face.index("cv2.GaussianBlur(restored"),
+            restore_face.index("cv2.warpAffine(restored, inverse"),
+        )
         self.assertIn("MODELS / 'GFPGANv1.4.onnx'", source)
         self.assertRegex(source, r"RESTORE_SHA = '[0-9a-f]{64}'")
         self.assertIn("digest(RESTORE_FILE) != RESTORE_SHA", source)

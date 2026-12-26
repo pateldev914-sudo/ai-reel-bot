@@ -33,9 +33,14 @@ DEFAULT_REEL_USERNAMES = (
 )
 MAX_SWAP_CANDIDATES = 5
 FACE_SWAP_FAILURE_STATUS = "skipped_no_face"
-APIFY_TIMEOUT_SECONDS = 60
+APIFY_TIMEOUT_SECONDS = 120
 APIFY_MEMORY_MBYTES = 2048
-APIFY_PROFILE_RESULTS_LIMIT = 10
+APIFY_PROFILE_RESULTS_LIMIT = 30
+APIFY_DIRECT_LOOKUP_LIMIT = 60
+DISCOVERY_ATTEMPTS = 3
+APIFY_TRANSIENT_RETRY_DELAYS = (3.0, 8.0)
+YTDLP_FAILURE_LIMIT = 6
+FFPROBE_TIMEOUT_SECONDS = 30
 SWAP_TIMEOUT_SECONDS = 1800
 # CPU InsightFace + GFPGAN can take over an hour on a 30s 1080p Reel; the
 # local worker timeout must exceed a full slow-runner CPU render (and match
@@ -945,11 +950,18 @@ def _run_apify(
                     }, headers={"Authorization": f"Bearer {token}"},
                     json=payload, timeout=(30, timeout_seconds + 30))
             except requests.Timeout as exc:
-                raise PipelineError(f"Apify request timed out after {timeout_seconds} seconds.") from exc
-            except requests.ConnectionError as exc:
                 if attempt < 2:
-                    delay = (5, 15)[attempt]
-                    log.warning("Apify transport attempt %d/3 failed; retrying in %ds", attempt + 1, delay)
+                    delay = APIFY_TRANSIENT_RETRY_DELAYS[min(attempt, 1)]
+                    log.warning("Apify request timed out on attempt %d/3; retrying in %.0fs.",
+                                attempt + 1, delay)
+                    time.sleep(delay)
+                    continue
+                raise PipelineError(f"Apify request timed out after {timeout_seconds} seconds.") from exc
+            except requests.RequestException as exc:
+                if attempt < 2:
+                    delay = APIFY_TRANSIENT_RETRY_DELAYS[min(attempt, 1)]
+                    log.warning("Apify transport attempt %d/3 failed (%s); retrying in %.0fs",
+                                attempt + 1, type(exc).__name__, delay)
                     time.sleep(delay)
                     continue
                 raise PipelineError("Apify request lost its connection after 3 attempts.") from exc
@@ -964,10 +976,10 @@ def _run_apify(
                     log.warning("Apify token %d/%d reached its quota (HTTP %d); trying remaining tokens.",
                                 token_index, len(tokens), r.status_code)
                     break
-                transient = r.status_code in {425, 429} or r.status_code >= 500
+                transient = r.status_code in {408, 425, 429} or r.status_code >= 500
                 if transient and attempt < 2:
-                    delay = (5, 15)[attempt]
-                    log.warning("Apify HTTP %d attempt %d/3 failed; retrying in %ds",
+                    delay = APIFY_TRANSIENT_RETRY_DELAYS[min(attempt, 1)]
+                    log.warning("Apify HTTP %d attempt %d/3 failed; retrying in %.0fs",
                                 r.status_code, attempt + 1, delay)
                     time.sleep(delay)
                     continue
@@ -1005,8 +1017,37 @@ def discover_reels(path: Path) -> None:
     """Write one allowlisted discovery snapshot for the current workflow run."""
     c = Config.from_env(live=False)
     posted = _all_history_source_ids({})
-    items = filter_creator_reels(fetch_trending_reels(c, posted_ids=posted), c.reel_usernames)
-    candidates = choose_reel_candidates(items, posted, limit=max(1, len(items)), validate_url=False)
+    candidates: list[dict[str, Any]] = []
+    for attempt in range(DISCOVERY_ATTEMPTS):
+        try:
+            raw_items = fetch_trending_reels(
+                c, rotation_index=attempt, posted_ids=posted,
+                supplement=True, min_candidates=MAX_SWAP_CANDIDATES,
+            )
+            items = filter_creator_reels(_dedupe_discovery_items(raw_items), c.reel_usernames)
+            candidates = choose_reel_candidates(
+                items, posted, limit=max(1, len(items)), validate_url=False
+            )
+        except PipelineError as exc:
+            if not _is_transient_apify_error(exc):
+                raise
+            if attempt + 1 >= DISCOVERY_ATTEMPTS:
+                log.error("Shared discovery failed transiently after %d attempts; writing an "
+                          "empty snapshot so accounts can retry discovery individually: %s",
+                          DISCOVERY_ATTEMPTS, exc)
+                candidates = []
+                break
+            delay = APIFY_TRANSIENT_RETRY_DELAYS[min(attempt, len(APIFY_TRANSIENT_RETRY_DELAYS) - 1)]
+            log.warning("Shared discovery attempt %d/%d failed transiently (%s); retrying in %.0fs.",
+                        attempt + 1, DISCOVERY_ATTEMPTS, exc, delay)
+            time.sleep(delay)
+            continue
+        if candidates:
+            break
+        # A successful fetch with no eligible unposted Reel will return the same
+        # creator window on retry, so stop rather than burning Apify quota.
+        if raw_items:
+            break
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps([item["raw"] for item in candidates], ensure_ascii=False), encoding="utf-8")
     log.info("Shared discovery saved %d unposted Reel records.", len(candidates))
@@ -1028,14 +1069,18 @@ def _probe_reel_duration(media_url: str) -> float | None:
     executable = shutil.which("ffprobe")
     if not executable:
         raise PipelineError("ffprobe is required for Instagram discovery. Install FFmpeg.")
+    last_error = "unavailable"
     for attempt in range(3):
+        timeout_seconds = (FFPROBE_TIMEOUT_SECONDS, 25, 20)[attempt]
         try:
             result = subprocess.run(
-                [executable, "-v", "error", "-rw_timeout", "30000000",
+                [executable, "-v", "error",
+                 "-rw_timeout", str(int(timeout_seconds * 1_000_000)),
+                 "-analyzeduration", "15000000", "-probesize", "5000000",
                  "-user_agent", DOWNLOAD_HEADERS["User-Agent"],
                  "-protocol_whitelist", "https,tls,tcp,crypto",
                  "-show_entries", "format=duration:stream=codec_type,duration", "-of", "json", media_url],
-                capture_output=True, text=True, timeout=40, check=False,
+                capture_output=True, text=True, timeout=timeout_seconds + 5, check=False,
             )
             if result.returncode == 0:
                 data = json.loads(result.stdout)
@@ -1046,11 +1091,16 @@ def _probe_reel_duration(media_url: str) -> float | None:
                                         if stream.get("codec_type") == "video" and stream.get("duration")), 0))
                     if math.isfinite(value) and value > 0:
                         return value
-            if attempt < 2:
-                time.sleep((1.0, 3.0)[attempt])
-        except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError):
-            if attempt < 2:
-                time.sleep((1.0, 3.0)[attempt])
+                last_error = "no video stream or duration"
+            else:
+                last_error = f"exit status {result.returncode}"
+        except subprocess.TimeoutExpired:
+            last_error = f"timed out after {timeout_seconds}s"
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            last_error = type(exc).__name__
+        if attempt < 2:
+            time.sleep((1.0, 2.0)[attempt])
+    log.warning("ffprobe could not read Reel duration after 3 attempts (%s); skipping candidate.", last_error)
     return None
 
 
@@ -1122,14 +1172,20 @@ def _resolve_permalink_video(permalink: str) -> str:
 
 def _resolve_permalink_or_empty(permalink: str) -> str:
     last_error = "no direct video URL returned"
-    for attempt in range(3):
+    shortcode = _instagram_shortcode_from_permalink(permalink)
+    for attempt in range(4):
+        target = permalink
+        if shortcode and attempt >= 2:
+            # Instagram sometimes rate-limits one permalink form; try the
+            # equivalent canonical /p/<shortcode>/ path on later attempts.
+            target = f"https://www.instagram.com/p/{shortcode}/"
         try:
-            return _resolve_permalink_video(permalink)
+            return _resolve_permalink_video(target)
         except PipelineError as exc:
             last_error = str(exc)
-            if attempt < 2:
-                time.sleep((1.5, 4.0)[attempt])
-    log.warning("yt-dlp could not resolve a public Reel after 3 attempts: %s", last_error)
+            if attempt < 3:
+                time.sleep((1.5, 3.5, 7.0)[attempt])
+    log.warning("yt-dlp could not resolve a public Reel after 4 attempts: %s", last_error)
     return ""
 
 
@@ -1169,6 +1225,25 @@ def _normalize_business_media(media: dict[str, Any], username: str) -> dict[str,
     return item
 
 
+def _graph_error_is_transient(status_code: int, payload: Any) -> bool:
+    if status_code in {408, 425, 429, 500, 502, 503, 504}:
+        return True
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict):
+            try:
+                code = int(error.get("code") or 0)
+            except (TypeError, ValueError):
+                code = 0
+            try:
+                subcode = int(error.get("error_subcode") or 0)
+            except (TypeError, ValueError):
+                subcode = 0
+            if code in {4, 17, 32, 613} or subcode in {2207042, 2207051}:
+                return True
+    return False
+
+
 def _fetch_business_discovery(c: Config, rotation_index: int = 0,
                               posted_ids: set[str] | None = None) -> list[dict[str, Any]]:
     if not c.ig_user_id or not c.ig_access_token:
@@ -1182,37 +1257,42 @@ def _fetch_business_discovery(c: Config, rotation_index: int = 0,
     start = rotation_index % len(names)
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
+    ytdlp_state = {"consecutive_failures": 0, "disabled": False}
     for username in names[start:] + names[:start]:
         fields = (f"business_discovery.username({username})"
                   "{media.limit(25){id,permalink,media_type,media_product_type,media_url,"
                   "thumbnail_url,caption,like_count,comments_count,timestamp}}")
-        try:
-            response = None
-            payload = {}
-            for attempt in range(3):
+        response = None
+        payload = {}
+        for attempt in range(4):
+            try:
+                response = requests.get(
+                    f"https://graph.facebook.com/{c.graph_version}/{c.ig_user_id}",
+                    params={"fields": fields},
+                    headers={"Authorization": f"Bearer {c.ig_access_token}"}, timeout=HTTP_TIMEOUT,
+                )
                 try:
-                    response = requests.get(
-                        f"https://graph.facebook.com/{c.graph_version}/{c.ig_user_id}",
-                        params={"fields": fields},
-                        headers={"Authorization": f"Bearer {c.ig_access_token}"}, timeout=HTTP_TIMEOUT,
-                    )
-                    try:
-                        payload = response.json()
-                    except ValueError:
-                        payload = {}
-                    if response.status_code not in {408, 425, 429, 500, 502, 503, 504} or attempt == 2:
-                        break
-                    time.sleep((1.0, 3.0)[attempt])
-                except requests.RequestException as exc:
-                    if attempt == 2:
-                        log.warning("Business Discovery for %s failed after retries (%s); continuing.",
-                                    username, type(exc).__name__)
-                    else:
-                        time.sleep((1.0, 3.0)[attempt])
-            if response is None:
+                    payload = response.json()
+                except ValueError:
+                    payload = {}
+            except requests.RequestException as exc:
+                response = None
+                payload = {}
+                if attempt == 3:
+                    log.warning("Business Discovery for %s failed after retries (%s); continuing.",
+                                username, type(exc).__name__)
+                    break
+                time.sleep((2.0, 6.0, 12.0)[attempt])
                 continue
-        except requests.RequestException as exc:
-            log.warning("Business Discovery for %s failed (%s); continuing.", username, type(exc).__name__)
+            if response.status_code == 200:
+                break
+            if _graph_error_is_transient(response.status_code, payload) and attempt < 3:
+                log.warning("Business Discovery for %s got transient HTTP %s; retrying (%d/3).",
+                            username, response.status_code, attempt + 1)
+                time.sleep((2.0, 6.0, 12.0)[attempt])
+                continue
+            break
+        if response is None:
             continue
         if response.status_code != 200 or not isinstance(payload, dict):
             error = payload.get("error", {}) if isinstance(payload, dict) else {}
@@ -1241,48 +1321,139 @@ def _fetch_business_discovery(c: Config, rotation_index: int = 0,
                 continue
             seen.update(identifiers)
             normalized.append(item)
-        if any(not item.get("videoUrl") for item in normalized):
-            # Meta omits media_url for Reels; resolve those from their public permalinks at a
-            # gentle concurrency so Instagram does not rate-limit anonymous yt-dlp lookups.
-            with ThreadPoolExecutor(max_workers=4) as executor:
-                resolved_urls = list(executor.map(
-                    _resolve_permalink_or_empty,
-                    (item.get("permalink") or item.get("url") or ""
-                     for item in normalized if not item.get("videoUrl")),
-                ))
-            resolved = iter(resolved_urls)
-            for item in normalized:
-                if item.get("videoUrl"):
-                    continue
-                url = next(resolved)
-                if url:
-                    item["videoUrl"] = url
-                else:
+        missing_video = [item for item in normalized if not item.get("videoUrl")]
+        if missing_video and not ytdlp_state["disabled"]:
+            # Meta omits media_url for Reels; resolve those from public permalinks in
+            # small batches. If the runner is blocked from anonymous yt-dlp lookups,
+            # stop early and let the Apify/permalink fallback handle the shortage.
+            for start_index in range(0, len(missing_video), 3):
+                if ytdlp_state["disabled"]:
+                    break
+                batch = missing_video[start_index:start_index + 3]
+                with ThreadPoolExecutor(max_workers=3) as executor:
+                    resolved_urls = list(executor.map(
+                        _resolve_permalink_or_empty,
+                        (item.get("permalink") or item.get("url") or "" for item in batch),
+                    ))
+                for item, url in zip(batch, resolved_urls):
+                    if url:
+                        item["videoUrl"] = url
+                        ytdlp_state["consecutive_failures"] = 0
+                    else:
+                        ytdlp_state["consecutive_failures"] += 1
+                        if (ytdlp_state["consecutive_failures"] >= YTDLP_FAILURE_LIMIT
+                                and not ytdlp_state["disabled"]):
+                            ytdlp_state["disabled"] = True
+                            log.warning("yt-dlp failed %d consecutive Reels; deferring remaining "
+                                        "permalinks to Apify/fallback.", YTDLP_FAILURE_LIMIT)
+                            break
+        if missing_video:
+            for item in missing_video:
+                if not item.get("videoUrl"):
                     log.warning("Business Discovery could not resolve Reel %s from its permalink; continuing.",
                                 item["id"])
             normalized = [item for item in normalized if item.get("videoUrl")]
         count = 0
         # Probe concurrently with a small bound so one slow CDN cannot stall discovery.
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            durations = executor.map(_probe_reel_duration, (item["videoUrl"] for item in normalized))
-            for item, duration in zip(normalized, durations):
-                if duration is None or duration < 1 or duration > MAX_REEL_SECONDS:
-                    continue
-                item["videoDuration"] = duration
-                items.append(item)
-                count += 1
+        if normalized:
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                durations = executor.map(_probe_reel_duration, (item["videoUrl"] for item in normalized))
+                for item, duration in zip(normalized, durations):
+                    if duration is None or duration < 1 or duration > MAX_REEL_SECONDS:
+                        continue
+                    item["videoDuration"] = duration
+                    items.append(item)
+                    count += 1
         log.info("Business Discovery found %d eligible videos for %s.", count, username)
     return items
 
 
+def _discovery_item_key(item: dict[str, Any]) -> str:
+    code = first(item, ("shortCode", "shortcode", "short_code", "code"))
+    if code:
+        return str(code).casefold()
+    permalink = first(item, ("url", "permalink", "postUrl", "post_url"))
+    if permalink:
+        value = str(permalink).rstrip("/")
+        shortcode = _instagram_shortcode_from_permalink(value)
+        if shortcode:
+            return shortcode.casefold()
+        return value.casefold()
+    native_id = first(item, ("id", "pk", "mediaId", "media_id"))
+    return str(native_id).casefold() if native_id else ""
+
+
+def _dedupe_discovery_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    unique: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        key = _discovery_item_key(item)
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        unique.append(item)
+    return unique
+
+
+def _fetch_apify_reels_with_retry(c: Config, rotation_index: int = 0,
+                                  attempts: int = DISCOVERY_ATTEMPTS) -> list[dict[str, Any]]:
+    last_error: PipelineError | None = None
+    attempts = max(1, int(attempts))
+    for attempt in range(attempts):
+        try:
+            return _fetch_apify_reels(c, rotation_index + attempt)
+        except PipelineError as exc:
+            last_error = exc
+            if ("monthly usage hard limit exceeded" in str(exc).casefold()
+                    or not _is_transient_apify_error(exc) or attempt + 1 >= attempts):
+                raise
+            delay = APIFY_TRANSIENT_RETRY_DELAYS[min(attempt, len(APIFY_TRANSIENT_RETRY_DELAYS) - 1)]
+            log.warning("Apify discovery attempt %d/%d failed transiently (%s); rotating creators and retrying in %.0fs.",
+                        attempt + 1, attempts, exc, delay)
+            time.sleep(delay)
+    raise last_error or PipelineError("Apify discovery failed without an eligible creator.")
+
+
 def fetch_trending_reels(c: Config, rotation_index: int = 0,
-                         posted_ids: set[str] | None = None) -> list[dict[str, Any]]:
-    items = _fetch_business_discovery(c, rotation_index, posted_ids)
-    if items:
-        return items
-    if _apify_tokens(os.getenv("APIFY_TOKENS", ""), c.apify_token or os.getenv("APIFY_TOKEN", "")):
-        log.warning("Business Discovery returned no eligible videos; trying optional Apify fallback.")
-        return _fetch_apify_reels(c, rotation_index)
+                         posted_ids: set[str] | None = None, *,
+                         supplement: bool = False,
+                         min_candidates: int = MAX_SWAP_CANDIDATES) -> list[dict[str, Any]]:
+    meta_items: list[dict[str, Any]] = []
+    meta_error: PipelineError | None = None
+    has_apify = bool(_apify_tokens(os.getenv("APIFY_TOKENS", ""),
+                                   c.apify_token or os.getenv("APIFY_TOKEN", "")))
+    try:
+        meta_items = _fetch_business_discovery(c, rotation_index, posted_ids)
+    except PipelineError as exc:
+        if not has_apify:
+            raise
+        meta_error = exc
+        log.warning("Business Discovery failed (%s); trying optional Apify fallback.", exc)
+    if meta_items and (not supplement or len(meta_items) >= max(1, int(min_candidates))):
+        return meta_items
+    if has_apify:
+        if not meta_items:
+            log.warning("Business Discovery returned no eligible videos; trying optional Apify fallback.")
+        else:
+            log.info("Business Discovery supplied only %d eligible videos; supplementing with Apify.",
+                     len(meta_items))
+        try:
+            apify_items = _fetch_apify_reels_with_retry(c, rotation_index)
+        except PipelineError as exc:
+            if meta_items:
+                log.warning("Apify fallback failed (%s); keeping %d Meta videos.", exc, len(meta_items))
+                return meta_items
+            if meta_error is not None and not _is_transient_apify_error(exc):
+                raise meta_error
+            raise
+        return _dedupe_discovery_items(meta_items + apify_items)
+    if meta_items:
+        return meta_items
+    if meta_error is not None:
+        raise meta_error
     log.info("Business Discovery returned no eligible videos; Apify fallback is not configured.")
     return []
 
@@ -1293,6 +1464,7 @@ def _fetch_apify_reels(c: Config, rotation_index: int = 0) -> list[dict[str, Any
     items: list[dict[str, Any]] = []
     last_apify_error: PipelineError | None = None
     owner_by_permalink: dict[str, str] = {}
+    allowlisted = {name.casefold() for name in c.reel_usernames}
     for payload in _feed_payloads(c, rotation_index):
         source_url = payload["directUrls"][0]
         username = source_url.rstrip("/").split("/")[-2].casefold()
@@ -1308,7 +1480,12 @@ def _fetch_apify_reels(c: Config, rotation_index: int = 0) -> list[dict[str, Any
             log.warning("Apify creator source %s failed; trying the next allowlisted creator: %s", username, exc)
             continue
         for item in results:
-            if not first(item, ("ownerUsername", "owner_username", "username")):
+            if not isinstance(item, dict):
+                continue
+            # Profile scrapes can expose a collaborator's ownerUsername; keep the
+            # scraped allowlisted creator as the attribution when needed so valid
+            # Reels are not silently dropped after the Apify call.
+            if _creator_username(item) not in allowlisted:
                 item["ownerUsername"] = username
             permalink = first(item, ("url", "permalink", "postUrl"))
             if permalink:
@@ -1318,13 +1495,15 @@ def _fetch_apify_reels(c: Config, rotation_index: int = 0) -> list[dict[str, Any
 
     if not items and last_apify_error is not None:
         raise last_apify_error
-    if any(_has_eligible_video_metadata(item) for item in items):
-        allowlisted = {name.casefold() for name in c.reel_usernames}
-        return [item for item in items if _creator_username(item) in allowlisted]
+
+    # Enrich items missing usable metadata (for example a Sidecar without a
+    # top-level duration) through one bounded direct detail lookup.
     direct_urls = []
     for item in items:
+        if _has_eligible_video_metadata(item):
+            continue
         permalink = first(item, ("url", "permalink", "postUrl"))
-        if not permalink or not _creator_username(item) in {x.casefold() for x in c.reel_usernames}:
+        if not permalink:
             continue
         url = str(permalink)
         parsed = urlparse(url)
@@ -1332,11 +1511,15 @@ def _fetch_apify_reels(c: Config, rotation_index: int = 0) -> list[dict[str, Any
             parsed.path.lower().startswith(prefix) for prefix in ("/p/", "/reel/", "/reels/", "/tv/")
         ) and url not in direct_urls:
             direct_urls.append(url)
-        if len(direct_urls) >= APIFY_PROFILE_RESULTS_LIMIT * len(c.reel_usernames):
+        if len(direct_urls) >= APIFY_DIRECT_LOOKUP_LIMIT:
             break
     if direct_urls:
-        details = _run_apify(c, apify_input(c, direct_urls=direct_urls), actor_id=c.actor_id,
-                             timeout_seconds=APIFY_TIMEOUT_SECONDS)
+        details: list[dict[str, Any]] = []
+        try:
+            details = _run_apify(c, apify_input(c, direct_urls=direct_urls), actor_id=c.actor_id,
+                                 timeout_seconds=APIFY_TIMEOUT_SECONDS)
+        except PipelineError as exc:
+            log.warning("Direct Reel detail lookup failed (%s); keeping profile items.", exc)
         log.info("Direct Reel detail lookup returned %d item(s) for %d candidates.",
             len(details), len(direct_urls))
         for detail in details[:10]:
@@ -1344,12 +1527,30 @@ def _fetch_apify_reels(c: Config, rotation_index: int = 0) -> list[dict[str, Any
                 sorted(detail.keys()), detail.get("type"), detail.get("productType"),
                 first(detail, ("videoDuration", "video_duration", "duration")),
                 bool(video_url(detail)))
+        detail_by_permalink: dict[str, dict[str, Any]] = {}
         for detail in details:
+            if not isinstance(detail, dict):
+                continue
             permalink = first(detail, ("url", "permalink", "postUrl"))
-            if not _creator_username(detail) and permalink in owner_by_permalink:
-                detail["ownerUsername"] = owner_by_permalink[str(permalink)]
-        items = details + items
-    allowlisted = {name.casefold() for name in c.reel_usernames}
+            if permalink:
+                owner = owner_by_permalink.get(str(permalink))
+                if owner and _creator_username(detail) not in allowlisted:
+                    detail["ownerUsername"] = owner
+                detail_by_permalink[str(permalink)] = detail
+        if detail_by_permalink:
+            merged: list[dict[str, Any]] = []
+            consumed: set[str] = set()
+            for item in items:
+                permalink = str(first(item, ("url", "permalink", "postUrl")) or "")
+                detail = detail_by_permalink.get(permalink)
+                if detail is not None and _has_eligible_video_metadata(detail):
+                    merged.append(detail)
+                    consumed.add(permalink)
+                else:
+                    merged.append(item)
+            merged.extend(detail for permalink, detail in detail_by_permalink.items()
+                          if permalink not in consumed)
+            items = _dedupe_discovery_items(merged)
     return [item for item in items if _creator_username(item) in allowlisted]
 
 def _has_eligible_video_metadata(item: dict[str, Any]) -> bool:
@@ -1425,27 +1626,109 @@ def choose_reel_candidates(items: list[dict[str, Any]], posted_ids: set[str], *,
     selected.sort(key=lambda reel: reel_selection.duration_priority(float(reel["duration"])))
     return selected
 
+def _rotate_candidates_for_account(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Spread concurrent accounts across the top candidates to avoid duplicate picks."""
+    if len(candidates) < 2:
+        return candidates
+    match = re.search(r"(\d+)$", os.getenv("ACCOUNT_ID", "account_1"))
+    index = int(match.group(1)) if match else 1
+    offset = (max(1, index) - 1) % len(candidates)
+    return candidates[offset:] + candidates[:offset] if offset else candidates
+
+
 def _account_discovery_candidates(c: Config, shared_items: list[dict[str, Any]] | None,
-                                  posted: set[str], rotation_index: int) -> list[dict[str, Any]]:
-    """Use the shared pool first, refreshing official Meta discovery if consumed."""
+                                  posted: set[str], rotation_index: int, *,
+                                  local_posted: set[str] | None = None) -> list[dict[str, Any]]:
+    """Use the shared pool first, then account-local reuse, Meta, and Apify retries."""
+    def select(items: list[dict[str, Any]], excluded: set[str]) -> list[dict[str, Any]]:
+        normalized = filter_creator_reels(_dedupe_discovery_items(items), c.reel_usernames)
+        # Metadata-rank without network first, start at this account's rotated
+        # position, then verify only the URLs needed to fill five candidates.
+        # This keeps a large shared pool cheap and spreads parallel accounts.
+        ranked = choose_reel_candidates(
+            normalized, excluded, limit=max(1, len(normalized)), validate_url=False
+        )
+        if not ranked:
+            return []
+        selected: list[dict[str, Any]] = []
+        for candidate in _rotate_candidates_for_account(ranked):
+            if len(selected) >= MAX_SWAP_CANDIDATES:
+                break
+            try:
+                verified = reel_selection.choose_reels(
+                    [candidate["raw"]], excluded, limit=1, validate_url=True
+                )[0]
+            except ValueError:
+                continue
+            selected.append(verified)
+        return selected
+
+    has_apify = bool(_apify_tokens(os.getenv("APIFY_TOKENS", ""),
+                                   c.apify_token or os.getenv("APIFY_TOKEN", "")))
+
+    def apify_fallback() -> list[dict[str, Any]]:
+        if not has_apify:
+            return []
+        try:
+            return _fetch_apify_reels_with_retry(c, rotation_index)
+        except PipelineError as exc:
+            log.warning("Per-account Apify fallback failed: %s", exc)
+            return []
+
+    def local_reuse(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if local_posted is None:
+            return []
+        reused = select(items, local_posted)
+        if reused:
+            # The global unposted pool can be smaller than ten accounts on an
+            # eight-creator allowlist. Reuse is still unique per account.
+            log.warning("Global Reel pool exhausted; selected %d candidate(s) unique to this account only.",
+                        len(reused))
+        return reused
+
     candidates: list[dict[str, Any]] = []
     if shared_items is not None:
-        candidates = choose_reel_candidates(
-            filter_creator_reels(shared_items, c.reel_usernames), posted, limit=MAX_SWAP_CANDIDATES
-        )
+        candidates = select(shared_items, posted)
         log.info("Shared discovery supplied %d eligible candidates.", len(candidates))
         if not candidates:
+            candidates = local_reuse(shared_items)
+        if not candidates:
             log.info("Shared discovery has no candidate left for this account; refreshing Meta Business Discovery.")
-            fresh_items = filter_creator_reels(
-                _fetch_business_discovery(c, rotation_index, posted), c.reel_usernames
-            )
-            candidates = choose_reel_candidates(fresh_items, posted, limit=MAX_SWAP_CANDIDATES)
+            fresh_items: list[dict[str, Any]] = []
+            try:
+                fresh_items = filter_creator_reels(
+                    _dedupe_discovery_items(_fetch_business_discovery(c, rotation_index, posted)),
+                    c.reel_usernames,
+                )
+            except PipelineError as exc:
+                if not has_apify:
+                    raise
+                log.warning("Per-account Meta refresh failed (%s); trying Apify fallback.", exc)
+            candidates = select(fresh_items, posted)
             log.info("Per-account Meta refresh supplied %d eligible candidates.", len(candidates))
+            if not candidates:
+                candidates = local_reuse(fresh_items)
+            if not candidates:
+                apify_items = apify_fallback()
+                if apify_items:
+                    candidates = select(apify_items, posted)
+                    log.info("Per-account Apify fallback supplied %d eligible candidates.", len(candidates))
+                    if not candidates:
+                        candidates = local_reuse(apify_items)
         return candidates
+
     if os.getenv("SHARED_DISCOVERY_FAILED", "").lower() == "true":
         raise PipelineError("Shared discovery failed; refusing repeated per-account discovery requests.")
-    feed_items = filter_creator_reels(fetch_trending_reels(c, rotation_index, posted), c.reel_usernames)
-    return choose_reel_candidates(feed_items, posted, limit=MAX_SWAP_CANDIDATES)
+    feed_items = filter_creator_reels(
+        _dedupe_discovery_items(
+            fetch_trending_reels(c, rotation_index, posted, supplement=True)
+        ),
+        c.reel_usernames,
+    )
+    candidates = select(feed_items, posted)
+    if not candidates:
+        candidates = local_reuse(feed_items)
+    return candidates
 
 def clean_caption(caption: str, fallback: str = "New reel ✨ #reels") -> str:
     cleaned = re.sub(r"(?<![\w.])@[A-Za-z0-9._]+[!?,;:]?", "", str(caption or ""))
@@ -1857,20 +2140,47 @@ def graph_url(c: Config, path: str) -> str:
     version = c.graph_version.strip() or GRAPH_VERSION_DEFAULT
     return f"https://{host}/{version}/{path.lstrip('/')}"
 
-def _instagram_post_with_retry(url: str, *, data: dict[str, Any]) -> requests.Response:
+def _instagram_post_with_retry(url: str, *, data: dict[str, Any],
+                               retry_network: bool = False) -> requests.Response:
     """Retry only explicit transient Graph responses, with bounded backoff.
 
-    Network exceptions are intentionally not replayed because the first POST may
-    have reached Meta even when its response was lost.
+    Network exceptions are not replayed for publish POSTs because the first
+    request may have reached Meta even when its response was lost. Container
+    creation opts into network retries because an orphaned container is safe.
     """
     transient = {408, 425, 429, 500, 502, 503, 504}
-    for attempt in range(3):
-        response = requests.post(url, data=data, timeout=HTTP_TIMEOUT)
-        if response.status_code not in transient or attempt == 2:
-            return response
-        log.warning("Instagram Graph POST returned transient HTTP %s; retrying (%d/2).",
-                    response.status_code, attempt + 1)
-        time.sleep((2, 5)[attempt])
+    for attempt in range(4):
+        try:
+            response = requests.post(url, data=data, timeout=HTTP_TIMEOUT)
+        except requests.RequestException as exc:
+            if not retry_network:
+                raise
+            if attempt == 3:
+                raise PipelineError(
+                    f"Instagram Graph POST network failure after 4 attempts ({type(exc).__name__})."
+                ) from exc
+            delay = (3, 8, 15)[attempt]
+            log.warning("Instagram Graph POST network failure (%s); retrying in %ds (%d/3).",
+                        type(exc).__name__, delay, attempt + 1)
+            time.sleep(delay)
+            continue
+        payload: Any = {}
+        if response.status_code >= 400:
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = {}
+        if response.status_code in transient and attempt < 3:
+            log.warning("Instagram Graph POST returned transient HTTP %s; retrying (%d/3).",
+                        response.status_code, attempt + 1)
+            time.sleep((2, 5, 12)[attempt])
+            continue
+        if response.status_code >= 400 and _graph_error_is_transient(response.status_code, payload) and attempt < 3:
+            log.warning("Instagram Graph POST returned transient error (HTTP %s); retrying (%d/3).",
+                        response.status_code, attempt + 1)
+            time.sleep((2, 5, 12)[attempt])
+            continue
+        return response
     raise AssertionError("unreachable")
 
 def create_ig_reel_container(c: Config, output_url: str, caption: str) -> str:
@@ -1879,7 +2189,8 @@ def create_ig_reel_container(c: Config, output_url: str, caption: str) -> str:
     r = _instagram_post_with_retry(graph_url(c, f"{c.ig_user_id}/media"),
         data={"media_type": "REELS", "video_url": output_url,
               "caption": caption, "share_to_feed": "true", "thumb_offset": "1500",
-              "access_token": c.ig_access_token})
+              "access_token": c.ig_access_token},
+        retry_network=True)
     if r.status_code >= 400:
         detail = response_detail(r).replace(c.ig_access_token, "<redacted>")
         raise PipelineError(f"Instagram container HTTP {r.status_code}: {detail}")
@@ -1888,21 +2199,49 @@ def create_ig_reel_container(c: Config, output_url: str, caption: str) -> str:
         raise PipelineError("Instagram did not return a container id.")
     return str(cid)
 
+def _fetch_container_status(c: Config, container_id: str) -> tuple[dict[str, Any] | None, str]:
+    transient = {408, 425, 429, 500, 502, 503, 504}
+    last_error = "status request failed"
+    for attempt in range(3):
+        try:
+            r = requests.get(graph_url(c, container_id),
+                params={"fields": "status_code,status"},
+                headers={"Authorization": f"Bearer {c.ig_access_token}"},
+                timeout=HTTP_TIMEOUT)
+        except requests.RequestException as exc:
+            last_error = type(exc).__name__
+            if attempt < 2:
+                time.sleep((2, 5)[attempt])
+                continue
+            return None, last_error
+        payload: Any = {}
+        try:
+            payload = r.json()
+        except ValueError:
+            payload = {}
+        if r.status_code < 400:
+            return payload if isinstance(payload, dict) else {}, ""
+        if _graph_error_is_transient(r.status_code, payload) and attempt < 2:
+            last_error = f"HTTP {r.status_code}"
+            time.sleep((2, 5)[attempt])
+            continue
+        detail = response_detail(r).replace(c.ig_access_token, "<redacted>")
+        raise PipelineError(f"Instagram status HTTP {r.status_code}: {detail}")
+    return None, last_error
+
 def wait_for_ig_container(c: Config, container_id: str) -> None:
     # Fixed polling: 10-second interval, max 3 minutes (18 iterations = 180 seconds)
     # This is shorter than the default 75s wait + 525s polling, but combined with
     # the GitHub Release URL being immediately available, the total time is reduced.
     deadline = time.monotonic() + 180  # 3 minutes maximum
     # Initial immediate check
-    r = requests.get(graph_url(c, container_id),
-        params={"fields": "status_code,status"},
-        headers={"Authorization": f"Bearer {c.ig_access_token}"},
-        timeout=HTTP_TIMEOUT)
-    if r.status_code >= 400:
-        detail = response_detail(r).replace(c.ig_access_token, "<redacted>")
-        raise PipelineError(f"Instagram status HTTP {r.status_code}: {detail}")
-    data = r.json()
-    status = str(data.get("status_code") or data.get("status") or "").upper()
+    data, transient_error = _fetch_container_status(c, container_id)
+    if data is None:
+        log.warning("Instagram container initial status poll failed transiently (%s); continuing to poll.",
+                    transient_error)
+        status = ""
+    else:
+        status = str(data.get("status_code") or data.get("status") or "").upper()
     # Check immediately
     if status in {"FINISHED", "PUBLISHED"}:
         return
@@ -1911,14 +2250,10 @@ def wait_for_ig_container(c: Config, container_id: str) -> None:
     # Then poll every 10 seconds
     while time.monotonic() < deadline:
         time.sleep(10)
-        r = requests.get(graph_url(c, container_id),
-            params={"fields": "status_code,status"},
-            headers={"Authorization": f"Bearer {c.ig_access_token}"},
-            timeout=HTTP_TIMEOUT)
-        if r.status_code >= 400:
-            detail = response_detail(r).replace(c.ig_access_token, "<redacted>")
-            raise PipelineError(f"Instagram status HTTP {r.status_code}: {detail}")
-        data = r.json()
+        data, transient_error = _fetch_container_status(c, container_id)
+        if data is None:
+            log.warning("Instagram container status poll failed transiently (%s); continuing.", transient_error)
+            continue
         status = str(data.get("status_code") or data.get("status") or "").upper()
         if status in {"FINISHED", "PUBLISHED"}:
             return
@@ -1926,16 +2261,50 @@ def wait_for_ig_container(c: Config, container_id: str) -> None:
             raise PipelineError(f"Instagram container not publishable: {data}")
     raise PipelineError(f"Instagram container not ready after 3 minutes: checked every 10s")
 
+def _instagram_media_not_ready(response: requests.Response) -> bool:
+    if response.status_code not in {400, 409, 425, 429, 500, 502, 503, 504}:
+        return False
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {}
+    error = payload.get("error") if isinstance(payload, dict) else None
+    error = error if isinstance(error, dict) else {}
+    try:
+        code = int(error.get("code") or 0)
+    except (TypeError, ValueError):
+        code = 0
+    try:
+        subcode = int(error.get("error_subcode") or 0)
+    except (TypeError, ValueError):
+        subcode = 0
+    message = str(error.get("message") or "").casefold()
+    return (code == 9007 or subcode == 2207027
+            or "not ready" in message or "still processing" in message)
+
 def publish_ig_reel(c: Config, container_id: str) -> str:
-    r = _instagram_post_with_retry(graph_url(c, f"{c.ig_user_id}/media_publish"),
-        data={"creation_id": container_id, "access_token": c.ig_access_token})
-    if r.status_code >= 400:
+    for attempt in range(5):
+        r = _instagram_post_with_retry(graph_url(c, f"{c.ig_user_id}/media_publish"),
+            data={"creation_id": container_id, "access_token": c.ig_access_token})
+        if r.status_code < 400:
+            try:
+                payload = r.json()
+            except ValueError:
+                payload = {}
+            post_id = payload.get("id") if isinstance(payload, dict) else None
+            if not post_id:
+                raise PipelineError("Instagram publish response did not contain a media id.")
+            return str(post_id)
+        if _instagram_media_not_ready(r) and attempt < 4:
+            detail = response_detail(r).replace(c.ig_access_token, "<redacted>")
+            delay = (10, 20, 30, 45)[attempt]
+            log.warning("Instagram publish reports media not ready (HTTP %s); waiting %ds and retrying "
+                        "(%d/4): %s", r.status_code, delay, attempt + 1, detail)
+            time.sleep(delay)
+            continue
         detail = response_detail(r).replace(c.ig_access_token, "<redacted>")
         raise PipelineError(f"Instagram publish HTTP {r.status_code}: {detail}")
-    post_id = r.json().get("id")
-    if not post_id:
-        raise PipelineError("Instagram publish response did not contain a media id.")
-    return str(post_id)
+    raise PipelineError("Instagram publish failed after media-not-ready retries.")
 
 def load_history(path: Path = HISTORY_PATH) -> dict[str, Any]:
     if not path.exists():
@@ -2070,9 +2439,12 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     rotation_index = int(history.get("creator_rotation_index", 0)) % len(c.reel_usernames)
     history["creator_rotation_index"] = (rotation_index + 1) % len(c.reel_usernames)
     save_history(history, history_path)
+    local_posted = _history_source_ids(history)
     posted = _all_history_source_ids(history)
     shared_items = _load_shared_discovery()
-    candidates = _account_discovery_candidates(c, shared_items, posted, rotation_index)
+    candidates = _account_discovery_candidates(
+        c, shared_items, posted, rotation_index, local_posted=local_posted
+    )
     if not candidates:
         raise PipelineError("No eligible unposted Reel from the eight selected creators.")
 

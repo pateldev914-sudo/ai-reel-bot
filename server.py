@@ -23,6 +23,9 @@ RESTORE_FILE = MODELS / 'GFPGANv1.4.onnx'
 RESTORE_URL = 'https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/gfpgan_1.4.onnx'
 RESTORE_SHA = 'accc4757b26bdb89b32b4d3500d4f79c9dff97c1dd7c7104bf9dcb95e3311385'
 RESTORE_MIN_BYTES, RESTORE_MAX_BYTES = 300*1024**2, 400*1024**2
+GFPGAN_FACE_WEIGHT = 0.75
+RESTORE_UNSHARP_AMOUNT = 0.22
+RESTORE_UNSHARP_RADIUS = 1.0
 MAX_VIDEO_BYTES, MAX_IMAGE_BYTES, MAX_SECONDS, MAX_LONG_EDGE = 400*1024**2, 30*1024**2, 90, 1920
 lock, face_app, swapper, restorer = threading.Lock(), None, None, None
 
@@ -444,13 +447,19 @@ def _restore_face(frame, face, session):
             inputs[spec.name] = tensor
         elif spec.name == 'weight':
             dtype = np.float64 if spec.type == 'tensor(double)' else np.float32
-            inputs[spec.name] = np.array([0.72], dtype=dtype)
+            inputs[spec.name] = np.array([GFPGAN_FACE_WEIGHT], dtype=dtype)
         else:
             raise RuntimeError(f'Unsupported GFPGAN input: {spec.name}')
     output = np.asarray(session.run(None, inputs)[0])[0]
     if output.shape != (3, 512, 512) or not np.isfinite(output).all():
         raise RuntimeError('Invalid GFPGAN output tensor.')
     restored = np.clip((output.transpose(1, 2, 0)[:, :, ::-1] + 1) * 127.5, 0, 255).astype(np.uint8)
+    # Subtle unsharp mask (amount=0.22, radius=1.0) restores fine 512x512 detail
+    # before the inverse warp and downsampling into the native frame; it does
+    # not alter face blending.
+    blurred = cv2.GaussianBlur(restored, (0, 0), RESTORE_UNSHARP_RADIUS)
+    restored = cv2.addWeighted(restored, 1.0 + RESTORE_UNSHARP_AMOUNT,
+                               blurred, -RESTORE_UNSHARP_AMOUNT, 0)
     yy, xx = np.ogrid[:512, :512]
     mask = ((((xx - 256) / 165) ** 2 + ((yy - 307) / 199) ** 2) <= 1).astype(np.float32)
     mask = cv2.GaussianBlur(mask, (0, 0), 12)

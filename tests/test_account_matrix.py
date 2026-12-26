@@ -139,13 +139,27 @@ class AccountMatrixTests(unittest.TestCase):
         publish = workflow.split("  publish-reel:", 1)[1]
         strategy = publish.split("    strategy:", 1)[1].split("    env:", 1)[0]
         self.assertIn("fail-fast: false", strategy)
-        self.assertIn("max-parallel: 1", strategy)
+        self.assertIn("max-parallel: 2", strategy)
         self.assertIn("Pre-flight Instagram token validation & auto-refresh", publish)
         self.assertIn('--refresh-instagram-token --account-id "$ACCOUNT_ID"', publish)
         self.assertIn("REPO_PAT: ${{ secrets.REPO_PAT }}", publish)
         self.assertIn("IG_APP_ID: ${{ secrets.IG_APP_ID }}", publish)
         self.assertIn("IG_APP_SECRET: ${{ secrets.IG_APP_SECRET }}", publish)
         self.assertIn("timeout-minutes: 360", publish)
+
+    def test_history_commit_step_retries_fetch_rebase_and_push_for_parallel_accounts(self):
+        workflow = (ROOT / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
+        publish = workflow.split("  publish-reel:", 1)[1]
+        self.assertIn("max-parallel: 2", publish)
+        self.assertIn("timeout-minutes: 360", publish)
+        commit_step = publish.split("Commit account history with rebase retry", 1)[1]
+        self.assertIn("git fetch origin main", commit_step)
+        self.assertIn("git rebase origin/main", commit_step)
+        self.assertIn("git rebase --abort", commit_step)
+        self.assertIn("git push origin HEAD:main", commit_step)
+        self.assertIn("for attempt in 1 2 3 4 5 6 7 8", commit_step)
+        self.assertIn("RANDOM % 3", commit_step)
+        self.assertIn("Failed to push account history after eight retries.", commit_step)
 
     def test_workflow_matrix_resolves_one_account_or_all_enabled_accounts(self):
         single = subprocess.check_output(
@@ -165,7 +179,7 @@ class AccountMatrixTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
         self.assertIn("account_config.py --resolve", workflow)
         self.assertIn("fromJSON(needs.resolve-accounts.outputs.account_matrix)", workflow)
-        self.assertIn("max-parallel: 1", workflow)
+        self.assertIn("max-parallel: 2", workflow)
         self.assertNotIn("schedule:", workflow.split("permissions:", 1)[0])
 
     def test_shared_discovery_consumption_and_workflow(self):

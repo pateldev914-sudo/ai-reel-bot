@@ -75,6 +75,62 @@ class QueueModeTests(unittest.TestCase):
         self.assertEqual(result, "container-ok")
         self.assertEqual(post.call_count, 2)
 
+    def test_container_creation_retries_transient_network_failure(self):
+        class Response:
+            status_code = 200
+            def json(self):
+                return {"id": "container-after-retry"}
+        with patch.object(main.time, "sleep") as sleep, \
+             patch.object(main.requests, "post", side_effect=[
+                 main.requests.ConnectionError("connection reset"), Response()
+             ]) as post:
+            result = main.create_ig_reel_container(
+                queue_config(), "https://cdn.example.test/video.mp4", "caption"
+            )
+        self.assertEqual(result, "container-after-retry")
+        self.assertEqual(post.call_count, 2)
+        sleep.assert_called_once_with(3)
+
+    def test_publish_retries_when_instagram_reports_media_not_ready(self):
+        class Response:
+            def __init__(self, status, payload):
+                self.status_code, self.payload = status, payload
+            def json(self):
+                return self.payload
+        ready_later = Response(400, {"error": {"code": 100, "message": "Media is not ready to publish"}})
+        published = Response(200, {"id": "published-id"})
+        with patch.object(main.time, "sleep") as sleep, \
+             patch.object(main.requests, "post", side_effect=[ready_later, published]) as post:
+            result = main.publish_ig_reel(queue_config(), "container")
+        self.assertEqual(result, "published-id")
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(sleep.call_args.args[0], 10)
+
+    def test_publish_handles_media_not_ready_error_code_once_per_retry(self):
+        class Response:
+            def __init__(self, status, payload):
+                self.status_code, self.payload = status, payload
+            def json(self):
+                return self.payload
+        not_ready = Response(400, {"error": {"code": 9007, "message": "Media not ready"}})
+        published = Response(200, {"id": "published-after-code-9007"})
+        with patch.object(main.time, "sleep") as sleep, \
+             patch.object(main.requests, "post", side_effect=[not_ready, published]) as post:
+            result = main.publish_ig_reel(queue_config(), "container")
+        self.assertEqual(result, "published-after-code-9007")
+        self.assertEqual(post.call_count, 2)
+        sleep.assert_called_once_with(10)
+
+    def test_container_wait_continues_after_transient_status_poll_failure(self):
+        with patch.object(main, "_fetch_container_status", side_effect=[
+                 (None, "HTTP 503"), ({"status_code": "FINISHED"}, "")
+             ]) as status, \
+             patch.object(main.time, "sleep") as sleep, \
+             patch.object(main.time, "monotonic", return_value=0.0):
+            main.wait_for_ig_container(queue_config(), "container")
+        self.assertEqual(status.call_count, 2)
+        sleep.assert_called_once_with(10)
+
     def test_ready_queue_assets_filters_mp4_and_sorts_oldest_first(self):
         response = type("Response", (), {
             "status_code": 200,
