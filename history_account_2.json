@@ -56,6 +56,13 @@
       "instagram_media_id": "18231481783306920",
       "posted_at": "2026-12-24T15:37:25.698222+00:00",
       "content_mode": "viral_aesthetic"
+    },
+    {
+      "source_id": "DfZFaacilCr",
+      "source_reel_url": "https://www.instagram.com/p/DfZFaacilCr/",
+      "instagram_media_id": "18125254277279450",
+      "posted_at": "2026-12-26T14:59:06.524578+00:00",
+      "content_mode": "viral_aesthetic"
     }
   ],
   "skipped": [
@@ -74,9 +81,9 @@
       "skipped_at": "2026-12-22T03:11:54.289257+00:00"
     }
   ],
-  "creator_rotation_index": 7,
+  "creator_rotation_index": 0,
   "hf_token_index": 0,
   "token_fingerprint": "258d4b467e49ce9d",
   "token_first_seen_at": "2026-12-26T03:08:47.078830+00:00",
-  "published_count": 8
+  "published_count": 9
 }
