@@ -806,6 +806,9 @@ def _polish_frame(frame):
 def _swap_frame(frame, timestamp, width, previous_tracks, analysis, model,
                 source_face, restorer):
     """Detect, track/hold, swap, restore and blend one frame."""
+    # Capture the target output height before upright rotation expands/transposes
+    # the working frame; restoration must crop back to the original dimensions.
+    height = int(frame.shape[0])
     frame_swapped = False
     next_tracks = []
     used_tracks = set()

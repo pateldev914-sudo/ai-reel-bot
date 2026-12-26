@@ -525,12 +525,14 @@ class OutputQualityTests(unittest.TestCase):
         start = source.index("def _swap_frame(")
         body = source[start:source.index("\ndef swap_video(", start)]
         idx_roll = body.index("_upright_rotation_for_roll(_dominant_face_roll(faces))")
+        idx_height = body.index("height = int(frame.shape[0])")
         idx_rotate = body.index("_rotate_frame_upright(frame, rotation)")
         idx_redetect = body.index("analysis.get(upright_frame)")
         idx_model = body.index("model.get(frame, target_face, source_face")
         idx_restore_face = body.index("_restore_face(swapped_frame, target_face, restorer)")
         idx_restore_frame = body.index("_restore_upright_frame(frame, upright_angle, (width, height))")
         self.assertLess(idx_roll, idx_rotate)
+        self.assertLess(idx_height, idx_rotate)
         self.assertLess(idx_rotate, idx_redetect)
         self.assertLess(idx_redetect, idx_model)
         self.assertLess(idx_model, idx_restore_face)
@@ -666,6 +668,59 @@ class OutputQualityTests(unittest.TestCase):
             self.assertEqual(len(calls), length + 2)
             for index in range(1, length + 1):
                 self.assertGreater(int(outputs[index][80, 80, 2]), 200)
+
+    def test_rolled_frame_swap_restores_original_height_including_held_tracks(self):
+        helpers = self.frame_helpers()
+        helpers["_restore_face"] = lambda frame, target_face, restorer: frame
+        helpers["_match_face_skin_tone"] = lambda target, swapped, target_face: swapped
+        helpers["_protect_face_blend"] = (
+            lambda original, swapped, target_face, previous_stats=None, return_stats=False:
+            (swapped, dict(previous_stats or {})) if return_stats else swapped)
+
+        rolled_face = self.make_face((80, 80))
+        rolled_face.kps[1, 1] += 10.0  # ~22.6 deg eye-line roll exceeds 18 deg threshold
+        # Rotating the 160x160 frame upright expands it to 210x210; a face that was
+        # centered at (80, 80) stays centered at the expanded canvas center (105, 105).
+        upright_face = self.make_face((105, 105))
+
+        class SequenceAnalysis:
+            def __init__(self, responses):
+                self.responses = list(responses)
+
+            def get(self, frame):
+                return self.responses.pop(0) if self.responses else []
+
+        class MarkerModel:
+            def get(self, frame, target_face, source_face, paste_back=True):
+                output = frame.copy()
+                cx = int(round((target_face.bbox[0] + target_face.bbox[2]) / 2))
+                cy = int(round((target_face.bbox[1] + target_face.bbox[3]) / 2))
+                output[cy - 5:cy + 5, cx - 5:cx + 5] = (0, 0, 255)
+                return output
+
+        source_face = SimpleNamespace(bbox=np.array([0, 0, 10, 10], dtype=np.float32))
+        source = np.full((160, 160, 3), (40, 60, 80), dtype=np.uint8)
+        analysis = SequenceAnalysis([[rolled_face], [upright_face], [], []])
+        frame, tracks, swapped = helpers["_swap_frame"](
+            source.copy(), 0.0, 160, [], analysis, MarkerModel(), source_face, None)
+        self.assertTrue(swapped)
+        self.assertEqual(frame.shape, source.shape)
+        self.assertTrue(np.isfinite(frame).all())
+        self.assertEqual(len(tracks), 1)
+        self.assertAlmostEqual(tracks[0]["upright_angle"], math.degrees(math.atan2(10.0, 24.0)), places=3)
+        # The swapped marker near the rotated frame center maps back intact.
+        self.assertGreater(int(frame[80, 80, 2]), 200)
+
+        # A follow-up missed detection rotates by the held track's angle, swaps the
+        # held face, and still restores to the original (width, height).
+        frame, tracks, swapped = helpers["_swap_frame"](
+            source.copy(), 1.0 / 30.0, 160, tracks, analysis, MarkerModel(), source_face, None)
+        self.assertTrue(swapped)
+        self.assertEqual(frame.shape, source.shape)
+        self.assertTrue(np.isfinite(frame).all())
+        self.assertEqual(len(tracks), 1)
+        self.assertEqual(tracks[0]["missed_frames"], 1)
+        self.assertGreater(int(frame[80, 80, 2]), 200)
 
     def test_large_foreground_hand_occluder_stays_in_front_with_locked_features_solid(self):
         helpers = self.blend_helpers()
