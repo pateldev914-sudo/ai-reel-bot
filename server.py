@@ -1,6 +1,7 @@
 from __future__ import annotations
 import hashlib, ipaddress, math, os, shutil, socket, subprocess, tempfile, threading, time, zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlparse
 import cv2, imageio_ffmpeg, insightface, numpy as np, requests
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
@@ -154,6 +155,8 @@ ONE_EURO_MIN_CUTOFF = 1.0
 ONE_EURO_BETA = 0.05
 ONE_EURO_D_CUTOFF = 1.0
 SCENE_CUT_JUMP_RATIO = 0.35
+TRACK_HOLD_MAX_FRAMES = 6
+TRACK_HOLD_DECAY = 0.992
 
 
 def _one_euro_alpha(cutoff, dt):
@@ -275,7 +278,38 @@ def _smooth_face_keypoints(face, previous_tracks, used_tracks=None, frame_width=
         'lab_stats': None if scene_cut or previous is None else previous.get('lab_stats'),
         'timestamp': float(timestamp),
         'scene_cut': bool(scene_cut),
+        'upright_angle': float(previous.get('upright_angle', 0.0)) if previous is not None else 0.0,
+        'missed_frames': 0,
     }
+
+
+def _held_face_from_track(track, age):
+    """Build a face-like target from the last smoothed track for 1-6 missed frames."""
+    try:
+        age = int(age)
+    except (TypeError, ValueError):
+        return None
+    if track is None or age < 1 or age > TRACK_HOLD_MAX_FRAMES:
+        return None
+    kps = np.asarray(track.get('kps'), dtype=np.float32)
+    bbox = np.asarray(track.get('bbox'), dtype=np.float32)
+    landmarks = track.get('landmark_2d_106')
+    if landmarks is not None:
+        landmarks = np.asarray(landmarks, dtype=np.float32)
+        if landmarks.shape != (106, 2) or not np.isfinite(landmarks).all():
+            landmarks = None
+    if (kps.shape != (5, 2) or bbox.shape != (4,)
+            or not np.isfinite(kps).all() or not np.isfinite(bbox).all()):
+        return None
+    # Keep the last smoothed pose so the swap does not drift behind the
+    # occluder; hold strength decays gently across the missed frames.
+    return SimpleNamespace(
+        bbox=bbox.copy(),
+        kps=kps.copy(),
+        landmark_2d_106=None if landmarks is None else landmarks.copy(),
+        hold_age=age,
+        hold_decay=float(TRACK_HOLD_DECAY ** age),
+    )
 
 def _match_face_skin_tone(target_frame, swapped_frame, face, strength=0.7):
     """Match swapped face luminance/chroma to the target and feather the correction."""
@@ -499,6 +533,166 @@ def _face_contour_mask(face, shape):
     cv2.fillConvexPoly(mask, hull, 255, lineType=cv2.LINE_AA)
     return mask
 
+FEATURE_LOCK_LANDMARK_RANGES = (
+    (33, 43), (87, 97),      # inner eye polygons
+    (43, 52), (97, 106),     # eyebrow polygons
+    (52, 64), (64, 72),      # outer and inner lip polygons
+    (72, 87),                # nose-bridge / nose polygon
+)
+OCCLUSION_MIN_FACE_AREA_RATIO = 0.045
+OCCLUSION_LUMA_THRESHOLD_MIN = 26.0
+OCCLUSION_LUMA_THRESHOLD_RATIO = 2.5
+OCCLUSION_CHROMA_THRESHOLD_MIN = 14.0
+OCCLUSION_CHROMA_THRESHOLD_RATIO = 2.5
+CHEEK_REF_CURRENT_WEIGHT = 0.8
+
+
+def _feature_lock_mask(face, shape):
+    """Boolean mask of inner eye, eyebrow, nose-bridge and outer-lip polygons.
+
+    These landmarks are locked at swapped alpha 1.0 so eyes, lips and small
+    bindis never get occluder holes.
+    """
+    height, width = shape[:2]
+    mask = np.zeros((height, width), dtype=np.uint8)
+    landmarks = getattr(face, 'landmark_2d_106', None)
+    points = np.asarray(landmarks, dtype=np.float32) if landmarks is not None else np.empty((0, 2), dtype=np.float32)
+    if points.shape == (106, 2) and np.isfinite(points).all():
+        for start, end in FEATURE_LOCK_LANDMARK_RANGES:
+            polygon = points[start:end]
+            if len(polygon) < 3:
+                continue
+            hull = cv2.convexHull(polygon.astype(np.float32)).reshape(-1, 2)
+            if len(hull) < 3:
+                continue
+            pts = np.rint(hull).astype(np.int32)
+            pts[:, 0] = np.clip(pts[:, 0], 0, width - 1)
+            pts[:, 1] = np.clip(pts[:, 1], 0, height - 1)
+            cv2.fillConvexPoly(mask, pts, 255, lineType=cv2.LINE_AA)
+        return mask > 0
+    kps = np.asarray(getattr(face, 'kps', []), dtype=np.float32)
+    if kps.shape != (5, 2) or not np.isfinite(kps).all():
+        return mask > 0
+    eye_span = max(float(np.linalg.norm(kps[1] - kps[0])), 4.0)
+    eye_rx, eye_ry = max(2, int(round(eye_span * 0.18))), max(2, int(round(eye_span * 0.10)))
+    for eye in (kps[0], kps[1]):
+        center = (int(round(float(eye[0]))), int(round(float(eye[1]))))
+        cv2.ellipse(mask, center, (eye_rx, eye_ry), 0, 0, 360, 255, -1, cv2.LINE_AA)
+        brow = (center[0], center[1] - int(round(eye_ry * 1.6)))
+        cv2.ellipse(mask, brow, (max(2, int(round(eye_rx * 1.15))), max(1, int(round(eye_ry * 0.7)))),
+                    0, 0, 360, 255, -1, cv2.LINE_AA)
+    eye_mid = (kps[0] + kps[1]) * 0.5
+    cv2.line(mask, (int(round(float(eye_mid[0]))), int(round(float(eye_mid[1])))),
+             (int(round(float(kps[2][0]))), int(round(float(kps[2][1])))),
+             255, thickness=max(3, int(round(eye_span * 0.14))), lineType=cv2.LINE_AA)
+    mouth_center = (kps[3] + kps[4]) * 0.5
+    mouth_half = max(3.0, float(np.linalg.norm(kps[4] - kps[3])) * 0.5)
+    cv2.ellipse(mask, (int(round(float(mouth_center[0]))), int(round(float(mouth_center[1])))),
+                (max(2, int(round(mouth_half * 1.15))), max(2, int(round(mouth_half * 0.55)))),
+                0, 0, 360, 255, -1, cv2.LINE_AA)
+    return mask > 0
+
+
+def _robust_lab_reference(values):
+    """Median/MAD LAB center and spread, robust to a partial hand occluder."""
+    values = np.asarray(values, dtype=np.float32)
+    mean = np.median(values, axis=0).astype(np.float32)
+    spread = np.median(np.abs(values - mean), axis=0).astype(np.float32) * 1.4826
+    return mean, np.maximum(spread, 4.0)
+
+
+def _tracked_cheek_reference(target, sample_mask, previous_stats=None):
+    """Temporally smoothed cheek/skin LAB reference for occluder detection."""
+    if sample_mask is not None and int(np.count_nonzero(sample_mask)) >= 12:
+        lab = cv2.cvtColor(target, cv2.COLOR_BGR2LAB).astype(np.float32)
+        mean, std = _robust_lab_reference(lab[sample_mask])
+        if (isinstance(previous_stats, dict) and 'cheek_mean' in previous_stats
+                and 'cheek_std' in previous_stats):
+            prev_mean = np.asarray(previous_stats['cheek_mean'], dtype=np.float32)
+            prev_std = np.asarray(previous_stats['cheek_std'], dtype=np.float32)
+            if prev_mean.shape == mean.shape and prev_std.shape == std.shape:
+                mean = CHEEK_REF_CURRENT_WEIGHT * mean + (1.0 - CHEEK_REF_CURRENT_WEIGHT) * prev_mean
+                std = CHEEK_REF_CURRENT_WEIGHT * std + (1.0 - CHEEK_REF_CURRENT_WEIGHT) * prev_std
+        return mean, std
+    if isinstance(previous_stats, dict) and 'cheek_mean' in previous_stats and 'cheek_std' in previous_stats:
+        return (np.asarray(previous_stats['cheek_mean'], dtype=np.float32),
+                np.asarray(previous_stats['cheek_std'], dtype=np.float32))
+    return None
+
+
+def _foreground_occluder_mask(frame, face, feature_mask=None, reference=None):
+    """Feathered foreground alpha (0..1) for large hands/arms/hair over the face."""
+    height, width = frame.shape[:2]
+    face_mask = _face_contour_mask(face, frame.shape) > 0
+    if not face_mask.any():
+        return np.zeros((height, width), dtype=np.float32)
+    if feature_mask is None:
+        locked = _feature_lock_mask(face, frame.shape)
+    else:
+        locked = np.asarray(feature_mask)
+        if locked.shape != (height, width):
+            locked = np.zeros((height, width), dtype=bool)
+        else:
+            locked = locked.astype(bool)
+    region = face_mask & ~locked
+    if not region.any():
+        return np.zeros((height, width), dtype=np.float32)
+    bbox = np.asarray(getattr(face, 'bbox', []), dtype=np.float32)
+    contour_x, contour_y, contour_w, contour_h = cv2.boundingRect(face_mask.astype(np.uint8))
+    if bbox.shape == (4,) and np.isfinite(bbox).all() and bbox[2] > bbox[0] and bbox[3] > bbox[1]:
+        face_width = max(float(bbox[2] - bbox[0]), 1.0)
+        face_box_area = max(face_width * float(bbox[3] - bbox[1]), 1.0)
+    else:
+        face_width = max(float(contour_w), 1.0)
+        face_box_area = max(float(contour_w * contour_h), 1.0)
+    sigma = max(6.0, face_width * 0.04)
+    pad = int(math.ceil(2.5 * sigma)) + 2
+    left = max(0, contour_x - pad)
+    top = max(0, contour_y - pad)
+    right = min(width, contour_x + contour_w + pad)
+    bottom = min(height, contour_y + contour_h + pad)
+    region_roi = region[top:bottom, left:right]
+    if int(np.count_nonzero(region_roi)) < 12:
+        return np.zeros((height, width), dtype=np.float32)
+    lab = cv2.cvtColor(frame[top:bottom, left:right], cv2.COLOR_BGR2LAB).astype(np.float32)
+    if reference is None:
+        ref_mean, ref_std = _robust_lab_reference(lab[region_roi])
+    else:
+        ref_mean = np.asarray(reference[0], dtype=np.float32)
+        ref_std = np.asarray(reference[1], dtype=np.float32)
+        if ref_mean.shape != (3,) or ref_std.shape != (3,) or not np.isfinite(ref_mean).all():
+            ref_mean, ref_std = _robust_lab_reference(lab[region_roi])
+    luma_delta = np.abs(lab[:, :, 0] - ref_mean[0])
+    chroma_delta = np.sqrt((lab[:, :, 1] - ref_mean[1]) ** 2 + (lab[:, :, 2] - ref_mean[2]) ** 2)
+    luma_threshold = min(60.0, max(OCCLUSION_LUMA_THRESHOLD_MIN,
+                                   OCCLUSION_LUMA_THRESHOLD_RATIO * float(ref_std[0])))
+    chroma_threshold = min(32.0, max(OCCLUSION_CHROMA_THRESHOLD_MIN,
+                                     OCCLUSION_CHROMA_THRESHOLD_RATIO * float(np.hypot(ref_std[1], ref_std[2]))))
+    diverged = region_roi & ((luma_delta > luma_threshold) | (chroma_delta > chroma_threshold))
+    if int(np.count_nonzero(diverged)) < 12:
+        return np.zeros((height, width), dtype=np.float32)
+    candidate = (diverged.astype(np.uint8) * 255)
+    candidate = cv2.morphologyEx(candidate, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    candidate = (candidate > 0) & region_roi
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(candidate.astype(np.uint8), connectivity=8)
+    min_area = OCCLUSION_MIN_FACE_AREA_RATIO * face_box_area
+    kept = np.zeros(candidate.shape, dtype=np.uint8)
+    for label in range(1, count):
+        if int(stats[label, cv2.CC_STAT_AREA]) >= min_area:
+            kept[labels == label] = 255
+    if not kept.any():
+        return np.zeros((height, width), dtype=np.float32)
+    binary = kept.astype(np.float32) / 255.0
+    feathered = cv2.GaussianBlur(binary, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    # The Gaussian gives 0.5 at the mask boundary; gain 2 keeps the detected
+    # occluder interior fully opaque so hands stay crisp in front while the
+    # edge feathers smoothly outward into the swapped face.
+    feathered = np.clip(feathered * 2.0, 0.0, 1.0).astype(np.float32)
+    result = np.zeros((height, width), dtype=np.float32)
+    result[top:bottom, left:right] = feathered
+    return result
+
+
 LAB_MATCH_STRENGTH = 0.65
 BLEND_EDGE_BAND_RATIO = 0.12
 LAB_STATS_CURRENT_WEIGHT = 0.8
@@ -549,15 +743,29 @@ def _protect_face_blend(original, swapped, face, previous_stats=None, return_sta
     dist = cv2.distanceTransform(contour.astype(np.uint8), cv2.DIST_L2, 5)
     edge_band = max(2.0, min(float(w), float(h)) * BLEND_EDGE_BAND_RATIO)
     core = dist >= edge_band
-    sample_mask = core if int(np.count_nonzero(core)) >= 12 else contour > 0
+    locked_full = _feature_lock_mask(face, original.shape)
+    feature_lock = locked_full[top:bottom, left:right]
+    sample_mask = core & ~feature_lock
+    if int(np.count_nonzero(sample_mask)) < 12:
+        sample_mask = core if int(np.count_nonzero(core)) >= 12 else contour > 0
     matched, stats = _match_face_lab(target, patch, sample_mask,
                                      previous_stats=previous_stats, return_stats=True)
+    reference = _tracked_cheek_reference(target, sample_mask, previous_stats)
+    if reference is not None and isinstance(stats, dict):
+        stats['cheek_mean'], stats['cheek_std'] = reference
     # Gaussian feather softens the contracted contour; lock the inner face core
-    # fully opaque so eyes, brows, lips and bindis remain intact.
+    # and feature polygons fully opaque so eyes, brows, lips and bindis remain intact.
     alpha = cv2.GaussianBlur(contour, (0, 0), sigmaX=sigma, sigmaY=sigma)
     alpha = cv2.GaussianBlur(alpha, (0, 0), sigmaX=max(1.0, sigma * 0.5),
                              sigmaY=max(1.0, sigma * 0.5))
     alpha = np.where(core, 1.0, alpha)
+    alpha = np.where(feature_lock, 1.0, alpha)
+    # Large hands, arms or hair crossing the cheek/jaw stay in front; locked
+    # feature polygons never get occluder holes.
+    foreground = _foreground_occluder_mask(original, face, feature_mask=locked_full,
+                                           reference=reference)
+    foreground = np.where(feature_lock, 0.0, foreground[top:bottom, left:right])
+    alpha = np.where(feature_lock, 1.0, alpha * (1.0 - foreground))
     alpha = np.clip(alpha, 0.0, 1.0)[:, :, None]
     blended = np.clip(target.astype(np.float32) * (1.0 - alpha) + matched.astype(np.float32) * alpha,
                       0, 255).astype(np.uint8)
@@ -593,6 +801,61 @@ def _polish_frame(frame):
     hsv = cv2.cvtColor(crisp, cv2.COLOR_BGR2HSV)
     hsv[:, :, 1] = np.clip(hsv[:, :, 1].astype(np.float32) * 1.025, 0, 255).astype(np.uint8)
     return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+
+
+def _swap_frame(frame, timestamp, width, previous_tracks, analysis, model,
+                source_face, restorer):
+    """Detect, track/hold, swap, restore and blend one frame."""
+    frame_swapped = False
+    next_tracks = []
+    used_tracks = set()
+    faces = analysis.get(frame) or []
+    upright_angle = 0.0
+    rotation = _upright_rotation_for_roll(_dominant_face_roll(faces))
+    if not faces and previous_tracks:
+        rotation = float(previous_tracks[0].get('upright_angle', 0.0) or 0.0)
+    if rotation:
+        upright_frame = _rotate_frame_upright(frame, rotation)
+        upright_faces = analysis.get(upright_frame) or []
+        if upright_faces or not faces:
+            frame, faces, upright_angle = upright_frame, upright_faces, rotation
+    targets = []
+    for target_face in faces:
+        track = _smooth_face_keypoints(
+            target_face, previous_tracks, used_tracks,
+            frame_width=width, timestamp=timestamp)
+        track['upright_angle'] = float(upright_angle)
+        track['missed_frames'] = 0
+        targets.append((target_face, track))
+    # Hold tracks across brief hand/motion detection dropouts (up to 6 frames).
+    # A frame with only brand-new unmatched detections is a scene change and
+    # must not ghost-hold stale tracks.
+    if not (faces and not used_tracks):
+        for index, previous in enumerate(previous_tracks):
+            if index in used_tracks:
+                continue
+            age = int(previous.get('missed_frames', 0) or 0) + 1
+            target_face = _held_face_from_track(previous, age)
+            if target_face is None:
+                continue
+            held_track = dict(previous)
+            held_track['missed_frames'] = age
+            held_track['timestamp'] = float(timestamp)
+            held_track['upright_angle'] = float(upright_angle)
+            targets.append((target_face, held_track))
+    for target_face, track in targets:
+        swapped_frame = model.get(frame, target_face, source_face, paste_back=True)
+        if swapped_frame is not None:
+            restored_frame = _restore_face(swapped_frame, target_face, restorer)
+            matched = _match_face_skin_tone(frame, restored_frame, target_face)
+            frame, track['lab_stats'] = _protect_face_blend(
+                frame, matched, target_face,
+                previous_stats=track.get('lab_stats'), return_stats=True)
+            frame_swapped = True
+        next_tracks.append(track)
+    if upright_angle:
+        frame = _restore_upright_frame(frame, upright_angle, (width, height))
+    return frame, next_tracks, frame_swapped
 
 
 def swap_video(source, image_file, silent, final, audio_source=None):
@@ -631,33 +894,9 @@ def swap_video(source, image_file, silent, final, audio_source=None):
             if total_frames/fps >= MAX_SECONDS: raise ValueError('Source exceeds 90 seconds; no trimming was performed.')
             if frame.shape[1] != width or frame.shape[0] != height:
                 frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
-            frame_swapped = False
-            next_tracks = []
-            used_tracks = set()
-            faces = analysis.get(frame) or []
-            upright_angle = 0
-            rotation = _upright_rotation_for_roll(_dominant_face_roll(faces))
-            if rotation:
-                upright_frame = _rotate_frame_upright(frame, rotation)
-                upright_faces = analysis.get(upright_frame) or []
-                if upright_faces:
-                    frame, faces, upright_angle = upright_frame, upright_faces, rotation
-            for target_face in faces:
-                track = _smooth_face_keypoints(
-                    target_face, previous_tracks, used_tracks,
-                    frame_width=width, timestamp=total_frames / fps)
-                swapped_frame = model.get(frame, target_face, source_face, paste_back=True)
-                if swapped_frame is not None:
-                    restored_frame = _restore_face(swapped_frame, target_face, restorer)
-                    matched = _match_face_skin_tone(frame, restored_frame, target_face)
-                    frame, track['lab_stats'] = _protect_face_blend(
-                        frame, matched, target_face,
-                        previous_stats=track.get('lab_stats'), return_stats=True)
-                    frame_swapped = True
-                next_tracks.append(track)
-            if upright_angle:
-                frame = _restore_upright_frame(frame, upright_angle, (width, height))
-            previous_tracks = next_tracks
+            frame, previous_tracks, frame_swapped = _swap_frame(
+                frame, total_frames / fps, width, previous_tracks,
+                analysis, model, source_face, restorer)
             if frame_swapped: swapped_frames += 1
             frame = _polish_frame(frame)
             writer.write(frame); total_frames += 1

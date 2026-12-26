@@ -81,7 +81,8 @@ class OutputQualityTests(unittest.TestCase):
         self.assertIn("def _smooth_face_keypoints(", source)
         self.assertIn("face.kps = np.asarray(filtered_kps, dtype=np.float32)", source)
         self.assertIn("face.landmark_2d_106 = np.asarray(filtered_landmarks, dtype=np.float32)", source)
-        self.assertIn("frame_width=width, timestamp=total_frames / fps", source)
+        self.assertIn("frame, previous_tracks, frame_swapped = _swap_frame(", source)
+        self.assertIn("frame_width=width, timestamp=timestamp", source)
         self.assertIn("_restore_face(swapped_frame, target_face, restorer)", source)
         self.assertIn("previous_stats=track.get('lab_stats'), return_stats=True", source)
         self.assertIn("FRAME_UPRIGHT_ROLL_DEG = 18.0", source)
@@ -91,8 +92,8 @@ class OutputQualityTests(unittest.TestCase):
         self.assertIn("hull = center + (hull - center) * 0.93", source)
         self.assertIn("LAB_MATCH_STRENGTH = 0.65", source)
         self.assertIn("sigma = max(7.0, float(w) * 0.07)", source)
-        self.assertNotIn("_foreground_occluder_mask", source)
-        self.assertNotIn("_feature_lock_mask", source)
+        self.assertIn("def _feature_lock_mask(", source)
+        self.assertIn("def _foreground_occluder_mask(", source)
         self.assertNotIn("OCCLUSION_PERIMETER_RATIO", source)
         self.assertNotIn("ROLL_UPRIGHT_THRESHOLD_DEG", source)
 
@@ -194,15 +195,37 @@ class OutputQualityTests(unittest.TestCase):
         self.assertTrue(tracks[0]["scene_cut"])
         self.assertTrue(np.array_equal(face.kps, raw))
 
+    def frame_helpers(self):
+        tree = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
+        names = {"_face_iou", "_one_euro_alpha", "OneEuroFilter2D", "_smooth_face_keypoints",
+                 "_held_face_from_track", "_eye_roll_degrees", "_dominant_face_roll",
+                 "_upright_rotation_for_roll", "_is_quarter_turn", "_rotation_canvas_size",
+                 "_expanded_rotation_matrix", "_rotate_frame_upright", "_restore_upright_frame",
+                 "_swap_frame"}
+        constants = {"ONE_EURO_MIN_CUTOFF", "ONE_EURO_BETA", "ONE_EURO_D_CUTOFF",
+                     "SCENE_CUT_JUMP_RATIO", "TRACK_HOLD_MAX_FRAMES", "TRACK_HOLD_DECAY",
+                     "FRAME_UPRIGHT_ROLL_DEG"}
+        nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in names]
+        assigns = [n for n in tree.body if isinstance(n, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id in constants for t in n.targets)]
+        namespace = {"np": np, "cv2": cv2, "math": math, "SimpleNamespace": SimpleNamespace}
+        exec(compile(ast.Module(body=assigns + nodes, type_ignores=[]), "server.py", "exec"), namespace)
+        return namespace
+
     def blend_helpers(self):
         tree = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
         names = {"_eye_roll_degrees", "_dominant_face_roll", "_upright_rotation_for_roll",
                  "_is_quarter_turn", "_rotation_canvas_size", "_expanded_rotation_matrix",
                  "_rotate_frame_upright", "_restore_upright_frame", "_restore_face",
-                 "_face_contour_mask", "_match_face_lab", "_protect_face_blend"}
+                 "_face_contour_mask", "_feature_lock_mask", "_robust_lab_reference",
+                 "_tracked_cheek_reference", "_foreground_occluder_mask",
+                 "_match_face_lab", "_protect_face_blend"}
         constants = {"FFHQ_512", "LAB_MATCH_STRENGTH", "LAB_STATS_CURRENT_WEIGHT", "BLEND_EDGE_BAND_RATIO",
                      "FRAME_UPRIGHT_ROLL_DEG", "GFPGAN_FACE_WEIGHT", "RESTORE_UNSHARP_AMOUNT",
-                     "RESTORE_UNSHARP_RADIUS"}
+                     "RESTORE_UNSHARP_RADIUS", "FEATURE_LOCK_LANDMARK_RANGES",
+                     "OCCLUSION_MIN_FACE_AREA_RATIO", "OCCLUSION_LUMA_THRESHOLD_MIN",
+                     "OCCLUSION_LUMA_THRESHOLD_RATIO", "OCCLUSION_CHROMA_THRESHOLD_MIN",
+                     "OCCLUSION_CHROMA_THRESHOLD_RATIO", "CHEEK_REF_CURRENT_WEIGHT"}
         nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
         assigns = [n for n in tree.body if isinstance(n, ast.Assign) and any(
             isinstance(t, ast.Name) and t.id in constants for t in n.targets)]
@@ -345,16 +368,25 @@ class OutputQualityTests(unittest.TestCase):
                             for i in range(len(edge_profile) - 1)))
         self.assertGreaterEqual(sum(1 for value in edge_profile if 0.1 < value < 0.9), 2)
 
-    def test_eye_and_bindi_details_blend_without_feature_lock_cutouts(self):
+    def test_eye_and_bindi_details_stay_solid_under_feature_lock(self):
         helpers = self.blend_helpers()
         source = (ROOT / "server.py").read_text(encoding="utf-8")
-        self.assertNotIn("_feature_lock_mask", source)
-        self.assertNotIn("_foreground_occluder_mask", source)
+        self.assertIn("_feature_lock_mask", source)
+        self.assertIn("_foreground_occluder_mask", source)
         face = self.semantic_face()
         original = np.full((160, 160, 3), (100, 140, 180), dtype=np.uint8)
         original[62:71, 48:72] = (10, 10, 10)  # eye detail
         original[39:49, 75:85] = (25, 25, 35)  # bindi detail
         swapped = np.full_like(original, (150, 120, 200))
+        locked = helpers["_feature_lock_mask"](face, original.shape)
+        # Left eye, left eyebrow, nose bridge and outer lip are locked; the
+        # small forehead bindi is not a feature polygon.
+        self.assertTrue(locked[66, 60])
+        self.assertTrue(locked[57, 60])
+        self.assertTrue(locked[66, 100])
+        self.assertGreater(int(locked[68:76, 76:84].sum()), 0)
+        self.assertTrue(locked[103, 80])
+        self.assertFalse(locked[44, 80])
         result = helpers["_protect_face_blend"](original, swapped, face)
         for row, col in ((66, 60), (44, 80)):
             self.assertFalse(np.array_equal(result[row, col], original[row, col]))
@@ -363,13 +395,14 @@ class OutputQualityTests(unittest.TestCase):
         helpers = self.blend_helpers()
         face = self.semantic_face()
         original = np.full((160, 160, 3), (100, 140, 180), dtype=np.uint8)
-        original[40:96, 72:88] = (30, 30, 160)  # finger crossing the face
+        original[40:96, 72:88] = (30, 30, 160)  # large finger occluder crossing the face
         original[40:43, 60:100] = (30, 25, 25)  # fine hair strand
         swapped = np.full_like(original, (150, 120, 200))
         result = helpers["_protect_face_blend"](original, swapped, face)
         self.assertEqual(result.shape, original.shape)
         self.assertTrue(np.isfinite(result).all())
-        self.assertFalse(np.array_equal(result[74, 74], original[74, 74]))
+        # The large finger occluder stays cleanly in front of the swapped face.
+        self.assertTrue(np.array_equal(result[74, 74], original[74, 74]))
         self.assertIn("sigma = max(7.0, float(w) * 0.07)", (ROOT / "server.py").read_text(encoding="utf-8"))
 
     def test_frame_roll_rotates_whole_frame_upright_before_gfpgan_and_restores_after(self):
@@ -489,8 +522,8 @@ class OutputQualityTests(unittest.TestCase):
 
     def test_swap_video_rotates_frame_before_final_detection_inference_and_restores_at_end(self):
         source = (ROOT / "server.py").read_text(encoding="utf-8")
-        start = source.index("def swap_video(")
-        body = source[start:source.index("\napp = FastAPI", start)]
+        start = source.index("def _swap_frame(")
+        body = source[start:source.index("\ndef swap_video(", start)]
         idx_roll = body.index("_upright_rotation_for_roll(_dominant_face_roll(faces))")
         idx_rotate = body.index("_rotate_frame_upright(frame, rotation)")
         idx_redetect = body.index("analysis.get(upright_frame)")
@@ -502,6 +535,10 @@ class OutputQualityTests(unittest.TestCase):
         self.assertLess(idx_redetect, idx_model)
         self.assertLess(idx_model, idx_restore_face)
         self.assertLess(idx_restore_face, idx_restore_frame)
+        swap_start = source.index("def swap_video(", start)
+        swap_body = source[swap_start:source.index("\napp = FastAPI", swap_start)]
+        self.assertIn("_swap_frame(", swap_body)
+        self.assertIn("_polish_frame(frame)", swap_body)
 
     def test_blend_border_and_empty_contour_fallbacks_do_not_throw(self):
         helpers = self.blend_helpers()
@@ -542,6 +579,138 @@ class OutputQualityTests(unittest.TestCase):
         self.assertIn("getRotationMatrix2D", source)
         self.assertIn("_rotate_frame_upright(frame, rotation)", source)
         self.assertIn("_restore_upright_frame(frame, upright_angle, (width, height))", source)
+
+
+    def simulate_dropout_frames(self, helpers, detections):
+        model_calls = []
+
+        class FakeAnalysis:
+            def __init__(self, items):
+                self.items, self.index = items, 0
+            def get(self, frame):
+                result = self.items[self.index] if self.index < len(self.items) else []
+                self.index += 1
+                return result
+
+        class FakeModel:
+            def get(self, frame, target_face, source_face, paste_back=True):
+                model_calls.append(target_face)
+                output = frame.copy()
+                cx = int(round((target_face.bbox[0] + target_face.bbox[2]) / 2))
+                cy = int(round((target_face.bbox[1] + target_face.bbox[3]) / 2))
+                output[cy - 3:cy + 3, cx - 3:cx + 3] = (0, 0, 255)
+                return output
+
+        def fake_restore(frame, target_face, restorer):
+            return frame
+
+        def fake_tone(target, swapped, target_face):
+            return swapped
+
+        def fake_blend(original, swapped, target_face, previous_stats=None, return_stats=False):
+            stats = dict(previous_stats or {})
+            stats['blends'] = stats.get('blends', 0) + 1
+            return (swapped, stats) if return_stats else swapped
+
+        helpers["_restore_face"] = fake_restore
+        helpers["_match_face_skin_tone"] = fake_tone
+        helpers["_protect_face_blend"] = fake_blend
+        source_face = SimpleNamespace(bbox=np.array([0, 0, 10, 10], dtype=np.float32))
+        analysis = FakeAnalysis(detections)
+        model = FakeModel()
+        previous_tracks = []
+        outputs, swapped_flags, track_history = [], [], []
+        for index in range(len(detections)):
+            source = np.full((160, 160, 3), (40, 60, 80), dtype=np.uint8)
+            frame, previous_tracks, swapped = helpers["_swap_frame"](
+                source.copy(), index / 30.0, 160, previous_tracks,
+                analysis, model, source_face, None)
+            outputs.append(frame)
+            swapped_flags.append(swapped)
+            track_history.append(previous_tracks)
+        return outputs, swapped_flags, track_history, model_calls
+
+    def test_one_to_six_frame_detection_dropout_holds_track_without_unswapped_flash(self):
+        helpers = self.frame_helpers()
+        face = self.make_face((80, 80))
+        # Six consecutive missed detections reuse ages 1..6; frame 7 drops the track.
+        outputs, swapped_flags, history, calls = self.simulate_dropout_frames(
+            helpers, [[face]] + [[] for _ in range(7)])
+        self.assertEqual(swapped_flags, [True] * 7 + [False])
+        self.assertEqual(len(calls), 7)
+        smoothed_kps = history[0][0]["kps"].copy()
+        for age in range(1, 7):
+            self.assertEqual(len(history[age]), 1)
+            self.assertEqual(history[age][0]["missed_frames"], age)
+            self.assertTrue(np.array_equal(history[age][0]["kps"], smoothed_kps))
+            self.assertIs(history[age][0]["kps_filter"], history[0][0]["kps_filter"])
+            self.assertIsNotNone(history[age][0]["lab_stats"])
+            # Held frame is swapped (red marker), never the raw unswapped source.
+            self.assertGreater(int(outputs[age][80, 80, 2]), 200)
+            self.assertNotEqual(int(outputs[age][80, 80, 0]), 40)
+        held_calls = calls[1:7]
+        for age, held_face in enumerate(held_calls, start=1):
+            self.assertEqual(held_face.hold_age, age)
+            self.assertAlmostEqual(held_face.hold_decay, helpers["TRACK_HOLD_DECAY"] ** age, places=5)
+            self.assertLess(held_face.hold_decay, 1.0)
+            self.assertTrue(np.array_equal(held_face.kps, smoothed_kps))
+        # After the 6-frame cap the track is released, not held forever.
+        self.assertEqual(history[7], [])
+        self.assertTrue(np.array_equal(outputs[7], np.full((160, 160, 3), (40, 60, 80), dtype=np.uint8)))
+        # Every dropout length from 1 through 6 keeps swapping and resumes cleanly.
+        for length in range(1, 7):
+            fresh_face = self.make_face((80, 80))
+            outputs, flags, history, calls = self.simulate_dropout_frames(
+                helpers, [[fresh_face]] + [[] for _ in range(length)] + [[fresh_face]])
+            self.assertEqual(flags, [True] * (length + 2), f"dropout {length}")
+            self.assertEqual(len(calls), length + 2)
+            for index in range(1, length + 1):
+                self.assertGreater(int(outputs[index][80, 80, 2]), 200)
+
+    def test_large_foreground_hand_occluder_stays_in_front_with_locked_features_solid(self):
+        helpers = self.blend_helpers()
+        source = (ROOT / "server.py").read_text(encoding="utf-8")
+        self.assertIn("OCCLUSION_MIN_FACE_AREA_RATIO = 0.045", source)
+        self.assertIn("sigma = max(6.0, face_width * 0.04)", source)
+        self.assertIn("cv2.GaussianBlur(binary, (0, 0), sigmaX=sigma, sigmaY=sigma)", source)
+        face = self.semantic_face()
+        original = np.full((160, 160, 3), (100, 140, 180), dtype=np.uint8)
+        cv2.rectangle(original, (42, 78), (62, 116), (30, 30, 160), -1)  # large hand on cheek/jaw
+        original[62:71, 48:72] = (10, 10, 10)    # eye detail inside locked eye polygon
+        original[100:107, 74:86] = (10, 10, 10)  # lip detail inside locked outer-lip polygon
+        original[39:49, 75:85] = (25, 25, 35)    # small bindi on the forehead
+        swapped = np.full_like(original, (150, 120, 200))
+        locked = helpers["_feature_lock_mask"](face, original.shape)
+        self.assertTrue(locked[66, 60])
+        self.assertTrue(locked[57, 60])
+        self.assertTrue(locked[103, 80])
+        self.assertFalse(locked[44, 80])
+        foreground = helpers["_foreground_occluder_mask"](original, face)
+        # Large hand area (>= 4.5% face box) stays fully opaque in front.
+        self.assertGreaterEqual(float(foreground[98, 52]), 0.99)
+        self.assertGreaterEqual(float(foreground[105, 52]), 0.99)
+        self.assertGreaterEqual(float(foreground[88, 48]), 0.99)
+        self.assertLess(float(foreground[10, 10]), 0.01)
+        # Edge feathering is gradual across the hand boundary.
+        profile = foreground[98, 25:82]
+        self.assertGreater(int(((profile > 0.05) & (profile < 0.95)).sum()), 8)
+        self.assertLess(float(np.abs(np.diff(profile)).max()), 0.2)
+        result = helpers["_protect_face_blend"](original, swapped, face)
+        for row, col in ((98, 52), (105, 52), (88, 48)):
+            self.assertTrue(np.array_equal(result[row, col], original[row, col]))
+        # Locked eye/lip polygons and the small bindi stay 100% solid swapped face.
+        solid = result[44, 80]
+        for row, col in ((66, 60), (103, 80), (44, 80)):
+            self.assertTrue(np.array_equal(result[row, col], solid))
+            self.assertFalse(np.array_equal(result[row, col], original[row, col]))
+
+    def test_small_divergent_details_below_occluder_area_threshold_are_ignored(self):
+        helpers = self.blend_helpers()
+        face = self.semantic_face()
+        original = np.full((160, 160, 3), (100, 140, 180), dtype=np.uint8)
+        cv2.rectangle(original, (100, 96), (112, 110), (30, 30, 160), -1)  # < 4.5% of face box
+        foreground = helpers["_foreground_occluder_mask"](original, face)
+        self.assertEqual(float(foreground.max()), 0.0)
 
 
 if __name__ == "__main__":
