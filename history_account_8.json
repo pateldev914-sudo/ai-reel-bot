@@ -1,10 +1,18 @@
 {
   "version": 1,
-  "posted": [],
+  "posted": [
+    {
+      "source_id": "DfXP6f9Twb2",
+      "source_reel_url": "https://www.instagram.com/p/DfXP6f9Twb2/",
+      "instagram_media_id": "18124857451777896",
+      "posted_at": "2026-12-26T17:44:21.694038+00:00",
+      "content_mode": "viral_aesthetic"
+    }
+  ],
   "skipped": [],
-  "creator_rotation_index": 1,
+  "creator_rotation_index": 2,
   "hf_token_index": 0,
   "token_fingerprint": "258d4b467e49ce9d",
   "token_first_seen_at": "2026-12-26T04:07:11.489217+00:00",
-  "published_count": 0
+  "published_count": 1
 }
