@@ -63,12 +63,19 @@
       "instagram_media_id": "18140779438812903",
       "posted_at": "2026-12-27T03:57:33.208534+00:00",
       "content_mode": "viral_aesthetic"
+    },
+    {
+      "source_id": "DhagwPICL_i",
+      "source_reel_url": "https://www.instagram.com/p/DhagwPICL_i/",
+      "instagram_media_id": "18356217058269029",
+      "posted_at": "2026-12-27T17:07:55.921131+00:00",
+      "content_mode": "brand_collab"
     }
   ],
   "skipped": [],
-  "creator_rotation_index": 2,
+  "creator_rotation_index": 3,
   "hf_token_index": 0,
   "token_fingerprint": "258d4b467e49ce9d",
   "token_first_seen_at": "2026-12-26T03:16:40.148231+00:00",
-  "published_count": 9
+  "published_count": 10
 }
