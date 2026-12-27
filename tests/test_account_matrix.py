@@ -147,6 +147,39 @@ class AccountMatrixTests(unittest.TestCase):
         self.assertIn("IG_APP_SECRET: ${{ secrets.IG_APP_SECRET }}", publish)
         self.assertIn("timeout-minutes: 360", publish)
 
+    def test_publish_jobs_install_ffmpeg_before_audio_verification_and_publish(self):
+        workflow = (ROOT / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
+        publish = workflow.split("  publish-reel:", 1)[1]
+        install = "Install FFmpeg for audio and video verification"
+        self.assertIn(install, publish)
+        install_position = publish.index(install)
+        self.assertLess(
+            install_position,
+            publish.index("Pre-flight Instagram token validation & auto-refresh"),
+        )
+        self.assertLess(
+            install_position,
+            publish.index("Validate live-pipeline secrets before spending runner time"),
+        )
+        self.assertLess(
+            install_position,
+            publish.index("Publish queued Reel or automatically generate one"),
+        )
+        install_step = publish.split(install, 1)[1].split("- name:", 1)[0]
+        self.assertIn("if: inputs.dry_run == false || inputs.selection_only", install_step)
+        self.assertIn(
+            "sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg",
+            install_step,
+        )
+        preflight = publish.split("Validate live-pipeline secrets before spending runner time", 1)[1]
+        preflight = preflight.split("- name:", 1)[0]
+        self.assertIn('("ffmpeg", "ffprobe")', preflight)
+        self.assertIn("shutil.which", preflight)
+        selection_preflight = publish.split("Validate selection-only credentials and video probe", 1)[1]
+        selection_preflight = selection_preflight.split("- name:", 1)[0]
+        self.assertIn('("ffmpeg", "ffprobe")', selection_preflight)
+        self.assertNotIn("sudo apt-get", selection_preflight)
+
     def test_history_commit_step_retries_fetch_rebase_and_push_for_parallel_accounts(self):
         workflow = (ROOT / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
         publish = workflow.split("  publish-reel:", 1)[1]

@@ -173,6 +173,10 @@ jobs:
       - name: Install pipeline dependencies
         run: python -m pip install -r requirements.txt
 
+      - name: Install FFmpeg for audio and video verification
+        if: inputs.dry_run == false || inputs.selection_only
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
       - name: Stagger multi-account publishing
         if: inputs.account_id == 'all'
         run: |
@@ -188,7 +192,7 @@ jobs:
         if: inputs.dry_run == false && inputs.selection_only == false
         run: |
           python - <<'PY'
-          import main, os, sys
+          import main, os, shutil, sys
           try:
               _, account = main.activate_account_environment()
           except Exception as exc:
@@ -199,21 +203,28 @@ jobs:
           if missing:
               print("Missing account secrets: " + ", ".join(missing))
               sys.exit(1)
-          print(f"Required live secrets are present for {os.environ['ACCOUNT_ID']}.")
+          missing_tools = [name for name in ("ffmpeg", "ffprobe") if not shutil.which(name)]
+          if missing_tools:
+              print("Missing required media tools: " + ", ".join(missing_tools))
+              sys.exit(1)
+          print(f"Required live secrets and media tools are present for {os.environ['ACCOUNT_ID']}.")
           PY
 
       - name: Validate selection-only credentials and video probe
         if: inputs.selection_only
         run: |
           python - <<'PY'
-          import main, os, sys
+          import main, os, shutil, sys
           main.activate_account_environment()
           missing = [name for name in ("IG_USER_ID", "IG_ACCESS_TOKEN") if not os.getenv(name, "").strip()]
           if missing:
               print("Missing Instagram credentials: " + ", ".join(missing))
               sys.exit(1)
+          missing_tools = [name for name in ("ffmpeg", "ffprobe") if not shutil.which(name)]
+          if missing_tools:
+              print("Missing required media tools: " + ", ".join(missing_tools))
+              sys.exit(1)
           PY
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
       - name: Manual dry-run
         if: inputs.dry_run && inputs.selection_only == false
