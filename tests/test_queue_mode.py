@@ -10,8 +10,8 @@ import main
 
 def queue_config():
     return main.Config(
-        "", "apify~instagram-scraper", "reel", (), 5, "local", "", "", "", "",
-        "", "ig-user", "ig-token", "v21.0",
+        "local", "", "", "", "", "",
+        "ig-user", "ig-token", "v21.0",
         reel_usernames=main.DEFAULT_REEL_USERNAMES,
     )
 

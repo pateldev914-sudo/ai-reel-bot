@@ -1,6 +1,6 @@
 import base64
-import dataclasses
 import json
+import os
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -26,7 +26,6 @@ ITEM = {
 
 def make_config() -> main.Config:
     return main.Config(
-        "test-token", "apify~instagram-scraper", "hashtag", ("ootd",), 5,
         "local", "", "", "", "",
         "https://media.example.test/face.jpg", "123", "test-token", "v27.0",
     )
@@ -117,7 +116,7 @@ class InstagramTokenNormalizationTests(unittest.TestCase):
         exchange.assert_not_called()
         update.assert_not_called()
 
-    def test_token_below_15_days_exchanges_and_updates_master_secret(self):
+    def test_token_inside_48_hour_window_exchanges_and_updates_master_secret(self):
         with tempfile.TemporaryDirectory() as temp:
             env_path = Path(temp) / "github_env"
             with (
@@ -131,7 +130,7 @@ class InstagramTokenNormalizationTests(unittest.TestCase):
                     "REPO_PAT": "pat",
                 }, clear=True),
                 patch.object(main, "_detect_and_validate_token", side_effect=["facebook", "facebook"]) as detect,
-                patch.object(main, "_instagram_token_remaining_seconds", return_value=10 * 86400),
+                patch.object(main, "_instagram_token_remaining_seconds", return_value=30 * 3600),
                 patch.object(
                     main, "_exchange_facebook_token", return_value=("new-token", 60 * 86400)
                 ) as exchange,
@@ -147,7 +146,30 @@ class InstagramTokenNormalizationTests(unittest.TestCase):
         self.assertIn("IG_TOKEN_MODE=facebook", exported)
         self.assertIn("IG_ACCESS_TOKEN=new-token", exported)
 
-    def test_token_at_exact_15_day_threshold_skips_refresh(self):
+    def test_token_at_exact_48_hour_threshold_refreshes(self):
+        with (
+            patch.dict("os.environ", {
+                "ACCOUNT_ID": "account_1",
+                "IG_ACCESS_TOKEN": "old-token",
+                "IG_USER_ID": "123",
+                "IG_APP_ID": "123456",
+                "IG_APP_SECRET": "s" * 32,
+            }, clear=True),
+            patch.object(main, "_detect_and_validate_token",
+                         side_effect=["facebook", "facebook"]),
+            patch.object(main, "_instagram_token_remaining_seconds",
+                         return_value=48 * 3600),
+            patch.object(main, "_exchange_facebook_token",
+                         return_value=("new-token", 60 * 86400)) as exchange,
+            patch.object(main, "_update_github_actions_secret") as update,
+            patch.object(main, "_write_github_env"),
+        ):
+            refreshed = main.refresh_instagram_token_for_actions()
+        self.assertEqual(refreshed, "new-token")
+        exchange.assert_called_once_with("old-token", "123456", "s" * 32)
+        update.assert_called_once_with("IG_ACCESS_TOKEN", "new-token")
+
+    def test_token_above_48_hour_threshold_skips_refresh(self):
         with (
             patch.dict("os.environ", {
                 "ACCOUNT_ID": "account_1",
@@ -157,7 +179,8 @@ class InstagramTokenNormalizationTests(unittest.TestCase):
                 "IG_APP_SECRET": "s" * 32,
             }, clear=True),
             patch.object(main, "_detect_and_validate_token", return_value="facebook"),
-            patch.object(main, "_instagram_token_remaining_seconds", return_value=15 * 86400),
+            patch.object(main, "_instagram_token_remaining_seconds",
+                         return_value=48 * 3600 + 1),
             patch.object(main, "_exchange_facebook_token") as exchange,
             patch.object(main, "_update_github_actions_secret") as update,
             patch.object(main, "_write_github_env"),
@@ -166,6 +189,29 @@ class InstagramTokenNormalizationTests(unittest.TestCase):
         self.assertEqual(refreshed, "old-token")
         exchange.assert_not_called()
         update.assert_not_called()
+
+    def test_token_expiry_check_logs_days_and_hours_remaining(self):
+        with (
+            patch.dict("os.environ", {
+                "ACCOUNT_ID": "account_1",
+                "IG_ACCESS_TOKEN": "old-token",
+                "IG_USER_ID": "123",
+                "IG_APP_ID": "123456",
+                "IG_APP_SECRET": "s" * 32,
+            }, clear=True),
+            patch.object(main, "_detect_and_validate_token", return_value="facebook"),
+            patch.object(main, "_instagram_token_remaining_seconds",
+                         return_value=3 * 86400 + 5 * 3600),
+            patch.object(main, "_exchange_facebook_token") as exchange,
+            patch.object(main, "_write_github_env"),
+            self.assertLogs(main.log, level="INFO") as captured,
+        ):
+            main.refresh_instagram_token_for_actions()
+        exchange.assert_not_called()
+        joined = "\n".join(captured.output)
+        self.assertIn("3d 5.0h", joined)
+        self.assertIn("77.0 hours", joined)
+        self.assertIn("48-hour", joined)
 
     def test_refresh_failure_inside_window_raises_actionable_error(self):
         with (
@@ -177,7 +223,7 @@ class InstagramTokenNormalizationTests(unittest.TestCase):
                 "IG_APP_SECRET": "s" * 32,
             }, clear=True),
             patch.object(main, "_detect_and_validate_token", return_value="facebook"),
-            patch.object(main, "_instagram_token_remaining_seconds", return_value=5 * 86400),
+            patch.object(main, "_instagram_token_remaining_seconds", return_value=30 * 3600),
             patch.object(
                 main, "_exchange_facebook_token",
                 side_effect=main.PipelineError("Error validating client secret."),
@@ -187,7 +233,8 @@ class InstagramTokenNormalizationTests(unittest.TestCase):
             with self.assertRaises(main.PipelineError) as raised:
                 main.refresh_instagram_token_for_actions()
         message = str(raised.exception)
-        self.assertIn("5.0 days remaining", message)
+        self.assertIn("1.2 days", message)
+        self.assertIn("30.0 hours remaining", message)
         self.assertIn("fb_exchange_token", message)
         self.assertIn("Error validating client secret.", message)
 
@@ -227,7 +274,7 @@ class InstagramTokenNormalizationTests(unittest.TestCase):
                 "IG_APP_SECRET": "short-secret",
             }, clear=True),
             patch.object(main, "_detect_and_validate_token", return_value="facebook"),
-            patch.object(main, "_instagram_token_remaining_seconds", return_value=5 * 86400),
+            patch.object(main, "_instagram_token_remaining_seconds", return_value=30 * 3600),
             patch.object(main, "_exchange_facebook_token") as exchange,
             patch.object(main, "_write_github_env"),
             patch.object(main.log, "warning"),
@@ -249,7 +296,7 @@ class InstagramTokenNormalizationTests(unittest.TestCase):
             }, clear=True),
             patch.object(main, "_detect_and_validate_token",
                          side_effect=["instagram_login", "instagram_login"]) as detect,
-            patch.object(main, "_instagram_token_remaining_seconds", return_value=5 * 86400),
+            patch.object(main, "_instagram_token_remaining_seconds", return_value=30 * 3600),
             patch.object(
                 main, "_refresh_instagram_login_token", return_value=("IGAAnew", 60 * 86400)
             ) as refresh,
@@ -280,7 +327,7 @@ class InstagramTokenNormalizationTests(unittest.TestCase):
                 }, clear=True),
                 patch.object(main, "_detect_and_validate_token",
                              side_effect=["facebook", "facebook"]) as detect,
-                patch.object(main, "_instagram_token_remaining_seconds", return_value=10 * 86400),
+                patch.object(main, "_instagram_token_remaining_seconds", return_value=30 * 3600),
                 patch.object(
                     main, "_exchange_facebook_token", return_value=("master-new", 60 * 86400)
                 ),
@@ -305,7 +352,7 @@ class InstagramTokenNormalizationTests(unittest.TestCase):
                 "IG_APP_SECRET": "s" * 32,
             }, clear=True),
             patch.object(main, "_detect_and_validate_token", side_effect=["facebook", "facebook"]),
-            patch.object(main, "_instagram_token_remaining_seconds", return_value=10 * 86400),
+            patch.object(main, "_instagram_token_remaining_seconds", return_value=30 * 3600),
             patch.object(
                 main, "_exchange_facebook_token", return_value=("token-two-new", 60 * 86400)
             ),
@@ -437,17 +484,21 @@ class InstagramTokenNormalizationTests(unittest.TestCase):
             "https://graph.instagram.com/v21.0/me",
         )
 
-    def test_config_defaults_to_authorized_scraper_and_configures_usernames(self):
+    def test_config_defaults_to_exact_creator_allowlist(self):
         with (
-            patch.dict("os.environ", {
-                "APIFY_REEL_USERNAMES": "_.ri.ti.ka._,only_nijuuu,__kashafk,nishh.versee,tarusheerai,gaurikakhuranaa,__vaishhnavi_,shagunvermaaa_",
-            }, clear=True),
+            patch.dict("os.environ", {}, clear=True),
             patch.object(main, "load_dotenv"),
         ):
             config = main.Config.from_env(live=False)
 
-        self.assertEqual(config.actor_id, "apify~instagram-scraper")
         self.assertEqual(config.reel_usernames, main.DEFAULT_REEL_USERNAMES)
+        self.assertFalse(hasattr(config, "apify_token"))
+        self.assertFalse(hasattr(config, "actor_id"))
+        with self.assertRaises(main.PipelineError):
+            main.Config(
+                "local", "", "", "", "", "https://media.example.test/face.jpg",
+                "123", "test-token", "v27.0", reel_usernames=("someone_else",),
+            )
 
 
 class BusinessDiscoveryTests(unittest.TestCase):
@@ -477,21 +528,18 @@ class BusinessDiscoveryTests(unittest.TestCase):
         self.assertEqual(get.call_count, 8)
         self.assertIn("business_discovery.username(", get.call_args_list[0].kwargs["params"]["fields"])
 
-    def test_optional_apify_only_when_discovery_empty(self):
-        config = dataclasses.replace(make_config(), apify_token="")
-        with patch.dict("os.environ", {"APIFY_TOKEN": "", "APIFY_TOKENS": ""}), \
-             patch.object(main, "_fetch_business_discovery", return_value=[]), \
-             patch.object(main, "_fetch_apify_reels") as apify:
+    def test_fetch_trending_reels_has_no_secondary_scraper_fallback(self):
+        config = make_config()
+        with patch.object(main, "_fetch_business_discovery", return_value=[]) as discovery:
             self.assertEqual(main.fetch_trending_reels(config), [])
-            apify.assert_not_called()
-        with patch.dict("os.environ", {"APIFY_TOKENS": "fallback"}), \
-             patch.object(main, "_fetch_business_discovery", return_value=[]) as discovery, \
-             patch.object(main, "_fetch_apify_reels", return_value=[ITEM]) as apify:
+            discovery.assert_called_once_with(config, 0, None)
+        with patch.object(main, "_fetch_business_discovery", return_value=[ITEM]) as discovery:
             self.assertEqual(main.fetch_trending_reels(config), [ITEM])
-            apify.assert_called_once()
-            discovery.return_value = [ITEM]
-            self.assertEqual(main.fetch_trending_reels(config), [ITEM])
-            apify.assert_called_once()
+            discovery.assert_called_once_with(config, 0, None)
+        for name in ("_fetch_apify_reels", "_fetch_apify_reels_with_retry", "_run_apify",
+                     "apify_input", "_profile_payloads", "_hashtag_payloads", "_feed_payloads",
+                     "_apify_tokens", "_is_transient_apify_error"):
+            self.assertFalse(hasattr(main, name), name)
 
     def test_posted_ids_and_invalid_urls_do_not_probe(self):
         media = {"id": "123", "shortcode": "abc", "media_type": "VIDEO",
@@ -521,63 +569,85 @@ class BusinessDiscoveryTests(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertGreaterEqual(get.call_count, 9)
 
-class ApifyInputTests(unittest.TestCase):
-    def test_profile_discovery_requests_multiple_reels_per_creator(self):
-        payloads = main._profile_payloads(make_config())
-        self.assertEqual(len(payloads), 8)
-        self.assertTrue(all(p['resultsLimit'] == main.APIFY_PROFILE_RESULTS_LIMIT for p in payloads))
-        self.assertGreater(main.APIFY_PROFILE_RESULTS_LIMIT, 1)
-    def test_exact_eight_creator_urls_no_search_or_hashtag_fallback(self):
-        config = make_config()
-        payload = main.apify_input(config)
-        self.assertEqual(
-            payload["directUrls"],
-            [f"https://www.instagram.com/{name}/reels/" for name in main.DEFAULT_REEL_USERNAMES],
-        )
-        self.assertEqual(payload["resultsType"], "posts")
-        self.assertFalse(any(key in payload for key in ("search", "searchType", "searchLimit")))
-        self.assertEqual(main._hashtag_payloads(config), [])
-        repo = Path(main.__file__).resolve().parent
-        expected_line = "APIFY_REEL_USERNAMES: '" + ",".join(main.DEFAULT_REEL_USERNAMES) + "'"
-        workflow = (repo / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
-        env_example = (repo / ".env.example").read_text(encoding="utf-8")
-        # Live runs need the same fixed creator allowlist for empty-queue fallback.
-        self.assertEqual(workflow.count(expected_line), 1)
-        self.assertIn('QUEUE_MODE: "true"', workflow)
-        self.assertIn("APIFY_REEL_USERNAMES=" + ",".join(main.DEFAULT_REEL_USERNAMES), env_example)
-        self.assertNotIn("APIFY_SEARCH_MODE", workflow + env_example)
-        self.assertNotIn("APIFY_KEYWORDS", workflow + env_example)
-
-    def test_creator_rotation_changes_start_order(self):
-        config = make_config()
-        payload = main.apify_input(config, rotation_index=3)
-        names = main.DEFAULT_REEL_USERNAMES
-        self.assertEqual(payload["directUrls"],
-                         [f"https://www.instagram.com/{name}/reels/" for name in names[3:] + names[:3]])
-
-    def test_direct_lookup_uses_posts_mode(self):
-        payload = main.apify_input(make_config(), direct_urls=["https://www.instagram.com/reel/x/"])
-        self.assertEqual(payload["resultsType"], "posts")
-        self.assertEqual(payload["resultsLimit"], len(payload["directUrls"]))
-
-
-class ApifyRetryTests(unittest.TestCase):
-    def test_failed_creator_is_skipped_without_hashtag_search(self):
-        config = make_config()
-        result = {**ITEM, "ownerUsername": main.DEFAULT_REEL_USERNAMES[1]}
-        outcomes = [main.PipelineError("Apify HTTP 408"), [result], *([[]] * 6)]
-        with patch.object(main, "_run_apify", side_effect=outcomes) as run:
-            items = main._fetch_apify_reels(config)
-        self.assertEqual(items, [result])
-        self.assertEqual(run.call_count, 8)
-        self.assertTrue(all("search" not in call.args[1] for call in run.call_args_list))
-
-    def test_creator_names_are_fixed_and_unrelated_rows_are_filtered(self):
+class CreatorAllowlistAndWorkflowTests(unittest.TestCase):
+    def test_default_creator_allowlist_is_exact(self):
         self.assertEqual(main.DEFAULT_REEL_USERNAMES,
             ("_.ri.ti.ka._", "only_nijuuu", "__kashafk", "nishh.versee",
              "tarusheerai", "gaurikakhuranaa", "__vaishhnavi_", "shagunvermaaa_"))
         allowed = {**ITEM, "ownerUsername": main.DEFAULT_REEL_USERNAMES[0]}
         outsider = {**ITEM, "ownerUsername": "9gag"}
         self.assertEqual(main.filter_creator_reels([allowed, outsider], main.DEFAULT_REEL_USERNAMES), [allowed])
+
+    def test_creator_rotation_changes_business_discovery_start_order(self):
+        class Response:
+            status_code = 200
+            def json(self):
+                return {}
+        with patch.object(main.requests, "get", return_value=Response()) as get:
+            main._fetch_business_discovery(make_config(), rotation_index=3)
+        self.assertEqual(get.call_count, 8)
+        names = main.DEFAULT_REEL_USERNAMES
+        fields = get.call_args_list[0].kwargs["params"]["fields"]
+        self.assertIn(f"business_discovery.username({names[3]})", fields)
+        requested = [call.kwargs["params"]["fields"] for call in get.call_args_list]
+        for name in names:
+            self.assertEqual(sum(name in field for field in requested), 1)
+        self.assertTrue(all("hashtag" not in field.casefold() for field in requested))
+
+    def test_workflow_and_env_example_use_creator_allowlist_without_apify(self):
+        repo = Path(main.__file__).resolve().parent
+        workflow = (repo / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
+        env_example = (repo / ".env.example").read_text(encoding="utf-8")
+        expected_line = "REEL_USERNAMES: '" + ",".join(main.DEFAULT_REEL_USERNAMES) + "'"
+        self.assertEqual(workflow.count(expected_line), 1)
+        self.assertIn('QUEUE_MODE: "true"', workflow)
+        self.assertIn("REEL_USERNAMES=" + ",".join(main.DEFAULT_REEL_USERNAMES), env_example)
+        self.assertNotIn("apify", (workflow + env_example).casefold())
+        self.assertNotIn("APIFY_SEARCH_MODE", workflow + env_example)
+        self.assertNotIn("APIFY_KEYWORDS", workflow + env_example)
+
+    def test_daily_refresh_workflow_runs_on_schedule_and_updates_master_secret(self):
+        repo = Path(main.__file__).resolve().parent
+        workflow = (repo / ".github/workflows/refresh_token.yml").read_text(encoding="utf-8")
+        script = (repo / "refresh_ig_token.py").read_text(encoding="utf-8")
+        self.assertIn("schedule:", workflow)
+        self.assertRegex(workflow, r'cron:\s*["\']\d+\s+\d+\s+\*\s+\*\s+\*["\']')
+        self.assertIn("workflow_dispatch:", workflow)
+        self.assertIn("python refresh_ig_token.py", workflow)
+        self.assertIn("IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}", workflow)
+        self.assertIn("IG_APP_ID: ${{ secrets.IG_APP_ID }}", workflow)
+        self.assertIn("IG_APP_SECRET: ${{ secrets.IG_APP_SECRET }}", workflow)
+        self.assertIn("REPO_PAT: ${{ secrets.REPO_PAT }}", workflow)
+        self.assertIn("/debug_token", script)
+        self.assertIn("grant_type=fb_exchange_token", script)
+        self.assertIn("IG_ACCESS_TOKEN", script)
+        self.assertIn("TOKEN_REFRESH_THRESHOLD_HOURS = 48", script)
+        self.assertEqual(main.TOKEN_REFRESH_THRESHOLD_DAYS, 2)
+        self.assertEqual(main.TOKEN_REFRESH_THRESHOLD_SECONDS, 48 * 3600)
+
+    def test_daily_refresh_script_delegates_to_48_hour_refresh(self):
+        import refresh_ig_token
+        with tempfile.TemporaryDirectory() as temp:
+            env_path = Path(temp) / "github_env"
+            with (
+                patch.dict(os.environ, {
+                    "ACCOUNT_ID": "account_1",
+                    "IG_ACCESS_TOKEN": "old-token",
+                    "GITHUB_ENV": str(env_path),
+                }, clear=True),
+                patch.object(refresh_ig_token, "load_dotenv"),
+                patch.object(main, "refresh_instagram_token_for_actions",
+                             return_value="new-token") as refresh,
+            ):
+                result = refresh_ig_token.run()
+        self.assertEqual(result, "new-token")
+        refresh.assert_called_once_with("account_1")
+
+    def test_daily_refresh_script_requires_master_token_secret(self):
+        import refresh_ig_token
+        with patch.dict(os.environ, {}, clear=True), \
+             patch.object(refresh_ig_token, "load_dotenv"):
+            with self.assertRaises(main.PipelineError):
+                refresh_ig_token.run()
 if __name__ == "__main__":
     unittest.main()

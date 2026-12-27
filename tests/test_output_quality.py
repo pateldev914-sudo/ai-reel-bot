@@ -90,7 +90,7 @@ class OutputQualityTests(unittest.TestCase):
         self.assertIn("_rotate_frame_upright(frame, rotation)", source)
         self.assertIn("_restore_upright_frame(frame, upright_angle, (width, height))", source)
         self.assertIn("hull = center + (hull - center) * 0.93", source)
-        self.assertIn("LAB_MATCH_STRENGTH = 0.65", source)
+        self.assertIn("LAB_MATCH_STRENGTH = 0.72", source)
         self.assertIn("sigma = max(7.0, float(w) * 0.07)", source)
         self.assertIn("def _feature_lock_mask(", source)
         self.assertIn("def _foreground_occluder_mask(", source)
@@ -216,14 +216,17 @@ class OutputQualityTests(unittest.TestCase):
         tree = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
         names = {"_eye_roll_degrees", "_dominant_face_roll", "_upright_rotation_for_roll",
                  "_is_quarter_turn", "_rotation_canvas_size", "_expanded_rotation_matrix",
-                 "_rotate_frame_upright", "_restore_upright_frame", "_restore_face",
+                 "_rotate_frame_upright", "_restore_upright_frame", "_hf_luma",
+                 "_camera_texture_stats", "_match_camera_texture", "_restore_face",
                  "_face_contour_mask", "_feature_lock_mask", "_robust_lab_reference",
                  "_tracked_cheek_reference", "_foreground_occluder_mask",
                  "_match_face_lab", "_protect_face_blend", "_estimate_face_yaw_ratio",
                  "_yaw_blend_multiplier"}
         constants = {"FFHQ_512", "LAB_MATCH_STRENGTH", "LAB_STATS_CURRENT_WEIGHT", "BLEND_EDGE_BAND_RATIO",
                      "FRAME_UPRIGHT_ROLL_DEG", "GFPGAN_FACE_WEIGHT", "RESTORE_UNSHARP_AMOUNT",
-                     "RESTORE_UNSHARP_RADIUS", "FEATURE_LOCK_LANDMARK_RANGES",
+                     "RESTORE_UNSHARP_RADIUS", "RESTORE_DETAIL_SIGMA", "RESTORE_TEXTURE_SCALE_MIN",
+                     "RESTORE_TEXTURE_SCALE_MAX", "RESTORE_NOISE_SIGMA_MAX", "RESTORE_NOISE_MIN_SIGMA",
+                     "FEATURE_LOCK_LANDMARK_RANGES",
                      "OCCLUSION_MIN_FACE_AREA_RATIO", "OCCLUSION_LUMA_THRESHOLD_MIN",
                      "OCCLUSION_LUMA_THRESHOLD_RATIO", "OCCLUSION_CHROMA_THRESHOLD_MIN",
                      "OCCLUSION_CHROMA_THRESHOLD_RATIO", "CHEEK_REF_CURRENT_WEIGHT",
@@ -281,6 +284,58 @@ class OutputQualityTests(unittest.TestCase):
         face.landmark_2d_106 = None
         face.kps = helpers["FFHQ_512"] / 8
         self.assertGreater(cv2.countNonZero(helpers["_face_contour_mask"](face, (80, 80, 3))), 0)
+
+    def test_camera_matched_restoration_reduces_synthetic_sharpness_and_adds_sensor_noise(self):
+        helpers = self.blend_helpers()
+        self.assertEqual(helpers["LAB_MATCH_STRENGTH"], 0.72)
+        rng = np.random.default_rng(11)
+        size = 256
+        base = np.full((size, size, 3), (120, 150, 190), dtype=np.float32)
+        target = np.clip(base + rng.normal(0.0, 2.0, base.shape), 0, 255).astype(np.uint8)
+        target = cv2.GaussianBlur(target, (0, 0), 0.5)
+        mask = np.ones((size, size), dtype=bool)
+        # Synthetic GFPGAN-style crop: smooth fill with crisp over-detailed edges.
+        restored = np.full((size, size, 3), (120, 150, 190), dtype=np.uint8)
+        cv2.rectangle(restored, (60, 60), (196, 196), (170, 200, 230), 3)
+        cv2.line(restored, (60, 128), (196, 128), (60, 90, 120), 2)
+        target_detail, target_noise = helpers["_camera_texture_stats"](target, mask)
+        restored_detail, restored_noise = helpers["_camera_texture_stats"](restored, mask)
+        self.assertGreater(restored_detail, target_detail)
+        matched = helpers["_match_camera_texture"](restored, target, sample_mask=mask)
+        matched_detail, matched_noise = helpers["_camera_texture_stats"](matched, mask)
+        self.assertLess(matched_detail, restored_detail)
+        self.assertGreater(matched_noise, restored_noise)
+        self.assertLess(abs(matched_noise - target_noise), abs(restored_noise - target_noise) + 1.0)
+        self.assertLess(matched_detail, restored_detail * 0.6)
+        self.assertGreater(matched_noise, 0.5)
+
+    def test_restore_face_matches_camera_noise_and_uses_072_gfpgan_weight(self):
+        helpers = self.blend_helpers()
+        rng = np.random.default_rng(23)
+        frame = np.clip(110 + rng.normal(0.0, 4.0, (240, 240, 3)), 0, 255).astype(np.uint8)
+        points = np.array([[100, 100], [140, 100], [120, 118], [105, 140], [135, 140]],
+                          dtype=np.float32)
+        face = SimpleNamespace(kps=points, bbox=np.array([80, 80, 160, 160], dtype=np.float32))
+
+        class FlatRestorer:
+            def __init__(self):
+                self.weight = None
+            def get_inputs(self):
+                return [SimpleNamespace(name='input', type='tensor(float)'),
+                        SimpleNamespace(name='weight', type='tensor(float)')]
+            def run(self, _, inputs):
+                self.weight = inputs['weight'].copy()
+                return [np.full((1, 3, 512, 512), -0.12, dtype=np.float32)]
+
+        restorer = FlatRestorer()
+        restored = helpers["_restore_face"](frame, face, restorer)
+        self.assertAlmostEqual(float(restorer.weight[0]), 0.72, places=5)
+        self.assertEqual(restored.shape, frame.shape)
+        self.assertTrue(np.isfinite(restored).all())
+        # The flat synthetic GFPGAN crop must pick up the target's camera noise
+        # inside the blended face instead of looking plastic.
+        hf = helpers["_hf_luma"](restored)[100:140, 100:140]
+        self.assertGreater(float(hf.std()), 0.4)
 
     def test_lab_color_matching_matches_skin_tone_and_luminance_inside_contour(self):
         helpers = self.blend_helpers()
@@ -500,7 +555,7 @@ class OutputQualityTests(unittest.TestCase):
             restored_upright = helpers["_restore_face"](upright_again, face, session)
             self.assertIsNotNone(session.tensor)
             self.assertEqual(session.tensor.shape, (1, 3, 512, 512))
-            self.assertAlmostEqual(float(session.weight[0]), 0.75, places=5)
+            self.assertAlmostEqual(float(session.weight[0]), 0.72, places=5)
             rgb = session.tensor[0]
             red = (rgb[0] > 0.5) & (rgb[1] < -0.25) & (rgb[2] < -0.25)
             green = (rgb[1] > 0.5) & (rgb[0] < -0.25) & (rgb[2] < -0.25)
@@ -563,17 +618,27 @@ class OutputQualityTests(unittest.TestCase):
     def test_restoration_model_is_pinned_cached_and_used(self):
         source = (ROOT / "server.py").read_text(encoding="utf-8")
         restore_face = source[source.index("def _restore_face("):source.index("def _face_contour_mask(")]
-        self.assertIn("GFPGAN_FACE_WEIGHT = 0.75", source)
+        match_texture = source[source.index("def _match_camera_texture("):source.index("def _restore_face(")]
+        self.assertIn("GFPGAN_FACE_WEIGHT = 0.72", source)
         self.assertIn("RESTORE_UNSHARP_AMOUNT = 0.22", source)
         self.assertIn("RESTORE_UNSHARP_RADIUS = 1.0", source)
         self.assertIn("np.array([GFPGAN_FACE_WEIGHT], dtype=dtype)", restore_face)
-        self.assertIn("cv2.GaussianBlur(restored, (0, 0), RESTORE_UNSHARP_RADIUS)", restore_face)
-        self.assertIn("cv2.addWeighted(restored, 1.0 + RESTORE_UNSHARP_AMOUNT,", restore_face)
-        self.assertIn("blurred, -RESTORE_UNSHARP_AMOUNT, 0)", restore_face)
-        # The 512x512 detail pass must run before inverse warping/downsampling.
+        self.assertIn("cv2.GaussianBlur(restored, (0, 0), RESTORE_UNSHARP_RADIUS)", match_texture)
+        self.assertIn("cv2.addWeighted(restored.astype(np.float32), 1.0 + RESTORE_UNSHARP_AMOUNT,", match_texture)
+        self.assertIn("softened.astype(np.float32), -RESTORE_UNSHARP_AMOUNT, 0)", match_texture)
+        self.assertIn("def _camera_texture_stats(image, sample_mask=None):", source)
+        self.assertIn("def _hf_luma(image):", source)
+        self.assertIn("_match_camera_texture(restored, target_crop, sample_mask=texture_mask)", restore_face)
+        self.assertIn("np.random.default_rng(seed)", match_texture)
+        self.assertIn("luma_noise = rng.normal(0.0, noise_sigma, matched.shape[:2])", match_texture)
+        # Camera-matched detail/noise runs before inverse warping/downsampling/blending.
         self.assertLess(
-            restore_face.index("cv2.GaussianBlur(restored"),
+            restore_face.index("_match_camera_texture(restored, target_crop"),
             restore_face.index("cv2.warpAffine(restored, inverse"),
+        )
+        self.assertLess(
+            restore_face.index("cv2.warpAffine(restored, inverse"),
+            restore_face.index("alpha = cv2.warpAffine(mask, inverse"),
         )
         self.assertIn("MODELS / 'GFPGANv1.4.onnx'", source)
         self.assertRegex(source, r"RESTORE_SHA = '[0-9a-f]{64}'")

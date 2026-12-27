@@ -13,7 +13,6 @@ import main
 
 def config():
     return main.Config(
-        "apify-test", "apify~instagram-scraper", "reel", (), 5,
         "custom", "swap-key", "https://swap.example.test", "", "",
         "https://face.example.test/image.jpg", "ig-user", "ig-token", "v21.0",
         reel_usernames=main.DEFAULT_REEL_USERNAMES,
@@ -34,59 +33,21 @@ def reel(code, plays, caption):
 
 
 class RetryAndCaptionTests(unittest.TestCase):
-    def test_discovery_without_apify_credentials(self):
-        from dataclasses import replace
-        config_without_apify = replace(config(), apify_token="")
-        with patch.dict(os.environ, {"APIFY_TOKEN": "", "APIFY_TOKENS": ""}), \
-             patch.object(main, "_fetch_business_discovery", return_value=[reel("ok", 1, "caption")]), \
-             patch.object(main, "_fetch_apify_reels") as apify:
-            self.assertEqual(main.fetch_trending_reels(config_without_apify)[0]["shortCode"], "ok")
-            apify.assert_not_called()
+    def test_discovery_uses_only_meta_business_discovery(self):
+        with patch.object(main, "_fetch_business_discovery",
+                          return_value=[reel("ok", 1, "caption")]) as discovery:
+            items = main.fetch_trending_reels(config())
+        self.assertEqual(items[0]["shortCode"], "ok")
+        discovery.assert_called_once_with(config(), 0, None)
 
-    def test_apify_hard_limit_stops_further_creator_requests(self):
-        error = main.PipelineError("Apify HTTP 403: Monthly usage hard limit exceeded")
-        with patch.object(main, "_run_apify", side_effect=error) as run:
-            with self.assertRaisesRegex(main.PipelineError, "monthly usage hard limit exceeded"):
-                main._fetch_apify_reels(config())
-        run.assert_called_once()
+    def test_apify_integration_is_removed(self):
+        source = (main.BASE_DIR / "main.py").read_text(encoding="utf-8")
+        self.assertNotIn("apify", source.casefold())
+        for name in ("_run_apify", "_fetch_apify_reels", "_apify_tokens",
+                     "apify_input", "APIFY_TOKEN"):
+            self.assertFalse(hasattr(main, name), name)
 
-    def test_apify_transient_failure_still_tries_other_creators(self):
-        with patch.object(main, "_run_apify", side_effect=[
-            main.PipelineError("Apify HTTP 408: timed out"), [reel("available", 1, "caption")], *([[]] * 6)
-        ]) as run:
-            self.assertEqual(len(main._fetch_apify_reels(config())), 1)
-        self.assertEqual(run.call_count, 8)
-
-    def test_apify_token_pool_fails_over_on_quota(self):
-        class Response:
-            def __init__(self, status, payload):
-                self.status_code, self.payload = status, payload
-            def json(self):
-                return self.payload
-
-        for status in (402, 403):
-            with self.subTest(status=status), patch.dict(os.environ, {"APIFY_TOKENS": "first,second"}, clear=False), \
-                 patch.object(main, "_apify_exhausted", set()), \
-                 patch.object(main.requests, "post", side_effect=[
-                     Response(status, {"error": {"message": "Monthly usage hard limit exceeded"}}),
-                     Response(200, [{"id": "ok"}]),
-                     Response(200, [{"id": "again"}]),
-                 ]) as post:
-                self.assertEqual(main._run_apify(config(), {}), [{"id": "ok"}])
-                self.assertEqual(main._run_apify(config(), {}), [{"id": "again"}])
-                self.assertEqual([call.kwargs["headers"]["Authorization"] for call in post.call_args_list],
-                                 ["Bearer first", "Bearer second", "Bearer second"])
-
-    def test_non_quota_403_does_not_rotate(self):
-        response = type("Response", (), {"status_code": 403, "json": lambda self: {"message": "permission denied"}})()
-        with patch.dict(os.environ, {"APIFY_TOKENS": "first,second"}), \
-             patch.object(main, "_apify_exhausted", set()), \
-             patch.object(main.requests, "post", return_value=response) as post:
-            with self.assertRaisesRegex(main.PipelineError, "HTTP 403"):
-                main._run_apify(config(), {})
-        post.assert_called_once()
-
-    def test_failed_shared_discovery_does_not_repeat_apify_per_account(self):
+    def test_failed_shared_discovery_does_not_repeat_discovery_per_account(self):
         with tempfile.TemporaryDirectory() as temp, \
              patch.dict(os.environ, {"SHARED_DISCOVERY_FAILED": "true", "DISCOVERED_REELS_PATH": ""}), \
              patch.object(main, "_validate_instagram_token_at_start"), \
@@ -95,24 +56,22 @@ class RetryAndCaptionTests(unittest.TestCase):
                 main.run_pipeline(config(), Path(temp) / "history.json")
             fetch.assert_not_called()
 
-    def test_consumed_shared_pool_refreshes_meta_for_account_without_apify(self):
+    def test_consumed_shared_pool_refreshes_meta_for_account(self):
         stale = reel("already-used", 100, "caption")
         fresh = reel("fresh-from-meta", 90, "caption")
-        with patch.dict(os.environ, {"APIFY_TOKEN": "", "APIFY_TOKENS": ""}), \
-             patch.object(main.reel_selection, "validate_public_mp4", return_value=True), \
+        with patch.object(main.reel_selection, "validate_public_mp4", return_value=True), \
              patch.object(main, "_fetch_business_discovery", return_value=[fresh]) as discovery, \
-             patch.object(main, "fetch_trending_reels") as apify_path:
+             patch.object(main, "fetch_trending_reels") as feed_path:
             candidates = main._account_discovery_candidates(
                 config(), [stale], {stale["shortCode"]}, rotation_index=3
             )
         self.assertEqual([item["id"] for item in candidates], [fresh["shortCode"]])
         discovery.assert_called_once_with(config(), 3, {stale["shortCode"]})
-        apify_path.assert_not_called()
+        feed_path.assert_not_called()
 
     def test_consumed_shared_pool_reuses_candidate_not_posted_by_this_account(self):
         shared = reel("shared-for-other-accounts", 100, "caption")
-        with patch.dict(os.environ, {"APIFY_TOKEN": "", "APIFY_TOKENS": ""}), \
-             patch.object(main.reel_selection, "validate_public_mp4", return_value=True), \
+        with patch.object(main.reel_selection, "validate_public_mp4", return_value=True), \
              patch.object(main, "_fetch_business_discovery") as discovery:
             candidates = main._account_discovery_candidates(
                 config(), [shared], {shared["shortCode"]}, rotation_index=0,
@@ -121,98 +80,52 @@ class RetryAndCaptionTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in candidates], [shared["shortCode"]])
         discovery.assert_not_called()
 
-    def test_consumed_shared_pool_falls_back_to_apify_when_meta_refresh_is_empty(self):
+    def test_consumed_shared_pool_with_empty_meta_refresh_returns_no_candidates(self):
         stale = reel("already-used", 100, "caption")
-        fresh = reel("fresh-from-apify", 90, "caption")
         with patch.object(main.reel_selection, "validate_public_mp4", return_value=True), \
              patch.object(main, "_fetch_business_discovery", return_value=[]) as discovery, \
-             patch.object(main, "_fetch_apify_reels_with_retry", return_value=[fresh]) as apify:
+             patch.object(main, "fetch_trending_reels") as feed_path:
             candidates = main._account_discovery_candidates(
                 config(), [stale], {stale["shortCode"]}, rotation_index=3,
                 local_posted={stale["shortCode"]},
             )
-        self.assertEqual([item["id"] for item in candidates], [fresh["shortCode"]])
+        self.assertEqual(candidates, [])
         discovery.assert_called_once_with(config(), 3, {stale["shortCode"]})
-        apify.assert_called_once_with(config(), 3)
+        feed_path.assert_not_called()
 
-    def test_expired_shared_url_is_refreshed_through_apify_fallback(self):
+    def test_expired_shared_url_is_refreshed_through_meta_refresh(self):
         old = {**reel("reuse-me", 80, "caption"),
                "videoUrl": "https://media.example.test/expired-old.mp4"}
         fresh = {**reel("reuse-me", 80, "caption"),
                  "videoUrl": "https://media.example.test/fresh-new.mp4"}
         with patch.object(main.reel_selection, "validate_public_mp4",
                           side_effect=lambda url: "fresh-new" in url), \
-             patch.object(main, "_fetch_business_discovery", return_value=[]), \
-             patch.object(main, "_fetch_apify_reels_with_retry", return_value=[fresh]) as apify:
+             patch.object(main, "_fetch_business_discovery", return_value=[fresh]) as discovery:
             candidates = main._account_discovery_candidates(
                 config(), [old], set(), rotation_index=1, local_posted=set(),
             )
         self.assertEqual([item["url"] for item in candidates], [fresh["videoUrl"]])
-        apify.assert_called_once_with(config(), 1)
+        discovery.assert_called_once_with(config(), 1, set())
 
     def test_consumed_shared_pool_never_reuses_reel_already_posted_by_account(self):
-        from dataclasses import replace
         shared = reel("already-on-this-account", 100, "caption")
-        no_apify = replace(config(), apify_token="")
-        with patch.dict(os.environ, {"APIFY_TOKEN": "", "APIFY_TOKENS": ""}), \
-             patch.object(main.reel_selection, "validate_public_mp4", return_value=True), \
+        with patch.object(main.reel_selection, "validate_public_mp4", return_value=True), \
              patch.object(main, "_fetch_business_discovery", return_value=[]) as discovery:
             candidates = main._account_discovery_candidates(
-                no_apify, [shared], {shared["shortCode"]}, rotation_index=0,
+                config(), [shared], {shared["shortCode"]}, rotation_index=0,
                 local_posted={shared["shortCode"]},
             )
         self.assertEqual(candidates, [])
         discovery.assert_called_once()
 
-    def test_meta_shortfall_is_supplemented_with_deduped_apify_results(self):
+    def test_meta_shortfall_returns_only_business_discovery_results(self):
         meta = [reel("meta-one", 100, "caption")]
-        duplicate = {**reel("meta-one", 100, "caption"),
-                     "videoUrl": "https://media.example.test/duplicate.mp4"}
-        apify = [duplicate, reel("apify-two", 90, "caption")]
-        with patch.object(main, "_fetch_business_discovery", return_value=meta) as discovery, \
-             patch.object(main, "_fetch_apify_reels", return_value=apify) as fetch:
+        with patch.object(main, "_fetch_business_discovery", return_value=meta) as discovery:
             items = main.fetch_trending_reels(config(), supplement=True, min_candidates=5)
-        self.assertEqual([item["shortCode"] for item in items], ["meta-one", "apify-two"])
+        self.assertEqual([item["shortCode"] for item in items], ["meta-one"])
         self.assertEqual(items[0]["videoUrl"], meta[0]["videoUrl"])
         discovery.assert_called_once_with(config(), 0, None)
-        fetch.assert_called_once_with(config(), 0)
-
-    def test_apify_fallback_retries_transient_error_with_rotated_order(self):
-        with patch.object(main, "_fetch_apify_reels", side_effect=[
-            main.PipelineError("Apify HTTP 408: timed out"),
-            [reel("after-retry", 1, "caption")],
-        ]) as fetch, patch.object(main.time, "sleep") as sleep:
-            items = main._fetch_apify_reels_with_retry(config(), rotation_index=2)
-        self.assertEqual([item["shortCode"] for item in items], ["after-retry"])
-        self.assertEqual([call.args[1] for call in fetch.call_args_list], [2, 3])
-        sleep.assert_called_once_with(main.APIFY_TRANSIENT_RETRY_DELAYS[0])
-
-    def test_apify_fallback_does_not_retry_monthly_hard_limit(self):
-        error = main.PipelineError("Apify monthly usage hard limit exceeded for all configured tokens.")
-        with patch.object(main, "_fetch_apify_reels", side_effect=error) as fetch, \
-             patch.object(main.time, "sleep") as sleep:
-            with self.assertRaises(main.PipelineError):
-                main._fetch_apify_reels_with_retry(config())
-        fetch.assert_called_once()
-        sleep.assert_not_called()
-
-    def test_run_apify_retries_transport_timeout(self):
-        class Response:
-            status_code = 200
-            def json(self):
-                return [{"id": "ok"}]
-        with patch.dict(os.environ, {"APIFY_TOKENS": ""}, clear=False), \
-             patch.object(main, "_apify_exhausted", set()), \
-             patch.object(main.requests, "post", side_effect=[
-                 main.requests.Timeout("slow"), Response()
-             ]) as post, patch.object(main.time, "sleep") as sleep:
-            result = main._run_apify(config(), {
-                "directUrls": ["https://www.instagram.com/example/reels/"],
-                "resultsType": "posts",
-            })
-        self.assertEqual(result, [{"id": "ok"}])
-        self.assertEqual(post.call_count, 2)
-        sleep.assert_called_once_with(main.APIFY_TRANSIENT_RETRY_DELAYS[0])
+        self.assertFalse(hasattr(main, "_fetch_apify_reels"))
 
     def test_account_selection_rotates_and_validates_only_bounded_candidates(self):
         items = [reel(f"candidate-{index}", 100 - index, "caption") for index in range(8)]
@@ -229,19 +142,19 @@ class RetryAndCaptionTests(unittest.TestCase):
         self.assertEqual(validate_one.call_count, main.MAX_SWAP_CANDIDATES)
         self.assertEqual(validate_two.call_count, main.MAX_SWAP_CANDIDATES)
 
-    def test_shared_discovery_transient_failure_retries_then_writes_empty_snapshot(self):
+    def test_shared_discovery_failure_writes_empty_snapshot_without_retries(self):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "discovered_reels.json"
             with patch.object(main.Config, "from_env", return_value=config()), \
                  patch.object(main, "_all_history_source_ids", return_value=set()), \
                  patch.object(main, "fetch_trending_reels", side_effect=main.PipelineError(
-                     "Apify HTTP 503 Service Unavailable"
+                     "Business Discovery failed"
                  )) as fetch, \
                  patch.object(main.time, "sleep") as sleep:
                 main.discover_reels(output)
             self.assertEqual(json.loads(output.read_text(encoding="utf-8")), [])
-            self.assertEqual(fetch.call_count, main.DISCOVERY_ATTEMPTS)
-            self.assertEqual(sleep.call_count, main.DISCOVERY_ATTEMPTS - 1)
+            self.assertEqual(fetch.call_count, 1)
+            sleep.assert_not_called()
 
     def test_probe_reel_duration_retries_timeouts_and_reads_duration(self):
         from subprocess import TimeoutExpired

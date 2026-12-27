@@ -24,9 +24,14 @@ RESTORE_FILE = MODELS / 'GFPGANv1.4.onnx'
 RESTORE_URL = 'https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/gfpgan_1.4.onnx'
 RESTORE_SHA = 'accc4757b26bdb89b32b4d3500d4f79c9dff97c1dd7c7104bf9dcb95e3311385'
 RESTORE_MIN_BYTES, RESTORE_MAX_BYTES = 300*1024**2, 400*1024**2
-GFPGAN_FACE_WEIGHT = 0.75
+GFPGAN_FACE_WEIGHT = 0.72
 RESTORE_UNSHARP_AMOUNT = 0.22
 RESTORE_UNSHARP_RADIUS = 1.0
+RESTORE_DETAIL_SIGMA = 1.2
+RESTORE_TEXTURE_SCALE_MIN = 0.25
+RESTORE_TEXTURE_SCALE_MAX = 1.05
+RESTORE_NOISE_SIGMA_MAX = 4.5
+RESTORE_NOISE_MIN_SIGMA = 0.35
 MAX_VIDEO_BYTES, MAX_IMAGE_BYTES, MAX_SECONDS, MAX_LONG_EDGE = 400*1024**2, 30*1024**2, 90, 1920
 lock, face_app, swapper, restorer = threading.Lock(), None, None, None
 
@@ -519,6 +524,58 @@ def _restore_upright_frame(frame, angle, size=None):
     return cv2.warpAffine(frame, inverse, (width, height), flags=cv2.INTER_CUBIC,
                           borderMode=cv2.BORDER_REPLICATE)
 
+def _hf_luma(image):
+    """Return the high-frequency luminance residual used for camera matching."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    return gray - cv2.GaussianBlur(gray, (0, 0), RESTORE_DETAIL_SIGMA)
+
+
+def _camera_texture_stats(image, sample_mask=None):
+    """Estimate high-frequency detail (RMS) and robust sensor noise (MAD sigma)."""
+    residual = _hf_luma(image)
+    if sample_mask is not None and int(np.count_nonzero(sample_mask)) >= 32:
+        values = residual[sample_mask]
+    else:
+        values = residual.reshape(-1)
+    detail = float(np.sqrt(np.mean(values * values)))
+    median = float(np.median(values))
+    noise = float(1.4826 * np.median(np.abs(values - median)))
+    return detail, noise
+
+
+def _match_camera_texture(restored, target, sample_mask=None):
+    """Match restored sharpness and sensor noise to the target camera patch.
+
+    GFPGAN output is crisp but synthetic; real phone cameras add subtle sensor
+    noise and softer high-frequency detail. The unsharp pass runs first, then
+    the high-frequency band is scaled toward the target patch's detail level,
+    and finally subtle luminance/chroma noise is added when the target is
+    noisier than the restored crop.
+    """
+    target_detail, target_noise = _camera_texture_stats(target, sample_mask)
+    softened = cv2.GaussianBlur(restored, (0, 0), RESTORE_UNSHARP_RADIUS)
+    sharpened = cv2.addWeighted(restored.astype(np.float32), 1.0 + RESTORE_UNSHARP_AMOUNT,
+                                softened.astype(np.float32), -RESTORE_UNSHARP_AMOUNT, 0)
+    sharpened = np.clip(sharpened, 0, 255)
+    restored_detail, _ = _camera_texture_stats(sharpened.astype(np.uint8), sample_mask)
+    if restored_detail > 1e-3 and target_detail > 1e-3:
+        scale = float(np.clip(target_detail / restored_detail,
+                              RESTORE_TEXTURE_SCALE_MIN, RESTORE_TEXTURE_SCALE_MAX))
+    else:
+        scale = 1.0
+    low_frequency = cv2.GaussianBlur(sharpened, (0, 0), RESTORE_DETAIL_SIGMA)
+    matched = np.clip(low_frequency + (sharpened - low_frequency) * scale, 0, 255)
+    _, matched_noise = _camera_texture_stats(matched.astype(np.uint8), sample_mask)
+    noise_sigma = float(np.clip(target_noise - matched_noise, 0.0, RESTORE_NOISE_SIGMA_MAX))
+    if noise_sigma > RESTORE_NOISE_MIN_SIGMA:
+        seed = int(np.sum(target[::16, ::16].astype(np.uint64))) & 0xFFFFFFFF
+        rng = np.random.default_rng(seed)
+        luma_noise = rng.normal(0.0, noise_sigma, matched.shape[:2]).astype(np.float32)
+        chroma_noise = rng.normal(0.0, noise_sigma * 0.35, matched.shape).astype(np.float32)
+        matched = matched + luma_noise[..., None] + chroma_noise
+    return np.clip(matched, 0, 255).astype(np.uint8)
+
+
 def _restore_face(frame, face, session):
     """Restore a five-point aligned swapped crop, then feather it into the frame.
 
@@ -548,15 +605,14 @@ def _restore_face(frame, face, session):
     if output.shape != (3, 512, 512) or not np.isfinite(output).all():
         raise RuntimeError('Invalid GFPGAN output tensor.')
     restored = np.clip((output.transpose(1, 2, 0)[:, :, ::-1] + 1) * 127.5, 0, 255).astype(np.uint8)
-    # Subtle unsharp mask (amount=0.22, radius=1.0) restores fine 512x512 detail
-    # before the inverse warp and downsampling into the native frame; it does
-    # not alter face blending.
-    blurred = cv2.GaussianBlur(restored, (0, 0), RESTORE_UNSHARP_RADIUS)
-    restored = cv2.addWeighted(restored, 1.0 + RESTORE_UNSHARP_AMOUNT,
-                               blurred, -RESTORE_UNSHARP_AMOUNT, 0)
+    # Camera-matched restoration: reuse the aligned target face patch to match
+    # its subtle sharpness and sensor noise, then run the inverse warp and
+    # feather blend into the native frame.
+    target_crop = crop
     yy, xx = np.ogrid[:512, :512]
-    mask = ((((xx - 256) / 165) ** 2 + ((yy - 307) / 199) ** 2) <= 1).astype(np.float32)
-    mask = cv2.GaussianBlur(mask, (0, 0), 12)
+    texture_mask = ((((xx - 256) / 165) ** 2 + ((yy - 307) / 199) ** 2) <= 1)
+    restored = _match_camera_texture(restored, target_crop, sample_mask=texture_mask)
+    mask = cv2.GaussianBlur(texture_mask.astype(np.float32), (0, 0), 12)
     inverse = cv2.invertAffineTransform(matrix)
     patch = cv2.warpAffine(restored, inverse, size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     alpha = cv2.warpAffine(mask, inverse, size, flags=cv2.INTER_LINEAR) * 0.75
@@ -807,7 +863,7 @@ def _foreground_occluder_mask(frame, face, feature_mask=None, reference=None):
     return result
 
 
-LAB_MATCH_STRENGTH = 0.65
+LAB_MATCH_STRENGTH = 0.72
 BLEND_EDGE_BAND_RATIO = 0.12
 LAB_STATS_CURRENT_WEIGHT = 0.8
 

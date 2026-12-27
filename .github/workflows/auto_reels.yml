@@ -63,9 +63,6 @@ jobs:
       IG_USER_ID: ${{ secrets.IG_USER_ID }}
       IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
       IG_GRAPH_API_VERSION: ${{ vars.IG_GRAPH_API_VERSION || 'v27.0' }}
-      APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
-      APIFY_TOKENS: ${{ secrets.APIFY_TOKENS }}
-      APIFY_ACTOR_ID: ${{ vars.APIFY_ACTOR_ID || 'apify~instagram-scraper' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
@@ -131,10 +128,7 @@ jobs:
       IG_USER_ID_10: ${{ secrets.IG_USER_ID_10 }}
       IG_ACCESS_TOKEN_10: ${{ secrets.IG_ACCESS_TOKEN_10 }}
       FACE_IMAGE_URL_10: ${{ secrets.FACE_IMAGE_URL_10 }}
-      APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
-      APIFY_TOKENS: ${{ secrets.APIFY_TOKENS }}
-      APIFY_ACTOR_ID: ${{ vars.APIFY_ACTOR_ID || 'apify~instagram-scraper' }}
-      APIFY_REEL_USERNAMES: '_.ri.ti.ka._,only_nijuuu,__kashafk,nishh.versee,tarusheerai,gaurikakhuranaa,__vaishhnavi_,shagunvermaaa_'
+      REEL_USERNAMES: '_.ri.ti.ka._,only_nijuuu,__kashafk,nishh.versee,tarusheerai,gaurikakhuranaa,__vaishhnavi_,shagunvermaaa_'
       SWAP_API_KEY: ${{ secrets.SWAP_API_KEY }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       HF_FACE_SPACE_ID: ${{ vars.HF_FACE_SPACE_ID || '' }}

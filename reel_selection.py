@@ -1,8 +1,8 @@
-"""Robust, side-effect-contained Apify reel normalization and selection helpers.
+"""Robust, side-effect-contained Reel normalization and selection helpers.
 
 This module intentionally has no Instagram publishing behavior. Callers should
-pass Apify records and the existing posted source IDs, then publish only after
-selection succeeds.
+pass discovered Reel records and the existing posted source IDs, then publish
+only after selection succeeds.
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ def _first(item: dict[str, Any], keys: tuple[str, ...]) -> Any:
 
 
 def _duration(item: dict[str, Any]) -> float | None:
-    # Apify actors use seconds under these names; duration_ms is explicitly ms.
+    # Discovery payloads use seconds under these names; duration_ms is explicitly ms.
     for container in _walk(item):
         for key in ("videoDuration", "video_duration", "duration", "durationSeconds", "duration_seconds", "length"):
             value = container.get(key)
