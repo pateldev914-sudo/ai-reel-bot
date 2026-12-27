@@ -1,5 +1,5 @@
 from __future__ import annotations
-import hashlib, ipaddress, math, os, shutil, socket, subprocess, tempfile, threading, time, zipfile
+import hashlib, ipaddress, json, math, os, re, shutil, socket, subprocess, tempfile, threading, time, zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlparse
@@ -138,10 +138,70 @@ def load_models():
         restorer = ort.InferenceSession(str(RESTORE_FILE), sess_options=options, providers=['CPUExecutionProvider'])
     return face_app, swapper
 
+NO_AUDIBLE_AUDIO_MESSAGE = 'Candidate Reel has no audible audio track'
+AUDIO_MEAN_VOLUME_MIN_DB = -65.0
+
+
+def _ffprobe_executable():
+    executable = shutil.which('ffprobe')
+    if executable:
+        return executable
+    sibling = Path(imageio_ffmpeg.get_ffmpeg_exe()).with_name(
+        'ffprobe.exe' if os.name == 'nt' else 'ffprobe')
+    return str(sibling) if sibling.is_file() else ''
+
+
 def _has_audio_stream(path):
-    result = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-i', str(path)],
-                            capture_output=True, text=True, timeout=60)
-    return 'Audio:' in (result.stderr or '')
+    """Return True only when ffprobe finds an audio stream (codec_type == 'audio')."""
+    ffprobe = _ffprobe_executable()
+    if not ffprobe:
+        raise RuntimeError('ffprobe is required to verify Reel audio.')
+    try:
+        result = subprocess.run(
+            [ffprobe, '-v', 'error', '-select_streams', 'a',
+             '-show_entries', 'stream=codec_type', '-of', 'json', str(path)],
+            capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if result.returncode:
+        return False
+    try:
+        streams = (json.loads(result.stdout or '{}') or {}).get('streams') or []
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return any(isinstance(stream, dict) and stream.get('codec_type') == 'audio'
+               for stream in streams)
+
+
+def _mean_audio_volume_db(path):
+    """Read ffmpeg volumedetect mean_volume (dB), or None if unmeasurable."""
+    try:
+        result = subprocess.run(
+            [imageio_ffmpeg.get_ffmpeg_exe(), '-hide_banner', '-nostats', '-i', str(path),
+             '-map', '0:a:0', '-af', 'volumedetect', '-f', 'null', '-'],
+            capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    match = re.search(r'mean_volume:\s*(-?(?:inf|\d+(?:\.\d+)?))\s*dB',
+                      result.stderr or '', re.IGNORECASE)
+    if not match:
+        return None
+    try:
+        value = float(match.group(1))
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _require_audible_audio(path):
+    """Reject audio-less or silent videos before and after the face-swap."""
+    if not _has_audio_stream(path):
+        raise RuntimeError(NO_AUDIBLE_AUDIO_MESSAGE)
+    mean_volume = _mean_audio_volume_db(path)
+    if mean_volume is None or not math.isfinite(mean_volume) or mean_volume <= AUDIO_MEAN_VOLUME_MIN_DB:
+        raise RuntimeError(NO_AUDIBLE_AUDIO_MESSAGE)
 
 def _face_iou(a, b):
     x1, y1 = max(a[0], b[0]), max(a[1], b[1])
@@ -545,6 +605,47 @@ OCCLUSION_LUMA_THRESHOLD_RATIO = 2.5
 OCCLUSION_CHROMA_THRESHOLD_MIN = 14.0
 OCCLUSION_CHROMA_THRESHOLD_RATIO = 2.5
 CHEEK_REF_CURRENT_WEIGHT = 0.8
+OCCLUSION_FEATHER_MIN_SIGMA = 7.0
+OCCLUSION_FEATHER_WIDTH_RATIO = 0.05
+YAW_PROFILE_FADE_START = 0.55
+YAW_EXTREME_RATIO = 0.65
+YAW_PROFILE_FADE_END = 0.80
+YAW_PROFILE_FEATHER_BOOST = 1.5
+YAW_POSE_MAX_DEGREES = 90.0
+
+
+def _estimate_face_yaw_ratio(face):
+    """Estimate horizontal head yaw in 0..1 from eye-to-nose asymmetry.
+
+    Five-point kps are preferred: a frontal face centers the nose between the
+    eyes (ratio 0) while an extreme side profile moves the nose toward one eye
+    (ratio approaching 1). Falls back to face.pose yaw in degrees.
+    """
+    kps = np.asarray(getattr(face, 'kps', []), dtype=np.float32)
+    if kps.shape == (5, 2) and np.isfinite(kps).all():
+        left_eye, right_eye, nose = kps[0], kps[1], kps[2]
+        eye_span = float(np.linalg.norm(right_eye - left_eye))
+        if eye_span > 1e-3:
+            eye_mid_x = 0.5 * (float(left_eye[0]) + float(right_eye[0]))
+            offset = abs(float(nose[0]) - eye_mid_x)
+            return float(np.clip((2.0 * offset) / eye_span, 0.0, 1.0))
+    pose = np.asarray(getattr(face, 'pose', []), dtype=np.float32)
+    if pose.shape == (3,) and np.isfinite(pose).all():
+        return float(np.clip(abs(float(pose[1])) / YAW_POSE_MAX_DEGREES, 0.0, 1.0))
+    return 0.0
+
+
+def _yaw_blend_multiplier(yaw_ratio):
+    """Smooth 1 -> 0 swap alpha attenuation across yaw ratio 0.55..0.80."""
+    ratio = float(np.clip(yaw_ratio, 0.0, 1.0))
+    if ratio <= YAW_PROFILE_FADE_START:
+        return 1.0
+    if ratio >= YAW_PROFILE_FADE_END:
+        return 0.0
+    t = ((ratio - YAW_PROFILE_FADE_START) /
+         (YAW_PROFILE_FADE_END - YAW_PROFILE_FADE_START))
+    smoothstep = t * t * (3.0 - 2.0 * t)
+    return float(1.0 - smoothstep)
 
 
 def _feature_lock_mask(face, shape):
@@ -645,7 +746,7 @@ def _foreground_occluder_mask(frame, face, feature_mask=None, reference=None):
     else:
         face_width = max(float(contour_w), 1.0)
         face_box_area = max(float(contour_w * contour_h), 1.0)
-    sigma = max(6.0, face_width * 0.04)
+    sigma = max(OCCLUSION_FEATHER_MIN_SIGMA, face_width * OCCLUSION_FEATHER_WIDTH_RATIO)
     pad = int(math.ceil(2.5 * sigma)) + 2
     left = max(0, contour_x - pad)
     top = max(0, contour_y - pad)
@@ -672,7 +773,9 @@ def _foreground_occluder_mask(frame, face, feature_mask=None, reference=None):
     if int(np.count_nonzero(diverged)) < 12:
         return np.zeros((height, width), dtype=np.float32)
     candidate = (diverged.astype(np.uint8) * 255)
-    candidate = cv2.morphologyEx(candidate, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    close_size = max(5, int(round(face_width * 0.06)) | 1)
+    candidate = cv2.morphologyEx(candidate, cv2.MORPH_CLOSE,
+                                 np.ones((close_size, close_size), np.uint8))
     candidate = (candidate > 0) & region_roi
     count, labels, stats, _ = cv2.connectedComponentsWithStats(candidate.astype(np.uint8), connectivity=8)
     min_area = OCCLUSION_MIN_FACE_AREA_RATIO * face_box_area
@@ -683,11 +786,22 @@ def _foreground_occluder_mask(frame, face, feature_mask=None, reference=None):
     if not kept.any():
         return np.zeros((height, width), dtype=np.float32)
     binary = kept.astype(np.float32) / 255.0
-    feathered = cv2.GaussianBlur(binary, (0, 0), sigmaX=sigma, sigmaY=sigma)
-    # The Gaussian gives 0.5 at the mask boundary; gain 2 keeps the detected
-    # occluder interior fully opaque so hands stay crisp in front while the
-    # edge feathers smoothly outward into the swapped face.
-    feathered = np.clip(feathered * 2.0, 0.0, 1.0).astype(np.float32)
+    blurred = cv2.GaussianBlur(binary, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    # Edge-aware feathering: the wide Gaussian softens the occluder boundary,
+    # while the tracked-cheek colour evidence keeps surrounding target skin at
+    # alpha 0 so the swapped face stays locked underneath with no unswapped halo.
+    luma_ratio = luma_delta / max(float(luma_threshold), 1e-3)
+    chroma_ratio = chroma_delta / max(float(chroma_threshold), 1e-3)
+    divergence_ratio = np.maximum(luma_ratio, chroma_ratio)
+    evidence = np.clip((divergence_ratio - 0.85) / 0.50, 0.0, 1.0).astype(np.float32)
+    occluder_evidence = binary * evidence
+    gate_sigma = max(1.5, min(3.0, sigma * 0.38))
+    edge_gate = cv2.GaussianBlur(occluder_evidence, (0, 0), sigmaX=gate_sigma, sigmaY=gate_sigma)
+    feathered = np.clip(blurred * 2.0 * edge_gate, 0.0, 1.0).astype(np.float32)
+    # Keep the morphologically closed hand interior fully opaque even for thin
+    # fingers whose width is comparable to the feather sigma.
+    interior = cv2.distanceTransform((kept > 0).astype(np.uint8), cv2.DIST_L2, 5) >= 2.5
+    feathered = np.where(interior, 1.0, feathered).astype(np.float32)
     result = np.zeros((height, width), dtype=np.float32)
     result[top:bottom, left:right] = feathered
     return result
@@ -732,7 +846,12 @@ def _protect_face_blend(original, swapped, face, previous_stats=None, return_sta
     x, y, w, h = cv2.boundingRect(mask)
     if w < 4 or h < 4:
         return (original, previous_stats) if return_stats else original
+    yaw_ratio = _estimate_face_yaw_ratio(face)
+    yaw_multiplier = _yaw_blend_multiplier(yaw_ratio)
     sigma = max(7.0, float(w) * 0.07)
+    # Extra-wide feathering as the head turns toward an extreme side profile,
+    # avoiding a half-cut floating jawline or mismatched ear/cheek seam.
+    sigma *= 1.0 + YAW_PROFILE_FEATHER_BOOST * (1.0 - yaw_multiplier)
     pad = int(np.ceil(3.0 * sigma))
     height, width = original.shape[:2]
     left, top = max(0, x - pad), max(0, y - pad)
@@ -766,11 +885,16 @@ def _protect_face_blend(original, swapped, face, previous_stats=None, return_sta
                                            reference=reference)
     foreground = np.where(feature_lock, 0.0, foreground[top:bottom, left:right])
     alpha = np.where(feature_lock, 1.0, alpha * (1.0 - foreground))
-    alpha = np.clip(alpha, 0.0, 1.0)[:, :, None]
+    # Smoothly attenuate the entire swapped face (including locked features)
+    # on extreme side-profile turns so no mismatched cheek/jaw seam shows.
+    alpha = np.clip(alpha * yaw_multiplier, 0.0, 1.0)[:, :, None]
     blended = np.clip(target.astype(np.float32) * (1.0 - alpha) + matched.astype(np.float32) * alpha,
                       0, 255).astype(np.uint8)
     result = original.copy()
     result[top:bottom, left:right] = blended
+    if isinstance(stats, dict):
+        stats['yaw_ratio'] = yaw_ratio
+        stats['yaw_blend'] = yaw_multiplier
     return (result, stats) if return_stats else result
 
 def _leading_black_trim_frames(cap, fps, max_seconds=0.2, threshold=8.0):
@@ -863,6 +987,7 @@ def _swap_frame(frame, timestamp, width, previous_tracks, analysis, model,
 
 def swap_video(source, image_file, silent, final, audio_source=None):
     audio_source = audio_source or source
+    _require_audible_audio(audio_source)
     final.unlink(missing_ok=True)
     image = cv2.imread(str(image_file))
     if image is None: raise ValueError('Character image could not be decoded.')
@@ -911,7 +1036,6 @@ def swap_video(source, image_file, silent, final, audio_source=None):
         silent.unlink(missing_ok=True); final.unlink(missing_ok=True)
         raise
     duration = total_frames/fps
-    source_has_audio = _has_audio_stream(audio_source)
     cmd = [imageio_ffmpeg.get_ffmpeg_exe(), '-y', '-hide_banner', '-loglevel', 'error',
            '-i', str(silent), '-ss', f'{audio_offset:.6f}', '-i', str(audio_source),
            '-map', '0:v:0', '-map', '1:a?', '-c:v', 'libx264', '-preset', 'medium', '-crf', '18', '-pix_fmt', 'yuv420p',
@@ -921,11 +1045,12 @@ def swap_video(source, image_file, silent, final, audio_source=None):
     if result.returncode or not final.exists() or not final.stat().st_size:
         final.unlink(missing_ok=True)
         raise RuntimeError('Audio/video mux failed: '+result.stderr[-2000:])
-    final_has_audio = _has_audio_stream(final)
-    if source_has_audio and not final_has_audio:
+    try:
+        _require_audible_audio(final)
+    except RuntimeError:
         final.unlink(missing_ok=True)
-        raise RuntimeError('Original audio track could not be preserved in the swapped MP4.')
-    return duration, total_frames, swapped_frames, source_has_audio and final_has_audio
+        raise
+    return duration, total_frames, swapped_frames, True
 
 app = FastAPI(title='Local Reel Face Swap', version='1.0')
 app.mount('/static', StaticFiles(directory=str(STATIC)), name='static')

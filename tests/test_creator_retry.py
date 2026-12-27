@@ -3,6 +3,7 @@ import hashlib
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -382,6 +383,7 @@ class RetryAndCaptionTests(unittest.TestCase):
             final_path.write_bytes(b"final")
             with patch.dict(os.environ, {"HF_TOKEN": "hf_one,\nhf_two"}), \
                  patch.object(main, "_download_hf_input", return_value=candidate), \
+                 patch.object(main, "_require_audible_audio"), \
                  patch.object(main, "_local_worker_api_base", return_value="http://127.0.0.1:8000"), \
                  patch.object(main.hf_pipeline, "run_space_pipeline", side_effect=[
                      quota, (final_path, False)
@@ -394,6 +396,163 @@ class RetryAndCaptionTests(unittest.TestCase):
         observed.extend(call.kwargs["token"] for call in run_space.call_args_list)
         self.assertEqual(observed, ["hf_two", "hf_one"])
         self.assertEqual(next_indices, [0, 1])
+
+    def test_permalink_format_requires_video_and_audio_and_skips_dash_video_only(self):
+        import sys
+        import types
+        captured = {}
+        info_box = {}
+
+        class FakeYDL:
+            def __init__(self, options):
+                self.options = options
+                captured["options"] = options
+            def __enter__(self): return self
+            def __exit__(self, *exc): return False
+            def extract_info(self, url, download=False): return info_box["info"]
+
+        fake_module = types.SimpleNamespace(YoutubeDL=FakeYDL)
+        with patch.dict(sys.modules, {"yt_dlp": fake_module}):
+            info_box["info"] = {"formats": [
+                {"url": "https://cdn.example.test/dash-video.mp4", "vcodec": "avc1",
+                 "acodec": "none", "ext": "mp4"},
+                {"url": "https://cdn.example.test/audio-only.m4a", "vcodec": "none",
+                 "acodec": "mp4a", "ext": "m4a"},
+                {"url": "https://cdn.example.test/progressive.mp4", "vcodec": "avc1",
+                 "acodec": "mp4a", "ext": "mp4"},
+            ]}
+            resolved = main._resolve_permalink_video("https://www.instagram.com/reel/DhLVjNwCmZQ/")
+            self.assertEqual(resolved, "https://cdn.example.test/progressive.mp4")
+            self.assertEqual(
+                captured["options"]["format"],
+                "best[ext=mp4][vcodec!=none][acodec!=none]/best[vcodec!=none][acodec!=none]",
+            )
+            # A video-only DASH stream (acodec == "none") must never be selected.
+            info_box["info"] = {
+                "url": "https://cdn.example.test/dash-video.mp4",
+                "vcodec": "avc1", "acodec": "none", "ext": "mp4",
+                "formats": [{"url": "https://cdn.example.test/dash-video.mp4",
+                             "vcodec": "avc1", "acodec": "none", "ext": "mp4"}],
+            }
+            with self.assertRaisesRegex(main.PipelineError, "no direct HTTPS video\\+audio URL"):
+                main._resolve_permalink_video("https://www.instagram.com/reel/DhLVjNwCmZQ/")
+
+    def test_audible_audio_requirement_rejects_missing_stream_and_silent_audio(self):
+        with tempfile.TemporaryDirectory() as temp:
+            candidate = Path(temp) / "candidate.mp4"
+            candidate.write_bytes(b"placeholder")
+            with patch.object(main, "_require_audio_tools", return_value=("ffprobe", "ffmpeg")), \
+                 patch.object(main, "_has_audio_stream", return_value=False) as has_audio, \
+                 patch.object(main, "_mean_audio_volume_db") as volume:
+                with self.assertRaisesRegex(main.PipelineError, "no audible audio track"):
+                    main._require_audible_audio(candidate)
+                has_audio.assert_called_once()
+                volume.assert_not_called()
+            for level in (-70.0, -65.0, float("nan"), None):
+                with self.subTest(mean_volume=level), \
+                     patch.object(main, "_require_audio_tools", return_value=("ffprobe", "ffmpeg")), \
+                     patch.object(main, "_has_audio_stream", return_value=True), \
+                     patch.object(main, "_mean_audio_volume_db", return_value=level):
+                    with self.assertRaisesRegex(main.PipelineError, "no audible audio track"):
+                        main._require_audible_audio(candidate)
+            with patch.object(main, "_require_audio_tools", return_value=("ffprobe", "ffmpeg")), \
+                 patch.object(main, "_has_audio_stream", return_value=True), \
+                 patch.object(main, "_mean_audio_volume_db", return_value=-16.0):
+                main._require_audible_audio(candidate)
+
+    def test_audio_probes_parse_stream_type_and_mean_volume(self):
+        class Completed:
+            def __init__(self, returncode, stdout="", stderr=""):
+                self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
+
+        with patch.object(main.subprocess, "run", return_value=Completed(
+            0, stdout=json.dumps({"streams": [{"codec_type": "video"}]})
+        )) as run:
+            self.assertFalse(main._has_audio_stream(Path("candidate.mp4"), ffprobe="ffprobe"))
+            self.assertIn("-select_streams", run.call_args.args[0])
+        with patch.object(main.subprocess, "run", return_value=Completed(
+            0, stdout=json.dumps({"streams": [{"codec_type": "video"}, {"codec_type": "audio"}]})
+        )):
+            self.assertTrue(main._has_audio_stream(Path("candidate.mp4"), ffprobe="ffprobe"))
+        with patch.object(main.subprocess, "run", return_value=Completed(
+            0, stderr="[Parsed_volumedetect_0] mean_volume: -70.5 dB\nmax_volume: -3.0 dB"
+        )):
+            self.assertAlmostEqual(
+                main._mean_audio_volume_db(Path("candidate.mp4"), ffmpeg="ffmpeg"), -70.5)
+        with patch.object(main.subprocess, "run", return_value=Completed(
+            0, stderr="[Parsed_volumedetect_0] mean_volume: -inf dB"
+        )):
+            self.assertIsNone(main._mean_audio_volume_db(Path("candidate.mp4"), ffmpeg="ffmpeg"))
+
+    def test_swap_face_validates_source_and_final_output_audio(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source.mp4"
+            source.write_bytes(b"source")
+            identity = root / "identity.png"
+            identity.write_bytes(b"identity")
+            c = replace(config(), swap_provider="local",
+                        swap_api_url="http://127.0.0.1:8000/swap", swap_api_key="swap-key")
+            with patch.object(main, "BASE_DIR", root), \
+                 patch.object(main, "_download_hf_input", return_value=source), \
+                 patch.object(main, "_require_audible_audio",
+                              side_effect=main.PipelineError(main.NO_AUDIBLE_AUDIO_MESSAGE)) as check, \
+                 patch.object(main.hf_pipeline, "run_space_pipeline") as run:
+                with self.assertRaisesRegex(main.PipelineError, "no audible audio track"):
+                    main.swap_face("https://media.example.test/source.mp4",
+                                   "https://face.example.test/id.png", c,
+                                   identity_image_path=identity)
+                check.assert_called_once_with(source, "Source Reel")
+                run.assert_not_called()
+
+            static_output = root / "static" / "output.mp4"
+            with patch.object(main, "BASE_DIR", root), \
+                 patch.object(main, "_download_hf_input", return_value=source), \
+                 patch.object(main, "_require_audible_audio", side_effect=[
+                     None, main.PipelineError(main.NO_AUDIBLE_AUDIO_MESSAGE)
+                 ]) as check, \
+                 patch.object(main.hf_pipeline, "run_space_pipeline",
+                              return_value=(static_output, False)) as run:
+                with self.assertRaisesRegex(main.PipelineError, "no audible audio track"):
+                    main.swap_face("https://media.example.test/source.mp4",
+                                   "https://face.example.test/id.png", c,
+                                   identity_image_path=identity)
+                self.assertEqual(check.call_count, 2)
+                self.assertEqual(check.call_args_list[0].args, (source, "Source Reel"))
+                self.assertEqual(check.call_args_list[1].args, (static_output, "Swapped Reel"))
+                run.assert_called_once()
+
+    def test_audio_less_candidate_is_skipped_and_next_candidate_publishes(self):
+        silent = reel("silent-reel", 100, "A reel #style")
+        audible = reel("audible-reel", 90, "Another reel #style")
+        with tempfile.TemporaryDirectory() as temp:
+            history_path = Path(temp) / "history.json"
+            identity_path = Path(temp) / "identity.png"
+            with (
+                patch.object(main, "_validate_instagram_token_at_start"),
+                patch.object(main, "fetch_trending_reels", return_value=[silent, audible]),
+                patch.object(main.reel_selection, "validate_public_mp4", return_value=True),
+                patch.object(main, "_prepare_identity_image", return_value=identity_path),
+                patch.object(main, "swap_face", side_effect=[
+                    main.PipelineError(main.NO_AUDIBLE_AUDIO_MESSAGE),
+                    "https://swap.example.test/output.mp4",
+                ]) as swap,
+                patch.object(main, "_upload_video_to_github_release",
+                             return_value=("https://cdn.example.test/final.mp4", 1234)),
+                patch.object(main, "create_ig_reel_container", return_value="container-id"),
+                patch.object(main, "wait_for_ig_container"),
+                patch.object(main, "publish_ig_reel", return_value="published-id"),
+                patch.object(main, "_delete_release_asset"),
+                patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            ):
+                result = main.run_pipeline(config(), history_path)
+            self.assertEqual(result, "published-id")
+            self.assertEqual(swap.call_count, 2)
+            history = json.loads(history_path.read_text(encoding="utf-8"))
+            self.assertEqual(history["skipped"][0]["source_id"], "silent-reel")
+            self.assertEqual(history["skipped"][0]["status"], main.FACE_SWAP_FAILURE_STATUS)
+            self.assertEqual(history["skipped"][0]["reason"], "no_audible_audio")
+            self.assertEqual(history["posted"][0]["source_id"], "audible-reel")
 
     def test_transient_503_does_not_blacklist_reel(self):
         candidate = reel("temporary-503", 100, "A reel #style")

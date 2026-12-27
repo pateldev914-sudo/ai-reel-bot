@@ -41,6 +41,8 @@ DISCOVERY_ATTEMPTS = 3
 APIFY_TRANSIENT_RETRY_DELAYS = (3.0, 8.0)
 YTDLP_FAILURE_LIMIT = 6
 FFPROBE_TIMEOUT_SECONDS = 30
+AUDIO_MEAN_VOLUME_MIN_DB = -65.0
+NO_AUDIBLE_AUDIO_MESSAGE = "Candidate Reel has no audible audio track"
 SWAP_TIMEOUT_SECONDS = 1800
 # CPU InsightFace + GFPGAN can take over an hour on a 30s 1080p Reel; the
 # local worker timeout must exceed a full slow-runner CPU render (and match
@@ -1133,6 +1135,76 @@ class _YtDlpQuietLogger:
         pass
 
 
+def _require_audio_tools() -> tuple[str, str]:
+    ffprobe = shutil.which("ffprobe")
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffprobe or not ffmpeg:
+        raise PipelineError("ffmpeg and ffprobe are required to verify Reel audio. Install FFmpeg.")
+    return ffprobe, ffmpeg
+
+
+def _has_audio_stream(path: Path, ffprobe: str | None = None) -> bool:
+    """Return True only when ffprobe reports an audio stream (codec_type == 'audio')."""
+    executable = ffprobe or shutil.which("ffprobe")
+    if not executable:
+        raise PipelineError("ffprobe is required to verify Reel audio. Install FFmpeg.")
+    try:
+        result = subprocess.run(
+            [executable, "-v", "error", "-select_streams", "a",
+             "-show_entries", "stream=codec_type", "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if result.returncode != 0:
+        return False
+    try:
+        streams = (json.loads(result.stdout or "{}") or {}).get("streams") or []
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return any(isinstance(stream, dict) and stream.get("codec_type") == "audio"
+               for stream in streams)
+
+
+def _mean_audio_volume_db(path: Path, ffmpeg: str | None = None) -> float | None:
+    """Read ffmpeg volumedetect mean_volume (dB), or None when it cannot be measured."""
+    executable = ffmpeg or shutil.which("ffmpeg")
+    if not executable:
+        raise PipelineError("ffmpeg is required to verify Reel audio. Install FFmpeg.")
+    try:
+        result = subprocess.run(
+            [executable, "-hide_banner", "-nostats", "-i", str(path),
+             "-map", "0:a:0", "-af", "volumedetect", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=120, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    match = re.search(r"mean_volume:\s*(-?(?:inf|\d+(?:\.\d+)?))\s*dB",
+                      result.stderr or "", re.IGNORECASE)
+    if not match:
+        return None
+    try:
+        value = float(match.group(1))
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _require_audible_audio(path: Path, label: str = "Candidate Reel") -> None:
+    """Reject audio-less or silent videos before and after face-swap."""
+    ffprobe, ffmpeg = _require_audio_tools()
+    if not _has_audio_stream(path, ffprobe=ffprobe):
+        log.warning("%s has no audio stream; rejecting candidate.", label)
+        raise PipelineError(NO_AUDIBLE_AUDIO_MESSAGE)
+    mean_volume = _mean_audio_volume_db(path, ffmpeg=ffmpeg)
+    if mean_volume is None or not math.isfinite(mean_volume) or mean_volume <= AUDIO_MEAN_VOLUME_MIN_DB:
+        log.warning("%s audio is not audible (mean_volume=%s dB, minimum %.1f dB); rejecting candidate.",
+                    label, mean_volume, AUDIO_MEAN_VOLUME_MIN_DB)
+        raise PipelineError(NO_AUDIBLE_AUDIO_MESSAGE)
+
+
 def _resolve_permalink_video(permalink: str) -> str:
     """Resolve a public Instagram Reel permalink to a direct HTTPS MP4 URL with yt-dlp."""
     if not _instagram_shortcode_from_permalink(permalink):
@@ -1143,7 +1215,9 @@ def _resolve_permalink_video(permalink: str) -> str:
         raise PipelineError("yt-dlp is required to resolve Reels from permalinks.") from None
     options = {
         "quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
-        "format": "best[ext=mp4][vcodec!=none]/best[vcodec!=none]/best",
+        # Prefer a single progressive MP4 that already contains both video and
+        # audio; never select a video-only DASH stream (acodec == "none").
+        "format": "best[ext=mp4][vcodec!=none][acodec!=none]/best[vcodec!=none][acodec!=none]",
         "socket_timeout": 60, "retries": 5, "extractor_retries": 3,
         "fragment_retries": 5, "http_headers": DOWNLOAD_HEADERS,
         "logger": _YtDlpQuietLogger(),
@@ -1157,17 +1231,26 @@ def _resolve_permalink_video(permalink: str) -> str:
         info = next((entry for entry in info["entries"] if isinstance(entry, dict)), None)
     if not isinstance(info, dict):
         raise PipelineError("yt-dlp did not return video metadata for permalink.")
-    formats = info.get("requested_formats") if isinstance(info.get("requested_formats"), list) else []
-    formats += info.get("formats") if isinstance(info.get("formats"), list) else []
-    candidates = [str(fmt.get("url") or "") for fmt in formats if isinstance(fmt, dict)
-                  and str(fmt.get("vcodec") or "none").lower() != "none"]
-    candidates.append(str(info.get("url") or ""))
+    formats = []
+    if isinstance(info.get("requested_formats"), list):
+        formats.extend(info["requested_formats"])
+    if isinstance(info.get("formats"), list):
+        formats.extend(info["formats"])
+
+    def has_video_and_audio(fmt: dict[str, Any]) -> bool:
+        return (str(fmt.get("vcodec") or "none").lower() not in {"", "none"}
+                and str(fmt.get("acodec") or "none").lower() not in {"", "none"})
+
+    candidates = [str(fmt.get("url") or "") for fmt in formats
+                  if isinstance(fmt, dict) and has_video_and_audio(fmt)]
+    if has_video_and_audio(info):
+        candidates.append(str(info.get("url") or ""))
     for candidate in candidates:
         parsed = urlparse(candidate.strip())
         if (parsed.scheme == "https" and parsed.hostname and not parsed.username and not parsed.password
                 and not str(parsed.path).lower().endswith((".m3u8", ".mpd"))):
             return candidate.strip()
-    raise PipelineError("yt-dlp returned no direct HTTPS video URL for permalink.")
+    raise PipelineError("yt-dlp returned no direct HTTPS video+audio URL for permalink.")
 
 
 def _resolve_permalink_or_empty(permalink: str) -> str:
@@ -1837,7 +1920,12 @@ def _record_swap_skip(history: dict[str, Any], reel: dict[str, Any], error: Exce
     if rid in _history_source_ids(history):
         return
     message = str(error).lower()
-    reason = "insufficient_face_detection" if "insufficient human face detection" in message else "no_human_face_detected"
+    if "audible audio" in message:
+        reason = "no_audible_audio"
+    elif "insufficient human face detection" in message:
+        reason = "insufficient_face_detection"
+    else:
+        reason = "no_human_face_detected"
     raw = reel.get("raw") if isinstance(reel.get("raw"), dict) else {}
     history.setdefault("skipped", []).append({
         "source_id": rid, "source_reel_url": raw.get("url") or raw.get("permalink") or "",
@@ -1850,6 +1938,8 @@ def _is_permanent_content_rejection(error: Exception) -> bool:
     """Only content-quality failures are permanent; service failures stay retryable."""
     message = str(error).casefold()
     if INSUFFICIENT_FACE_MESSAGE.casefold() in message:
+        return True
+    if "no audible audio track" in message:
         return True
     return "no human face" in message and any(word in message for word in ("reel", "video", "frames"))
 
@@ -2042,6 +2132,7 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
     with tempfile.TemporaryDirectory(prefix="hf-reel-stages-", dir=BASE_DIR / "work") as work:
         work_dir = Path(work)
         source_video = _download_hf_input(video_url, work_dir / "source.mp4", 400 * 1024**2, "Source Reel")
+        _require_audible_audio(source_video, "Source Reel")
         identity_image = identity_image_path or _prepare_identity_image(face_image_url, work_dir)
 
         def local_cpu_fallback(motion_path: Path, face_path: Path) -> Path:
@@ -2129,6 +2220,7 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
                 raise last_quota_error
         if final_path.resolve() != static_output.resolve():
             hf_pipeline.copy_final_video(final_path, static_output)
+        _require_audible_audio(static_output, "Swapped Reel")
         log.info("Three-stage Hugging Face pipeline finished; local CPU fallback=%s.", used_local_fallback)
     # The runner uploads static/output.mp4 to a GitHub Release before Instagram reads it.
     return ""

@@ -312,11 +312,16 @@ class BusinessDiscoveryPermalinkTests(unittest.TestCase):
 
     def test_permalink_resolver_accepts_video_format_without_top_level_mp4_ext(self):
         info = {"ext": "unknown", "formats": [
-            {"url": "https://cdn.example.test/video?sig=1", "vcodec": "h264", "ext": "mp4"},
-            {"url": "https://cdn.example.test/audio", "vcodec": "none", "ext": "m4a"},
+            {"url": "https://cdn.example.test/video?sig=1", "vcodec": "h264",
+             "acodec": "aac", "ext": "mp4"},
+            {"url": "https://cdn.example.test/audio", "vcodec": "none", "acodec": "aac", "ext": "m4a"},
         ]}
+        captured = {}
+
         class FakeYDL:
-            def __init__(self, options): self.options = options
+            def __init__(self, options):
+                self.options = options
+                captured["options"] = options
             def __enter__(self): return self
             def __exit__(self, *exc): return False
             def extract_info(self, url, download=False): return info
@@ -325,9 +330,12 @@ class BusinessDiscoveryPermalinkTests(unittest.TestCase):
                 main._resolve_permalink_video("https://www.instagram.com/reel/DhLVjNwCmZQ/"),
                 "https://cdn.example.test/video?sig=1",
             )
+            self.assertIn("best[ext=mp4][vcodec!=none][acodec!=none]",
+                          captured["options"]["format"])
 
     def test_resolver_extracts_direct_mp4_from_ytdlp_and_rejects_bad_permalinks(self):
-        info = {"ext": "mp4", "url": "https://instagram.famd8-1.fna.fbcdn.net/v/video.mp4?sig=1",
+        info = {"ext": "mp4", "vcodec": "h264", "acodec": "aac",
+                "url": "https://instagram.famd8-1.fna.fbcdn.net/v/video.mp4?sig=1",
                 "requested_formats": []}
 
         class FakeYDL:

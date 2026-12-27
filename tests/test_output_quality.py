@@ -219,13 +219,17 @@ class OutputQualityTests(unittest.TestCase):
                  "_rotate_frame_upright", "_restore_upright_frame", "_restore_face",
                  "_face_contour_mask", "_feature_lock_mask", "_robust_lab_reference",
                  "_tracked_cheek_reference", "_foreground_occluder_mask",
-                 "_match_face_lab", "_protect_face_blend"}
+                 "_match_face_lab", "_protect_face_blend", "_estimate_face_yaw_ratio",
+                 "_yaw_blend_multiplier"}
         constants = {"FFHQ_512", "LAB_MATCH_STRENGTH", "LAB_STATS_CURRENT_WEIGHT", "BLEND_EDGE_BAND_RATIO",
                      "FRAME_UPRIGHT_ROLL_DEG", "GFPGAN_FACE_WEIGHT", "RESTORE_UNSHARP_AMOUNT",
                      "RESTORE_UNSHARP_RADIUS", "FEATURE_LOCK_LANDMARK_RANGES",
                      "OCCLUSION_MIN_FACE_AREA_RATIO", "OCCLUSION_LUMA_THRESHOLD_MIN",
                      "OCCLUSION_LUMA_THRESHOLD_RATIO", "OCCLUSION_CHROMA_THRESHOLD_MIN",
-                     "OCCLUSION_CHROMA_THRESHOLD_RATIO", "CHEEK_REF_CURRENT_WEIGHT"}
+                     "OCCLUSION_CHROMA_THRESHOLD_RATIO", "CHEEK_REF_CURRENT_WEIGHT",
+                     "OCCLUSION_FEATHER_MIN_SIGMA", "OCCLUSION_FEATHER_WIDTH_RATIO",
+                     "YAW_PROFILE_FADE_START", "YAW_EXTREME_RATIO", "YAW_PROFILE_FADE_END",
+                     "YAW_PROFILE_FEATHER_BOOST", "YAW_POSE_MAX_DEGREES"}
         nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
         assigns = [n for n in tree.body if isinstance(n, ast.Assign) and any(
             isinstance(t, ast.Name) and t.id in constants for t in n.targets)]
@@ -726,7 +730,9 @@ class OutputQualityTests(unittest.TestCase):
         helpers = self.blend_helpers()
         source = (ROOT / "server.py").read_text(encoding="utf-8")
         self.assertIn("OCCLUSION_MIN_FACE_AREA_RATIO = 0.045", source)
-        self.assertIn("sigma = max(6.0, face_width * 0.04)", source)
+        self.assertIn("OCCLUSION_FEATHER_MIN_SIGMA = 7.0", source)
+        self.assertIn("OCCLUSION_FEATHER_WIDTH_RATIO = 0.05", source)
+        self.assertIn("sigma = max(OCCLUSION_FEATHER_MIN_SIGMA, face_width * OCCLUSION_FEATHER_WIDTH_RATIO)", source)
         self.assertIn("cv2.GaussianBlur(binary, (0, 0), sigmaX=sigma, sigmaY=sigma)", source)
         face = self.semantic_face()
         original = np.full((160, 160, 3), (100, 140, 180), dtype=np.uint8)
@@ -749,7 +755,11 @@ class OutputQualityTests(unittest.TestCase):
         # Edge feathering is gradual across the hand boundary.
         profile = foreground[98, 25:82]
         self.assertGreater(int(((profile > 0.05) & (profile < 0.95)).sum()), 8)
-        self.assertLess(float(np.abs(np.diff(profile)).max()), 0.2)
+        self.assertLess(float(np.abs(np.diff(profile)).max()), 0.25)
+        # Edge-aware gating keeps the surrounding target cheek outside the hand
+        # at zero so it never leaks as an unswapped patch around the occluder.
+        self.assertLess(float(foreground[98, 68]), 0.01)
+        self.assertLess(float(foreground[98, 75]), 0.005)
         result = helpers["_protect_face_blend"](original, swapped, face)
         for row, col in ((98, 52), (105, 52), (88, 48)):
             self.assertTrue(np.array_equal(result[row, col], original[row, col]))
@@ -766,6 +776,90 @@ class OutputQualityTests(unittest.TestCase):
         cv2.rectangle(original, (100, 96), (112, 110), (30, 30, 160), -1)  # < 4.5% of face box
         foreground = helpers["_foreground_occluder_mask"](original, face)
         self.assertEqual(float(foreground.max()), 0.0)
+
+    def test_morphological_close_fills_small_holes_inside_a_hand(self):
+        helpers = self.blend_helpers()
+        face = self.semantic_face()
+        original = np.full((160, 160, 3), (100, 140, 180), dtype=np.uint8)
+        cv2.rectangle(original, (42, 78), (62, 116), (30, 30, 160), -1)
+        original[92:95, 49:52] = (100, 140, 180)  # tiny skin-colored hole/highlight in hand
+        foreground = helpers["_foreground_occluder_mask"](original, face)
+        self.assertGreaterEqual(float(foreground[93, 50]), 0.99)
+        self.assertGreaterEqual(float(foreground[98, 52]), 0.99)
+        # Cheek well away from the hand silhouette remains switched to the face.
+        self.assertLess(float(foreground[98, 70]), 0.01)
+
+    def test_edge_gated_hand_mask_never_leaks_target_cheek_into_swapped_face(self):
+        helpers = self.blend_helpers()
+        face = self.semantic_face()
+        original = np.full((160, 160, 3), (100, 140, 180), dtype=np.uint8)
+        cv2.rectangle(original, (42, 78), (62, 116), (30, 30, 160), -1)
+        swapped = np.full_like(original, (150, 120, 200))
+        result = helpers["_protect_face_blend"](original, swapped, face)
+        # The hand itself stays pinned to the original frame.
+        for row, col in ((98, 52), (105, 52), (88, 48)):
+            self.assertTrue(np.array_equal(result[row, col], original[row, col]))
+        # Immediately outside the hand the face swap resumes smoothly; the
+        # original cheek color cannot leak as an unswapped halo.
+        swapped_cheek = result[98, 80].astype(np.int16)
+        self.assertGreater(int(np.abs(swapped_cheek - original[98, 68].astype(np.int16)).max()), 5)
+        self.assertLessEqual(
+            int(np.abs(result[98, 68].astype(np.int16) - swapped_cheek).max()), 4)
+        self.assertLessEqual(
+            int(np.abs(result[98, 72].astype(np.int16) - swapped_cheek).max()), 1)
+
+    def test_side_profile_yaw_attenuates_swap_smoothly_and_locks_full_profile(self):
+        helpers = self.blend_helpers()
+        source = (ROOT / "server.py").read_text(encoding="utf-8")
+        self.assertIn("YAW_PROFILE_FADE_START = 0.55", source)
+        self.assertIn("YAW_EXTREME_RATIO = 0.65", source)
+        self.assertIn("YAW_PROFILE_FADE_END = 0.80", source)
+        self.assertIn("YAW_PROFILE_FEATHER_BOOST = 1.5", source)
+        self.assertIn("sigma *= 1.0 + YAW_PROFILE_FEATHER_BOOST * (1.0 - yaw_multiplier)", source)
+
+        frontal = self.semantic_face()
+        self.assertAlmostEqual(float(helpers["_estimate_face_yaw_ratio"](frontal)), 0.0, places=5)
+        half = self.semantic_face()
+        half.kps[2, 0] += 10.0  # eye span is 40 px -> offset ratio 0.5
+        self.assertAlmostEqual(float(helpers["_estimate_face_yaw_ratio"](half)), 0.5, places=5)
+        extreme = self.semantic_face()
+        extreme.kps[2, 0] += 16.0  # offset ratio 0.8
+        self.assertAlmostEqual(float(helpers["_estimate_face_yaw_ratio"](extreme)), 0.8, places=5)
+        pose_only = SimpleNamespace(kps=np.zeros((0, 2)), pose=np.array([0.0, 72.0, 0.0], dtype=np.float32))
+        self.assertAlmostEqual(float(helpers["_estimate_face_yaw_ratio"](pose_only)), 0.8, places=5)
+
+        multiplier = helpers["_yaw_blend_multiplier"]
+        self.assertEqual(float(multiplier(0.55)), 1.0)
+        self.assertEqual(float(multiplier(0.80)), 0.0)
+        self.assertAlmostEqual(float(multiplier(0.65)), 0.648, places=3)
+        samples = [float(multiplier(ratio)) for ratio in np.linspace(0.55, 0.80, 11)]
+        self.assertTrue(all(samples[i] >= samples[i + 1] for i in range(len(samples) - 1)))
+        self.assertTrue(all(0.0 <= value <= 1.0 for value in samples))
+
+        original = np.full((160, 160, 3), (100, 140, 180), dtype=np.uint8)
+        swapped = np.full_like(original, (150, 120, 200))
+        frontal_result, frontal_stats = helpers["_protect_face_blend"](
+            original, swapped, self.semantic_face(), return_stats=True)
+        mid_face = self.semantic_face()
+        mid_face.kps[2, 0] += 13.0  # yaw ratio 0.65
+        mid_result, mid_stats = helpers["_protect_face_blend"](
+            original, swapped, mid_face, return_stats=True)
+        full_result, full_stats = helpers["_protect_face_blend"](
+            original, swapped, extreme, return_stats=True)
+        self.assertEqual(float(frontal_stats["yaw_blend"]), 1.0)
+        self.assertAlmostEqual(float(mid_stats["yaw_blend"]), 0.648, places=3)
+        self.assertEqual(float(full_stats["yaw_blend"]), 0.0)
+        center = (80, 80)
+        frontal_delta = float(np.linalg.norm(
+            frontal_result[center].astype(np.float32) - original[center].astype(np.float32)))
+        mid_delta = float(np.linalg.norm(
+            mid_result[center].astype(np.float32) - original[center].astype(np.float32)))
+        self.assertGreater(frontal_delta, 4.0)
+        self.assertGreater(mid_delta, 0.5)
+        self.assertLess(mid_delta, frontal_delta)
+        # At extreme profile the blend fully returns the original target frame,
+        # avoiding floating jawline/cheek/ear seams on side turns.
+        self.assertTrue(np.array_equal(full_result, original))
 
 
 if __name__ == "__main__":
