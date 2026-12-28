@@ -1,0 +1,25 @@
+{
+  "claims": {
+    "18419327473082403": {
+      "aliases": [
+        "dgks6idisgb",
+        "18419327473082403"
+      ],
+      "claimed_at": "2026-12-28T15:24:01.547889+00:00",
+      "expires_at": "2026-12-30T15:24:01.547889+00:00",
+      "owner": "account_4",
+      "reel_id": "DgkS6IDiSgB"
+    },
+    "dgks6idisgb": {
+      "aliases": [
+        "dgks6idisgb",
+        "18419327473082403"
+      ],
+      "claimed_at": "2026-12-28T15:24:01.547889+00:00",
+      "expires_at": "2026-12-30T15:24:01.547889+00:00",
+      "owner": "account_4",
+      "reel_id": "DgkS6IDiSgB"
+    }
+  },
+  "version": 1
+}
