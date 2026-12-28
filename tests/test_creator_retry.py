@@ -156,6 +156,41 @@ class RetryAndCaptionTests(unittest.TestCase):
             self.assertEqual(fetch.call_count, 1)
             sleep.assert_not_called()
 
+    def test_discover_reels_writes_up_to_32_globally_unposted_candidates(self):
+        normalized = []
+        for index in range(40):
+            raw = {
+                "id": f"id-{index}",
+                "shortcode": f"code{index}",
+                "permalink": f"https://www.instagram.com/reel/code{index}/",
+                "media_type": "VIDEO",
+                "media_product_type": "REELS",
+                "media_url": f"https://media.example.test/code{index}.mp4",
+                "caption": "Style",
+                "like_count": 100 - index,
+                "comments_count": 3,
+                "timestamp": "2026-12-20T16:32:00+0000",
+            }
+            item = reel(f"code{index}", 100 - index, "Style")
+            item.update({"id": raw["id"], "videoDuration": 12, "raw": raw})
+            normalized.append(item)
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "discovered_reels.json"
+            with patch.object(main.Config, "from_env", return_value=config()), \
+                 patch.object(main, "_all_history_source_ids", return_value={"code0"}), \
+                 patch.object(main, "_load_claim_ids", return_value={"claimedcode"}), \
+                 patch.object(main, "fetch_trending_reels", return_value=normalized) as fetch:
+                main.discover_reels(output)
+            stored = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(main.DISCOVERY_TARGET_ITEMS, 32)
+        self.assertEqual(len(stored), 32)
+        codes = {item["shortCode"] for item in stored}
+        self.assertEqual(len(codes), 32)
+        self.assertNotIn("code0", codes)
+        posted = fetch.call_args.kwargs["posted_ids"]
+        self.assertIn("code0", posted)
+        self.assertIn("claimedcode", posted)
+
     def test_probe_reel_duration_retries_timeouts_and_reads_duration(self):
         from subprocess import TimeoutExpired
         completed = type("Completed", (), {

@@ -32,6 +32,7 @@ RESTORE_TEXTURE_SCALE_MIN = 0.25
 RESTORE_TEXTURE_SCALE_MAX = 1.05
 RESTORE_NOISE_SIGMA_MAX = 4.5
 RESTORE_NOISE_MIN_SIGMA = 0.35
+RESTORE_TEXTURE_BLEND_AMOUNT = 0.14
 MAX_VIDEO_BYTES, MAX_IMAGE_BYTES, MAX_SECONDS, MAX_LONG_EDGE = 400*1024**2, 30*1024**2, 90, 1920
 lock, face_app, swapper, restorer = threading.Lock(), None, None, None
 
@@ -545,14 +546,27 @@ def _camera_texture_stats(image, sample_mask=None):
     return detail, noise
 
 
+def _blend_target_microtexture(matched, target, amount=RESTORE_TEXTURE_BLEND_AMOUNT):
+    """Blend subtle target high-frequency luminance grain into a restored crop.
+
+    The target frame's pores, fabric grain and camera noise are added as a
+    luminance-only (zero-mean) residual so the GFPGAN face keeps natural
+    micro-texture instead of looking like a smooth AI overlay.
+    """
+    if amount <= 0.0:
+        return matched
+    texture = _hf_luma(target)
+    return matched + float(amount) * texture[..., None]
+
+
 def _match_camera_texture(restored, target, sample_mask=None):
-    """Match restored sharpness and sensor noise to the target camera patch.
+    """Match restored sharpness, micro-texture and sensor noise to the target patch.
 
     GFPGAN output is crisp but synthetic; real phone cameras add subtle sensor
     noise and softer high-frequency detail. The unsharp pass runs first, then
     the high-frequency band is scaled toward the target patch's detail level,
-    and finally subtle luminance/chroma noise is added when the target is
-    noisier than the restored crop.
+    subtle target luminance micro-texture is blended in, and finally luminance/
+    chroma noise is added when the target is still noisier than the restored crop.
     """
     target_detail, target_noise = _camera_texture_stats(target, sample_mask)
     softened = cv2.GaussianBlur(restored, (0, 0), RESTORE_UNSHARP_RADIUS)
@@ -567,7 +581,9 @@ def _match_camera_texture(restored, target, sample_mask=None):
         scale = 1.0
     low_frequency = cv2.GaussianBlur(sharpened, (0, 0), RESTORE_DETAIL_SIGMA)
     matched = np.clip(low_frequency + (sharpened - low_frequency) * scale, 0, 255)
-    _, matched_noise = _camera_texture_stats(matched.astype(np.uint8), sample_mask)
+    matched = _blend_target_microtexture(matched, target)
+    _, matched_noise = _camera_texture_stats(
+        np.clip(matched, 0, 255).astype(np.uint8), sample_mask)
     noise_sigma = float(np.clip(target_noise - matched_noise, 0.0, RESTORE_NOISE_SIGMA_MAX))
     if noise_sigma > RESTORE_NOISE_MIN_SIGMA:
         seed = int(np.sum(target[::16, ::16].astype(np.uint64))) & 0xFFFFFFFF
@@ -608,8 +624,8 @@ def _restore_face(frame, face, session):
         raise RuntimeError('Invalid GFPGAN output tensor.')
     restored = np.clip((output.transpose(1, 2, 0)[:, :, ::-1] + 1) * 127.5, 0, 255).astype(np.uint8)
     # Camera-matched restoration: reuse the aligned target face patch to match
-    # its subtle sharpness and sensor noise, then run the inverse warp and
-    # feather blend into the native frame.
+    # its subtle sharpness, high-frequency micro-texture and sensor noise, then
+    # run the inverse warp and feather blend into the native frame.
     target_crop = crop
     yy, xx = np.ogrid[:512, :512]
     texture_mask = ((((xx - 256) / 165) ** 2 + ((yy - 307) / 199) ** 2) <= 1)
@@ -865,9 +881,12 @@ def _foreground_occluder_mask(frame, face, feature_mask=None, reference=None):
     return result
 
 
-LAB_MATCH_STRENGTH = 0.72
+LAB_MATCH_STRENGTH = 0.78
 BLEND_EDGE_BAND_RATIO = 0.12
 LAB_STATS_CURRENT_WEIGHT = 0.8
+FACE_FEATHER_MIN_SIGMA = 8.5
+FACE_FEATHER_WIDTH_RATIO = 0.055
+FACE_FEATHER_SECONDARY_RATIO = 0.5
 
 def _match_face_lab(target, patch, sample_mask, strength=LAB_MATCH_STRENGTH,
                     previous_stats=None, return_stats=False):
@@ -898,15 +917,35 @@ def _match_face_lab(target, patch, sample_mask, strength=LAB_MATCH_STRENGTH,
     result = cv2.cvtColor(matched, cv2.COLOR_LAB2BGR)
     return (result, stats) if return_stats else result
 
+def _dual_zone_face_alpha(contour, dist, feature_lock, edge_band, sigma):
+    """Dual-zone face blend: crisp inner features + wide perimeter feather.
+
+    Zone 1 keeps the inner face core and every feature polygon (eyes, nose,
+    lips, brows) at alpha 1.0 so swapped details stay 100% crisp. Zone 2 keeps
+    the wide Gaussian gradient along the jawline, forehead and cheeks so the
+    transition into the original jaw, ears and neck is invisible.
+    """
+    alpha = cv2.GaussianBlur(contour, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    alpha = cv2.GaussianBlur(alpha, (0, 0),
+                             sigmaX=max(1.0, sigma * FACE_FEATHER_SECONDARY_RATIO),
+                             sigmaY=max(1.0, sigma * FACE_FEATHER_SECONDARY_RATIO))
+    core = dist >= edge_band
+    alpha = np.where(core, 1.0, alpha)
+    alpha = np.where(feature_lock, 1.0, alpha)
+    return np.clip(alpha, 0.0, 1.0).astype(np.float32)
+
+
 def _protect_face_blend(original, swapped, face, previous_stats=None, return_stats=False):
-    """Blend a 93%-contracted face contour with multi-pass Gaussian feathering."""
+    """Blend a 93%-contracted face contour with dual-zone Gaussian feathering."""
     mask = _face_contour_mask(face, original.shape)
     x, y, w, h = cv2.boundingRect(mask)
     if w < 4 or h < 4:
         return (original, previous_stats) if return_stats else original
     yaw_ratio = _estimate_face_yaw_ratio(face)
     yaw_multiplier = _yaw_blend_multiplier(yaw_ratio)
-    sigma = max(7.0, float(w) * 0.07)
+    # Wide perimeter feather so jaw/forehead/cheek edges melt into the original
+    # jaw, ears and neck; the inner feature zone stays fully crisp below.
+    sigma = max(FACE_FEATHER_MIN_SIGMA, float(w) * FACE_FEATHER_WIDTH_RATIO)
     # Extra-wide feathering as the head turns toward an extreme side profile,
     # avoiding a half-cut floating jawline or mismatched ear/cheek seam.
     sigma *= 1.0 + YAW_PROFILE_FEATHER_BOOST * (1.0 - yaw_multiplier)
@@ -930,13 +969,9 @@ def _protect_face_blend(original, swapped, face, previous_stats=None, return_sta
     reference = _tracked_cheek_reference(target, sample_mask, previous_stats)
     if reference is not None and isinstance(stats, dict):
         stats['cheek_mean'], stats['cheek_std'] = reference
-    # Gaussian feather softens the contracted contour; lock the inner face core
-    # and feature polygons fully opaque so eyes, brows, lips and bindis remain intact.
-    alpha = cv2.GaussianBlur(contour, (0, 0), sigmaX=sigma, sigmaY=sigma)
-    alpha = cv2.GaussianBlur(alpha, (0, 0), sigmaX=max(1.0, sigma * 0.5),
-                             sigmaY=max(1.0, sigma * 0.5))
-    alpha = np.where(core, 1.0, alpha)
-    alpha = np.where(feature_lock, 1.0, alpha)
+    # Dual-zone alpha: inner facial features stay 100% crisp (alpha 1.0) while
+    # the wide perimeter feather blends jawline/forehead/cheeks invisibly.
+    alpha = _dual_zone_face_alpha(contour, dist, feature_lock, edge_band, sigma)
     # Large hands, arms or hair crossing the cheek/jaw stay in front; locked
     # feature polygons never get occluder holes.
     foreground = _foreground_occluder_mask(original, face, feature_mask=locked_full,

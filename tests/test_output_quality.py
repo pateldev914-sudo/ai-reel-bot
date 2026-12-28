@@ -91,8 +91,13 @@ class OutputQualityTests(unittest.TestCase):
         self.assertIn("_rotate_frame_upright(frame, rotation)", source)
         self.assertIn("_restore_upright_frame(frame, upright_angle, (width, height))", source)
         self.assertIn("hull = center + (hull - center) * 0.93", source)
-        self.assertIn("LAB_MATCH_STRENGTH = 0.72", source)
-        self.assertIn("sigma = max(7.0, float(w) * 0.07)", source)
+        self.assertIn("LAB_MATCH_STRENGTH = 0.78", source)
+        self.assertIn("LAB_STATS_CURRENT_WEIGHT = 0.8", source)
+        self.assertIn("sigma = max(FACE_FEATHER_MIN_SIGMA, float(w) * FACE_FEATHER_WIDTH_RATIO)", source)
+        self.assertIn("FACE_FEATHER_MIN_SIGMA = 8.5", source)
+        self.assertIn("FACE_FEATHER_WIDTH_RATIO = 0.055", source)
+        self.assertIn("def _dual_zone_face_alpha(", source)
+        self.assertIn("RESTORE_TEXTURE_BLEND_AMOUNT = 0.14", source)
         self.assertIn("def _feature_lock_mask(", source)
         self.assertIn("def _foreground_occluder_mask(", source)
         self.assertNotIn("OCCLUSION_PERIMETER_RATIO", source)
@@ -218,15 +223,19 @@ class OutputQualityTests(unittest.TestCase):
         names = {"_eye_roll_degrees", "_dominant_face_roll", "_upright_rotation_for_roll",
                  "_is_quarter_turn", "_rotation_canvas_size", "_expanded_rotation_matrix",
                  "_rotate_frame_upright", "_restore_upright_frame", "_hf_luma",
-                 "_camera_texture_stats", "_match_camera_texture", "_restore_face",
+                 "_camera_texture_stats", "_blend_target_microtexture", "_match_camera_texture",
+                 "_restore_face",
                  "_face_contour_mask", "_feature_lock_mask", "_robust_lab_reference",
                  "_tracked_cheek_reference", "_foreground_occluder_mask",
-                 "_match_face_lab", "_protect_face_blend", "_estimate_face_yaw_ratio",
-                 "_yaw_blend_multiplier"}
+                 "_match_face_lab", "_dual_zone_face_alpha", "_protect_face_blend",
+                 "_estimate_face_yaw_ratio", "_yaw_blend_multiplier"}
         constants = {"FFHQ_512", "LAB_MATCH_STRENGTH", "LAB_STATS_CURRENT_WEIGHT", "BLEND_EDGE_BAND_RATIO",
+                     "FACE_FEATHER_MIN_SIGMA", "FACE_FEATHER_WIDTH_RATIO",
+                     "FACE_FEATHER_SECONDARY_RATIO",
                      "FRAME_UPRIGHT_ROLL_DEG", "GFPGAN_FACE_WEIGHT", "RESTORE_UNSHARP_AMOUNT",
                      "RESTORE_UNSHARP_RADIUS", "RESTORE_DETAIL_SIGMA", "RESTORE_TEXTURE_SCALE_MIN",
                      "RESTORE_TEXTURE_SCALE_MAX", "RESTORE_NOISE_SIGMA_MAX", "RESTORE_NOISE_MIN_SIGMA",
+                     "RESTORE_TEXTURE_BLEND_AMOUNT",
                      "FEATURE_LOCK_LANDMARK_RANGES",
                      "OCCLUSION_MIN_FACE_AREA_RATIO", "OCCLUSION_LUMA_THRESHOLD_MIN",
                      "OCCLUSION_LUMA_THRESHOLD_RATIO", "OCCLUSION_CHROMA_THRESHOLD_MIN",
@@ -346,7 +355,10 @@ class OutputQualityTests(unittest.TestCase):
 
     def test_camera_matched_restoration_reduces_synthetic_sharpness_and_adds_sensor_noise(self):
         helpers = self.blend_helpers()
-        self.assertEqual(helpers["LAB_MATCH_STRENGTH"], 0.72)
+        self.assertEqual(helpers["LAB_MATCH_STRENGTH"], 0.78)
+        self.assertEqual(helpers["LAB_STATS_CURRENT_WEIGHT"], 0.8)
+        self.assertEqual(helpers["RESTORE_TEXTURE_BLEND_AMOUNT"], 0.14)
+        self.assertEqual(helpers["GFPGAN_FACE_WEIGHT"], 0.72)
         rng = np.random.default_rng(11)
         size = 256
         base = np.full((size, size, 3), (120, 150, 190), dtype=np.float32)
@@ -367,6 +379,95 @@ class OutputQualityTests(unittest.TestCase):
         self.assertLess(abs(matched_noise - target_noise), abs(restored_noise - target_noise) + 1.0)
         self.assertLess(matched_detail, restored_detail * 0.6)
         self.assertGreater(matched_noise, 0.5)
+
+    def test_dual_zone_alpha_keeps_inner_features_crisp_and_feathers_outer_perimeter(self):
+        helpers = self.blend_helpers()
+        face = self.semantic_face(cx=150, cy=150, rx=70, ry=82)
+        original = np.full((300, 300, 3), (100, 140, 180), dtype=np.uint8)
+        mask = helpers["_face_contour_mask"](face, original.shape)
+        inside = mask > 0
+        x, y, w, h = cv2.boundingRect(mask)
+        dist = cv2.distanceTransform(inside.astype(np.uint8), cv2.DIST_L2, 5)
+        edge_band = max(2.0, min(w, h) * helpers["BLEND_EDGE_BAND_RATIO"])
+        feature_lock = helpers["_feature_lock_mask"](face, original.shape)
+        sigma = max(helpers["FACE_FEATHER_MIN_SIGMA"], float(w) * helpers["FACE_FEATHER_WIDTH_RATIO"])
+        self.assertAlmostEqual(sigma, max(8.5, float(w) * 0.055), places=5)
+        self.assertGreaterEqual(sigma, 8.5)
+        alpha = helpers["_dual_zone_face_alpha"](
+            inside.astype(np.float32), dist, feature_lock, edge_band, sigma)
+        # Zone 1: inner facial features (eyes, nose, lips) and inner core are 100% crisp.
+        nose_hull = cv2.convexHull(face.landmark_2d_106[72:87]).reshape(-1, 2)
+        nose_row, nose_col = (int(round(nose_hull[:, 1].mean())),
+                              int(round(nose_hull[:, 0].mean())))
+        eye_row, eye_col = 150 - 14, 150 - 20
+        lip_row, lip_col = 150 + 23, 150
+        for row, col in ((eye_row, eye_col), (lip_row, lip_col), (nose_row, nose_col)):
+            self.assertTrue(feature_lock[row, col])
+            self.assertEqual(float(alpha[row, col]), 1.0)
+        self.assertTrue(np.all(alpha[feature_lock] == 1.0))
+        self.assertTrue(inside[eye_row, eye_col] and inside[lip_row, lip_col])
+        core = dist >= edge_band
+        self.assertTrue(core.any())
+        self.assertTrue(np.all(alpha[core] == 1.0))
+        # Zone 2: jawline/forehead/cheek perimeter feather uses the wide sigma and
+        # transitions gradually from ~0.5 at the contour to ~0 outside it.
+        row = 150
+        cols = np.flatnonzero(inside[row])
+        right_edge = int(cols.max())
+        self.assertGreater(float(alpha[row, right_edge]), 0.25)
+        self.assertLess(float(alpha[row, right_edge]), 0.75)
+        profile = alpha[row, right_edge:right_edge + int(math.ceil(3.5 * sigma))]
+        self.assertTrue(np.all(profile[:-1] >= profile[1:] - 1e-4))
+        self.assertLess(float(profile[-1]), 0.01)
+        self.assertGreaterEqual(int(np.count_nonzero((profile > 0.05) & (profile < 0.95))), 8)
+        # The wide perimeter feather is much softer than the old narrow sigma
+        # would have produced for the same face width (narrow ~ 0.07 * face_width).
+        mid = right_edge + int(round(sigma))
+        self.assertGreater(float(alpha[row, mid]), 0.02)
+        # Formula follows max(8.5, face_width * 0.055): small faces get a wider
+        # 8.5 px minimum feather than the previous 7 px floor.
+        small_face = self.semantic_face(cx=100, cy=100, rx=28, ry=34)
+        small_mask = helpers["_face_contour_mask"](small_face, (200, 200, 3))
+        _, _, small_w, _ = cv2.boundingRect(small_mask)
+        small_sigma = max(helpers["FACE_FEATHER_MIN_SIGMA"],
+                          float(small_w) * helpers["FACE_FEATHER_WIDTH_RATIO"])
+        self.assertEqual(small_sigma, 8.5)
+        self.assertGreater(small_sigma, max(7.0, float(small_w) * 0.07))
+        self.assertEqual(max(helpers["FACE_FEATHER_MIN_SIGMA"], 400.0 * helpers["FACE_FEATHER_WIDTH_RATIO"]),
+                         22.0)
+
+    def test_restore_face_blends_subtle_target_high_frequency_microtexture(self):
+        helpers = self.blend_helpers()
+        self.assertEqual(helpers["RESTORE_TEXTURE_BLEND_AMOUNT"], 0.14)
+        rng = np.random.default_rng(31)
+        size = 192
+        flat_target = np.full((size, size, 3), 128, dtype=np.uint8)
+        grain = rng.normal(0.0, 9.0, (size, size)).astype(np.float32)
+        grain = cv2.GaussianBlur(grain, (0, 0), 0.7)
+        textured_target = np.clip(128.0 + grain[..., None] * np.ones((1, 1, 3)),
+                                  0, 255).astype(np.uint8)
+        flat_restored = np.full((size, size, 3), 128, dtype=np.uint8)
+        # Helper itself adds exactly 14% of the target HF luminance residual.
+        blended = helpers["_blend_target_microtexture"](
+            np.full((size, size, 3), 120.0, dtype=np.float32), textured_target)
+        expected = 120.0 + 0.14 * helpers["_hf_luma"](textured_target)
+        np.testing.assert_allclose(blended[..., 0], expected, atol=1e-4)
+        np.testing.assert_allclose(blended[..., 1], expected, atol=1e-4)
+        np.testing.assert_allclose(blended[..., 2], expected, atol=1e-4)
+        # Zero target texture leaves a flat restored crop untouched.
+        untouched = helpers["_blend_target_microtexture"](
+            np.full((size, size, 3), 120.0, dtype=np.float32), flat_target)
+        np.testing.assert_allclose(untouched, 120.0, atol=1e-4)
+        # Through _match_camera_texture the restored crop picks up target grain
+        # instead of staying a plastic flat fill.
+        mask = np.ones((size, size), dtype=bool)
+        matched = helpers["_match_camera_texture"](flat_restored, textured_target, sample_mask=mask)
+        self.assertGreater(float(helpers["_hf_luma"](matched)[mask].std()), 0.5)
+        flat_matched = helpers["_match_camera_texture"](flat_restored, flat_target, sample_mask=mask)
+        self.assertEqual(float(helpers["_hf_luma"](flat_matched)[mask].std()), 0.0)
+        # Micro-texture is luminance-only: channel differences stay near zero.
+        channel_delta = np.abs(matched.astype(np.int16) - matched[..., :1].astype(np.int16)).mean()
+        self.assertLess(float(channel_delta), 2.0)
 
     def test_restore_face_matches_camera_noise_and_uses_072_gfpgan_weight(self):
         helpers = self.blend_helpers()
@@ -449,7 +550,10 @@ class OutputQualityTests(unittest.TestCase):
         self.assertIn("cv2.distanceTransform", source)
         self.assertIn("BLEND_EDGE_BAND_RATIO = 0.12", source)
         self.assertIn("LAB_STATS_CURRENT_WEIGHT = 0.8", source)
-        self.assertIn("alpha = cv2.GaussianBlur(alpha, (0, 0), sigmaX=max(1.0, sigma * 0.5)", source)
+        self.assertIn("LAB_MATCH_STRENGTH = 0.78", source)
+        self.assertIn("sigma = max(FACE_FEATHER_MIN_SIGMA, float(w) * FACE_FEATHER_WIDTH_RATIO)", source)
+        self.assertIn("alpha = _dual_zone_face_alpha(contour, dist, feature_lock, edge_band, sigma)", source)
+        self.assertIn("sigmaX=max(1.0, sigma * FACE_FEATHER_SECONDARY_RATIO)", source)
         helpers = self.blend_helpers()
         face = self.semantic_face(cx=48, cy=48, rx=34, ry=38)
         original = np.full((96, 96, 3), (100, 140, 180), dtype=np.uint8)
@@ -521,7 +625,8 @@ class OutputQualityTests(unittest.TestCase):
         self.assertTrue(np.isfinite(result).all())
         # The large finger occluder stays cleanly in front of the swapped face.
         self.assertTrue(np.array_equal(result[74, 74], original[74, 74]))
-        self.assertIn("sigma = max(7.0, float(w) * 0.07)", (ROOT / "server.py").read_text(encoding="utf-8"))
+        self.assertIn("sigma = max(FACE_FEATHER_MIN_SIGMA, float(w) * FACE_FEATHER_WIDTH_RATIO)",
+                      (ROOT / "server.py").read_text(encoding="utf-8"))
 
     def test_frame_roll_rotates_whole_frame_upright_before_gfpgan_and_restores_after(self):
         helpers = self.blend_helpers()
@@ -681,7 +786,9 @@ class OutputQualityTests(unittest.TestCase):
         self.assertIn("GFPGAN_FACE_WEIGHT = 0.72", source)
         self.assertIn("RESTORE_UNSHARP_AMOUNT = 0.22", source)
         self.assertIn("RESTORE_UNSHARP_RADIUS = 1.0", source)
+        self.assertIn("RESTORE_TEXTURE_BLEND_AMOUNT = 0.14", source)
         self.assertIn("np.array([GFPGAN_FACE_WEIGHT], dtype=dtype)", restore_face)
+        self.assertIn("_blend_target_microtexture(matched, target)", match_texture)
         self.assertIn("cv2.GaussianBlur(restored, (0, 0), RESTORE_UNSHARP_RADIUS)", match_texture)
         self.assertIn("cv2.addWeighted(restored.astype(np.float32), 1.0 + RESTORE_UNSHARP_AMOUNT,", match_texture)
         self.assertIn("softened.astype(np.float32), -RESTORE_UNSHARP_AMOUNT, 0)", match_texture)

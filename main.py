@@ -49,10 +49,11 @@ TOKEN_REFRESH_THRESHOLD_SECONDS = TOKEN_REFRESH_THRESHOLD_DAYS * 24 * 60 * 60
 TOKEN_NOMINAL_LIFETIME_SECONDS = 60 * 24 * 60 * 60
 DEFAULT_REPLICATE_MODEL_VERSION = "104b4a39315349db50880757bc8c1c996c5309e3aa11286b0a3c84dab81fd440"
 # Deep Meta Business Discovery: up to 3 pages of 50 media per allowlisted
-# creator until enough distinct, unposted, audible Reels exist for all accounts.
+# creator until 32 distinct, unposted, audible Reels exist, giving every one of
+# the 10 accounts multiple valid backups if a URL expires or fails quality gates.
 DISCOVERY_PAGE_SIZE = 50
 DISCOVERY_MAX_PAGES = 3
-DISCOVERY_TARGET_ITEMS = 24
+DISCOVERY_TARGET_ITEMS = 32
 DISCOVERY_PROBE_BUFFER = 8
 # Cross-account atomic claims prevent parallel account jobs from ever picking
 # the same Reel. In GitHub Actions this ledger lives on main via the Contents
@@ -950,7 +951,8 @@ def discover_reels(path: Path) -> None:
         raw_items = fetch_trending_reels(c, rotation_index=0, posted_ids=posted)
         items = filter_creator_reels(_dedupe_discovery_items(raw_items), c.reel_usernames)
         candidates = choose_reel_candidates(
-            items, posted, limit=max(1, len(items)), validate_url=False
+            items, posted, limit=max(1, min(len(items), int(DISCOVERY_TARGET_ITEMS))),
+            validate_url=False,
         )
     except PipelineError as exc:
         log.error("Shared discovery failed; writing an empty snapshot so accounts can retry "

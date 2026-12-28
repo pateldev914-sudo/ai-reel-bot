@@ -403,6 +403,80 @@ class BusinessDiscoveryPermalinkTests(unittest.TestCase):
         self.assertIn(f"business_discovery.username({second_creator}){{media.limit(50)", fields[3])
         self.assertTrue(all("media.after" not in field for field in fields[3:]))
 
+    def test_discovery_collects_32_distinct_unposted_audible_reels_across_creators(self):
+        self.assertEqual(main.DISCOVERY_TARGET_ITEMS, 32)
+        self.assertEqual(len(main.DEFAULT_REEL_USERNAMES), 8)
+
+        class Response:
+            def __init__(self, payload):
+                self.status_code, self.payload = 200, payload
+            def json(self):
+                return self.payload
+
+        def media(record_id, shortcode, *, media_id=None, audible=True):
+            return {
+                "id": media_id or f"id-{shortcode}",
+                "shortcode": shortcode,
+                "permalink": f"https://www.instagram.com/reel/{shortcode}/",
+                "media_type": "VIDEO",
+                "media_product_type": "REELS",
+                "media_url": f"https://scontent.cdninstagram.com/{record_id}.mp4",
+                "caption": "Style",
+                "like_count": 100,
+                "comments_count": 5,
+                "timestamp": "2026-12-20T16:32:00+0000",
+            }
+
+        creator_zero = [media(f"r0-{index}", f"c0code{index}") for index in range(10)]
+        # 3 duplicate shortcodes (different native ids), 1 already posted, 1 silent.
+        creator_one = [
+            media("dup-0", "c0code0"), media("dup-1", "c0code1"), media("dup-2", "c0code2"),
+            media("posted-rec", "postedcode"),
+            media("silent-rec", "silentcode"),
+        ] + [media(f"r1-{index}", f"c1code{index}") for index in range(5)]
+        creator_two = [media(f"r2-{index}", f"c2code{index}") for index in range(10)]
+        creator_three = [media(f"r3-{index}", f"c3code{index}") for index in range(10)]
+
+        def payload(records):
+            return {"business_discovery": {"media": {"data": records}}}
+
+        responses = [
+            Response(payload(creator_zero)),
+            Response(payload(creator_one)),
+            Response(payload(creator_two)),
+            Response(payload(creator_three)),
+        ] + [Response(payload([])) for _ in range(len(main.DEFAULT_REEL_USERNAMES))]
+
+        def audible(url):
+            return "silent-rec" not in url
+
+        with patch.object(main.requests, "get", side_effect=responses) as get, \
+             patch.object(main, "_probe_reel_duration", return_value=14.0), \
+             patch.object(main, "_probe_reel_audible", side_effect=audible) as probe:
+            items = main._fetch_business_discovery(
+                self.make_config(), posted_ids={"postedcode"})
+
+        self.assertEqual(len(items), 32)
+        codes = [item["shortCode"] for item in items]
+        self.assertEqual(len(set(codes)), 32)
+        self.assertNotIn("postedcode", codes)
+        self.assertNotIn("silentcode", codes)
+        self.assertTrue(all(item["videoDuration"] == 14.0 for item in items))
+        self.assertTrue(set(codes).issuperset(
+            {f"c0code{index}" for index in range(10)}
+            | {f"c1code{index}" for index in range(5)}
+            | {f"c2code{index}" for index in range(10)}
+            | {f"c3code{index}" for index in range(7)}))
+        # Discovery stops immediately once 32 backups exist; the fifth creator is untouched.
+        self.assertEqual(get.call_count, 4)
+        requested = [call.kwargs["params"]["fields"] for call in get.call_args_list]
+        for username, field in zip(main.DEFAULT_REEL_USERNAMES[:4], requested):
+            self.assertIn(f"business_discovery.username({username})", field)
+        self.assertNotIn(main.DEFAULT_REEL_USERNAMES[4], " ".join(requested))
+        # 10 + (6 fresh incl. silent) + 10 + 10 = 36 audible probes; duplicates
+        # and the already-posted Reel are excluded before probing.
+        self.assertEqual(probe.call_count, 36)
+
     def test_permalink_resolver_accepts_video_format_without_top_level_mp4_ext(self):
         info = {"ext": "unknown", "formats": [
             {"url": "https://cdn.example.test/video?sig=1", "vcodec": "h264",
