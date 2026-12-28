@@ -518,7 +518,8 @@ class BusinessDiscoveryTests(unittest.TestCase):
                          {**media, "id": "125", "media_type": "IMAGE", "media_product_type": "FEED"},
                      ]}}}), *([Response(200, {})] * 5)]
         with patch.object(main.requests, "get", side_effect=responses) as get, \
-             patch.object(main, "_probe_reel_duration", return_value=12):
+             patch.object(main, "_probe_reel_duration", return_value=12), \
+             patch.object(main, "_probe_reel_audible", return_value=True):
             items = main._fetch_business_discovery(make_config(), rotation_index=2)
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["ownerUsername"], main.DEFAULT_REEL_USERNAMES[4])
@@ -564,10 +565,30 @@ class BusinessDiscoveryTests(unittest.TestCase):
         responses = [Response(503, {}), Response(200, {"business_discovery": {"media": {"data": [media]}}})]
         responses.extend(Response(200, {}) for _ in range(7))
         with patch.object(main.requests, "get", side_effect=responses) as get, \
-             patch.object(main.time, "sleep"), patch.object(main, "_probe_reel_duration", return_value=9.0):
+             patch.object(main.time, "sleep"), patch.object(main, "_probe_reel_duration", return_value=9.0), \
+             patch.object(main, "_probe_reel_audible", return_value=True):
             items = main._fetch_business_discovery(make_config())
         self.assertEqual(len(items), 1)
         self.assertGreaterEqual(get.call_count, 9)
+
+    def test_silent_or_inaudible_reel_is_excluded_from_business_discovery(self):
+        class Response:
+            status_code = 200
+            def json(self):
+                data = [
+                    {"id": "loud-id", "shortcode": "loud-code", "media_type": "VIDEO",
+                     "media_url": "https://cdn.example.test/loud.mp4"},
+                    {"id": "quiet-id", "shortcode": "quiet-code", "media_type": "VIDEO",
+                     "media_url": "https://cdn.example.test/quiet.mp4"},
+                ]
+                return {"business_discovery": {"media": {"data": data}}}
+        with patch.object(main.requests, "get", return_value=Response()), \
+             patch.object(main, "_probe_reel_duration", return_value=10.0), \
+             patch.object(main, "_probe_reel_audible",
+                          side_effect=lambda url: "loud" in url) as audible:
+            items = main._fetch_business_discovery(make_config())
+        self.assertEqual([item["shortCode"] for item in items], ["loud-code"])
+        self.assertEqual(audible.call_count, 2)
 
 class CreatorAllowlistAndWorkflowTests(unittest.TestCase):
     def test_default_creator_allowlist_is_exact(self):

@@ -1,4 +1,5 @@
 import ast
+import hashlib
 import math
 import unittest
 from pathlib import Path
@@ -239,6 +240,64 @@ class OutputQualityTests(unittest.TestCase):
         namespace = {"np": np, "cv2": cv2, "math": math}
         exec(compile(ast.Module(body=assigns + nodes, type_ignores=[]), "server.py", "exec"), namespace)
         return namespace
+
+    def visual_helpers(self):
+        tree = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
+        names = {
+            "_face_contour_mask", "_is_quarter_turn", "_rotation_canvas_size",
+            "_expanded_rotation_matrix", "_rotate_frame_upright", "_restore_upright_frame",
+            "_visual_unit", "_visual_account_number", "build_visual_identity",
+            "_skin_protection_mask", "_subject_region_mask", "_shift_outfit_colors",
+            "_grade_background", "_restore_track_coordinates", "_apply_visual_identity",
+        }
+        constants = {
+            "FFHQ_512", "VISUAL_IDENTITY_PALETTES", "VISUAL_SKIN_YCRCB_Y_MIN",
+            "VISUAL_SKIN_YCRCB_CR_MIN", "VISUAL_SKIN_YCRCB_CR_MAX",
+            "VISUAL_SKIN_YCRCB_CB_MIN", "VISUAL_SKIN_YCRCB_CB_MAX",
+            "VISUAL_SKIN_HSV_H_MAX", "VISUAL_SKIN_HSV_H_WRAP_MIN",
+            "VISUAL_SKIN_HSV_S_MIN", "VISUAL_SKIN_HSV_S_MAX", "VISUAL_SKIN_HSV_V_MIN",
+            "VISUAL_SKIN_DILATE_PX", "VISUAL_SKIN_FEATHER_SIGMA",
+            "VISUAL_BACKGROUND_FEATHER_SIGMA", "VISUAL_OUTFIT_HUE_JITTER",
+            "VISUAL_OUTFIT_SATURATION_JITTER", "VISUAL_BACKGROUND_TEMP_MAX",
+            "VISUAL_BACKGROUND_TINT_MAX", "VISUAL_BACKGROUND_CONTRAST_MIN",
+            "VISUAL_BACKGROUND_CONTRAST_MAX", "VISUAL_VIGNETTE_MIN",
+            "VISUAL_VIGNETTE_MAX",
+        }
+        nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+        assigns = [n for n in tree.body if isinstance(n, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id in constants for t in n.targets)]
+        namespace = {"np": np, "cv2": cv2, "math": math, "hashlib": hashlib,
+                     "SimpleNamespace": SimpleNamespace}
+        exec(compile(ast.Module(body=assigns + nodes, type_ignores=[]), "server.py", "exec"), namespace)
+        return namespace
+
+    @staticmethod
+    def visual_fixture():
+        """Upright synthetic Reel frame: gradient background, outfit torso, face/neck/arm skin."""
+        height, width = 360, 240
+        frame = np.zeros((height, width, 3), dtype=np.uint8)
+        for row in range(height):
+            frame[row, :, 0] = 90
+            frame[row, :, 1] = int(60 + 80 * row / height)
+            frame[row, :, 2] = 55
+        skin = (118, 142, 205)  # BGR warm skin tone
+        outfit = (190, 70, 35)  # BGR saturated blue outfit
+        cv2.rectangle(frame, (55, 150), (185, height - 1), outfit, -1)
+        cx, cy, rx, ry = 120, 105, 42, 52
+        angles = np.linspace(0, 2 * math.pi, 106, endpoint=False)
+        landmarks = np.stack([cx + rx * np.cos(angles), cy + ry * np.sin(angles)],
+                             axis=1).astype(np.float32)
+        cv2.fillPoly(frame, [np.rint(landmarks).astype(np.int32)], skin)
+        # Non-skin eye/lip makeup inside the face: protected only by the tracked
+        # face contour mask, not by the colour-based skin detector.
+        cv2.rectangle(frame, (cx - 14, cy - 8), (cx + 14, cy + 8), (30, 180, 40), -1)
+        cv2.rectangle(frame, (100, 150), (140, 175), skin, -1)  # neck
+        cv2.rectangle(frame, (200, 180), (225, 320), skin, -1)  # bare arm / hand
+        kps = np.array([[cx - 16, cy - 10], [cx + 16, cy - 10], [cx, cy + 2],
+                        [cx - 12, cy + 24], [cx + 12, cy + 24]], dtype=np.float32)
+        track = {"bbox": np.array([cx - rx, cy - ry, cx + rx, cy + ry], dtype=np.float32),
+                 "kps": kps, "landmark_2d_106": landmarks, "upright_angle": 0.0}
+        return frame, track, (cx, cy)
 
     @staticmethod
     def semantic_face(cx=80, cy=80, rx=52, ry=58):
@@ -925,6 +984,124 @@ class OutputQualityTests(unittest.TestCase):
         # At extreme profile the blend fully returns the original target frame,
         # avoiding floating jawline/cheek/ear seams on side turns.
         self.assertTrue(np.array_equal(full_result, original))
+
+    def test_visual_identity_is_deterministic_per_account_and_reel(self):
+        helpers = self.visual_helpers()
+        build = helpers["build_visual_identity"]
+        first = build(seed="reel-abc", account_id="account_1")
+        again = build(seed="reel-abc", account_id="account_1")
+        self.assertEqual(first, again)
+        other_reel = build(seed="reel-xyz", account_id="account_1")
+        other_account = build(seed="reel-abc", account_id="account_2")
+        self.assertNotEqual(first, other_account)
+        self.assertNotEqual(first["outfit_hue"], other_account["outfit_hue"])
+        self.assertNotEqual(first, other_reel)
+        self.assertEqual(helpers["_visual_account_number"]("account_10"), 10)
+        self.assertEqual(helpers["_visual_account_number"]("account_2"), 2)
+        self.assertEqual(helpers["_visual_account_number"](""), 0)
+        tens = [build(seed="same-reel", account_id=f"account_{index}")
+                for index in range(1, 11)]
+        self.assertEqual(len({item["name"] for item in tens}), 10)
+        self.assertEqual(len({item["outfit_hue"] for item in tens}), 10)
+        # Deterministic math only: the parameters never mutate global RNG state.
+        import random
+        random.seed(1234)
+        before = random.random()
+        build(seed="anything", account_id="account_3")
+        random.seed(1234)
+        self.assertEqual(before, random.random())
+
+    def test_visual_identity_recolors_outfit_and_background_but_preserves_skin_and_face(self):
+        helpers = self.visual_helpers()
+        frame, track, (cx, cy) = self.visual_fixture()
+        identity = helpers["build_visual_identity"](seed="reel-abc", account_id="account_1")
+        result = helpers["_apply_visual_identity"](frame, identity, [track])
+        self.assertEqual(result.shape, frame.shape)
+        self.assertEqual(result.dtype, np.uint8)
+        # Face contour (including non-skin eye makeup), neck and bare arm/hand
+        # keep their exact original pixels: zero colour shift on skin/face.
+        self.assertTrue(np.array_equal(result[cy - 8:cy + 9, cx - 14:cx + 15],
+                                       frame[cy - 8:cy + 9, cx - 14:cx + 15]))
+        self.assertTrue(np.array_equal(result[cy - 30:cy + 30, cx - 30:cx + 30],
+                                       frame[cy - 30:cy + 30, cx - 30:cx + 30]))
+        self.assertTrue(np.array_equal(result[155:175, 100:141], frame[155:175, 100:141]))
+        self.assertTrue(np.array_equal(result[180:321, 200:226], frame[180:321, 200:226]))
+        # Non-skin outfit and the outer background get the account-specific look.
+        outfit_pixels = np.any(result[230:350, 70:180] != frame[230:350, 70:180], axis=2)
+        background_pixels = np.any(result[5:70, 5:235] != frame[5:70, 5:235], axis=2)
+        self.assertGreater(float(outfit_pixels.mean()), 0.95)
+        self.assertGreater(float(background_pixels.mean()), 0.90)
+        # Deterministic and account-specific on the same input frame.
+        repeat = helpers["_apply_visual_identity"](
+            frame, helpers["build_visual_identity"](seed="reel-abc", account_id="account_1"), [track])
+        self.assertTrue(np.array_equal(result, repeat))
+        account_two = helpers["_apply_visual_identity"](
+            frame, helpers["build_visual_identity"](seed="reel-abc", account_id="account_2"), [track])
+        self.assertFalse(np.array_equal(result[230:350, 70:180], account_two[230:350, 70:180]))
+        self.assertFalse(np.array_equal(result[5:70, 5:235], account_two[5:70, 5:235]))
+        # Without tracker metadata the YCrCb + HSV skin detector still protects
+        # any visible skin (e.g. arms/hands on a detection dropout frame).
+        untracked = helpers["_apply_visual_identity"](frame, identity, [])
+        self.assertTrue(np.array_equal(untracked[180:321, 200:226], frame[180:321, 200:226]))
+        self.assertTrue(np.array_equal(untracked[cy - 30:cy + 30, cx - 30:cx - 20],
+                                       frame[cy - 30:cy + 30, cx - 30:cx - 20]))
+        self.assertFalse(np.array_equal(untracked[230:350, 70:180], frame[230:350, 70:180]))
+        self.assertFalse(np.array_equal(untracked[5:70, 5:235], frame[5:70, 5:235]))
+        # Never blur or resize the frame: skin regions stay bit-exact, not softened.
+        source = (ROOT / "server.py").read_text(encoding="utf-8")
+        visual_body = source[source.index("def _apply_visual_identity("):
+                             source.index("\ndef _swap_frame(")]
+        self.assertNotIn("resize(", visual_body)
+        self.assertNotIn("GaussianBlur(frame", visual_body)
+
+    def test_visual_identity_maps_upright_tracks_back_to_the_restored_frame(self):
+        helpers = self.visual_helpers()
+        original, track, (cx, cy) = self.visual_fixture()
+        angle = 90.0
+        upright = helpers["_rotate_frame_upright"](original, angle)
+        rotated_height, rotated_width = upright.shape[:2]
+        forward = helpers["_expanded_rotation_matrix"](
+            original.shape[1], original.shape[0], angle, (rotated_width, rotated_height))
+        x1, y1, x2, y2 = (float(value) for value in track["bbox"])
+        corners = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32)
+        moved = cv2.transform(corners[None], forward)[0]
+        upright_track = {
+            "bbox": np.array([moved[:, 0].min(), moved[:, 1].min(),
+                              moved[:, 0].max(), moved[:, 1].max()], dtype=np.float32),
+            "kps": cv2.transform(track["kps"][None], forward)[0],
+            "landmark_2d_106": cv2.transform(track["landmark_2d_106"][None], forward)[0],
+            "upright_angle": angle,
+        }
+        restored = helpers["_restore_upright_frame"](
+            upright, angle, (original.shape[1], original.shape[0]))
+        self.assertTrue(np.array_equal(restored, original))
+        identity = helpers["build_visual_identity"](seed="reel-abc", account_id="account_1")
+        result = helpers["_apply_visual_identity"](restored, identity, [upright_track])
+        # The rotated-space track protects the face at its true restored position.
+        self.assertTrue(np.array_equal(result[cy - 30:cy + 30, cx - 30:cx + 30],
+                                       original[cy - 30:cy + 30, cx - 30:cx + 30]))
+        self.assertTrue(np.array_equal(result[180:321, 200:226], original[180:321, 200:226]))
+        self.assertFalse(np.array_equal(result[230:350, 70:180], original[230:350, 70:180]))
+        self.assertFalse(np.array_equal(result[5:70, 5:235], original[5:70, 5:235]))
+
+    def test_visual_identity_is_wired_into_swap_video_and_worker_routes(self):
+        source = (ROOT / "server.py").read_text(encoding="utf-8")
+        swap_body = source[source.index("def swap_video("):source.index("\napp = FastAPI", 0)]
+        self.assertIn("build_visual_identity(seed=seed, account_id=account_id)", swap_body)
+        self.assertIn("_apply_visual_identity(frame, visual_identity, previous_tracks)", swap_body)
+        self.assertLess(swap_body.index("_apply_visual_identity(frame"),
+                        swap_body.index("_polish_frame(frame)"))
+        self.assertIn("account_id: str = Form(default='')", source)
+        self.assertIn("reel_id: str = Form(default='')", source)
+        run_files = source[source.index("def _run_swap_files("):source.index("@app.post('/swap-files')")]
+        self.assertIn("seed=reel_id, account_id=account_id", run_files)
+        request_start = source.index("class SwapRequest(")
+        swap_request = source[request_start:source.index("\ndef ", request_start)]
+        self.assertIn("account_id: str = ''", swap_request)
+        self.assertIn("reel_id: str = ''", swap_request)
+        main_source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn('data={"caption": caption, "account_id": account_id, "reel_id": reel_id}', main_source)
+        self.assertIn("account_id=account_id, reel_id=str(reel[\"id\"])", main_source)
 
 
 if __name__ == "__main__":

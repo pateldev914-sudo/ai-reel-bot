@@ -1,8 +1,8 @@
 from __future__ import annotations
-import argparse, hashlib, json, logging, math, mimetypes, os, re, shutil, struct, subprocess, sys, tempfile, time, zlib
+import argparse, base64, hashlib, json, logging, math, mimetypes, os, re, shutil, struct, subprocess, sys, tempfile, time, zlib
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, quote_plus, urlparse
@@ -48,6 +48,18 @@ TOKEN_REFRESH_THRESHOLD_DAYS = 2
 TOKEN_REFRESH_THRESHOLD_SECONDS = TOKEN_REFRESH_THRESHOLD_DAYS * 24 * 60 * 60
 TOKEN_NOMINAL_LIFETIME_SECONDS = 60 * 24 * 60 * 60
 DEFAULT_REPLICATE_MODEL_VERSION = "104b4a39315349db50880757bc8c1c996c5309e3aa11286b0a3c84dab81fd440"
+# Deep Meta Business Discovery: up to 3 pages of 50 media per allowlisted
+# creator until enough distinct, unposted, audible Reels exist for all accounts.
+DISCOVERY_PAGE_SIZE = 50
+DISCOVERY_MAX_PAGES = 3
+DISCOVERY_TARGET_ITEMS = 24
+DISCOVERY_PROBE_BUFFER = 8
+# Cross-account atomic claims prevent parallel account jobs from ever picking
+# the same Reel. In GitHub Actions this ledger lives on main via the Contents
+# API (compare-and-swap on its sha); local runs can opt into a shared file via
+# REEL_CLAIMS_PATH and otherwise rely on the shared history*.json files.
+REEL_CLAIMS_FILENAME = "reel_claims.json"
+REEL_CLAIM_TTL_HOURS = 48
 log = logging.getLogger("ai_reel_bot")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(message)s")
 
@@ -784,14 +796,16 @@ def _select_ready_queue_asset(assets: list[dict[str, Any]], history: dict[str, A
         stem = Path(str(asset.get("name", ""))).stem
         return stem[len("collab_"):] if stem.casefold().startswith("collab_") else stem
 
-    already_posted = _history_source_ids(history) | (shared_ids or set())
+    already_posted = {str(value).strip().casefold()
+                      for value in (_history_source_ids(history) | (shared_ids or set()))
+                      if str(value).strip()}
     already_posted_asset_ids = {
         str(row.get("queue_asset_id")) for row in history.get("posted", [])
         if isinstance(row, dict) and row.get("queue_asset_id") is not None
     }
     eligible = [
         candidate for candidate in assets
-        if source_id(candidate) not in already_posted
+        if source_id(candidate).casefold() not in already_posted
         and str(candidate.get("id")) not in already_posted_asset_ids
     ]
     if not eligible:
@@ -817,7 +831,23 @@ def run_queue_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
         raise PipelineError("GITHUB_TOKEN is required to read and remove ready-queue assets.")
     queue_tag = os.getenv("ACCOUNT_QUEUE_TAG", "ready-queue")
     assets = _ready_queue_assets(github_token, queue_tag)
-    asset = _select_ready_queue_asset(assets, history, _all_history_source_ids(history))
+    account_id = _claim_account_id()
+    global_ids = set(_all_history_source_ids(history)) | _load_claim_ids()
+    asset: dict[str, Any] | None = None
+    source_id = ""
+    while True:
+        candidate = _select_ready_queue_asset(assets, history, global_ids)
+        if candidate is None:
+            break
+        candidate_source_id = Path(str(candidate["name"])).stem
+        if candidate_source_id.casefold().startswith("collab_"):
+            candidate_source_id = candidate_source_id[len("collab_"):]
+        if _claim_reel(candidate_source_id, aliases={candidate_source_id}, owner=account_id):
+            asset, source_id = candidate, candidate_source_id
+            break
+        log.info("Queued Reel %s is already claimed by another account; trying the next asset.",
+                 candidate_source_id)
+        global_ids.add(candidate_source_id)
     if asset is None:
         log.info("Queue empty for %s: falling back to automatic Reel discovery, face replacement, and publishing.", queue_tag)
         # Queue assets always take precedence. When none are available, require the
@@ -825,9 +855,6 @@ def run_queue_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
         live_config = Config.from_env(live=True)
         return run_pipeline(live_config, history_path)
 
-    source_id = Path(str(asset["name"])).stem
-    if source_id.casefold().startswith("collab_"):
-        source_id = source_id[len("collab_"):]
     video_url = str(asset["browser_download_url"])
     next_number = int(history.get("published_count", len(history.get("posted", [])))) + 1
     collab_slot = is_collab_post(next_number - 1)
@@ -835,22 +862,29 @@ def run_queue_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
         is_collab=collab_slot, seed=str(asset.get("label") or ""), post_number=next_number,
         persona=os.getenv("ACCOUNT_PERSONA", "")
     )
-    container_id = create_ig_reel_container(c, video_url, caption)
-    wait_for_ig_container(c, container_id)
-    post_id = publish_ig_reel(c, container_id)
+    publish_attempted = False
+    try:
+        container_id = create_ig_reel_container(c, video_url, caption)
+        wait_for_ig_container(c, container_id)
+        publish_attempted = True
+        post_id = publish_ig_reel(c, container_id)
 
-    # Persist the published media ID before cleanup so a cleanup interruption
-    # cannot make the same queued Reel eligible for another publication.
-    history["posted"].append({
-        "source_id": source_id,
-        "source_reel_url": video_url,
-        "instagram_media_id": post_id,
-        "posted_at": datetime.now(timezone.utc).isoformat(),
-        "queue_asset_id": str(asset["id"]),
-        "content_mode": "brand_collab" if collab_slot else "viral_aesthetic",
-    })
-    history["published_count"] = next_number
-    save_history(history, history_path)
+        # Persist the published media ID before cleanup so a cleanup interruption
+        # cannot make the same queued Reel eligible for another publication.
+        history["posted"].append({
+            "source_id": source_id,
+            "source_reel_url": video_url,
+            "instagram_media_id": post_id,
+            "posted_at": datetime.now(timezone.utc).isoformat(),
+            "queue_asset_id": str(asset["id"]),
+            "content_mode": "brand_collab" if collab_slot else "viral_aesthetic",
+        })
+        history["published_count"] = next_number
+        save_history(history, history_path)
+    except Exception:
+        if not publish_attempted:
+            _release_reel_claim(source_id, aliases={source_id}, owner=account_id)
+        raise
 
     # Publish success is authoritative; cleanup is best-effort and never rolls it back.
     try:
@@ -906,7 +940,11 @@ def _load_shared_discovery() -> list[dict[str, Any]] | None:
 def discover_reels(path: Path) -> None:
     """Write one allowlisted discovery snapshot for the current workflow run."""
     c = Config.from_env(live=False)
-    posted = _all_history_source_ids({})
+    posted = _exclusion_keys(_all_history_source_ids({}))
+    try:
+        posted |= _load_claim_ids()
+    except PipelineError as exc:
+        log.warning("Shared discovery could not read the claim ledger; continuing without it: %s", exc)
     candidates: list[dict[str, Any]] = []
     try:
         raw_items = fetch_trending_reels(c, rotation_index=0, posted_ids=posted)
@@ -1062,6 +1100,43 @@ def _require_audible_audio(path: Path, label: str = "Candidate Reel") -> None:
         raise PipelineError(NO_AUDIBLE_AUDIO_MESSAGE)
 
 
+def _probe_reel_audible(media_url: str, ffmpeg: str | None = None) -> bool:
+    """Return True only when a remote Reel has an audible mean audio level."""
+    parsed = urlparse(str(media_url or "").strip())
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    executable = ffmpeg or shutil.which("ffmpeg")
+    if not executable:
+        raise PipelineError("ffmpeg is required to verify Reel audio. Install FFmpeg.")
+    for attempt in range(2):
+        try:
+            result = subprocess.run(
+                [executable, "-hide_banner", "-nostats",
+                 "-user_agent", DOWNLOAD_HEADERS["User-Agent"],
+                 "-rw_timeout", str(FFPROBE_TIMEOUT_SECONDS * 1_000_000),
+                 "-protocol_whitelist", "https,tls,tcp,crypto",
+                 "-i", str(media_url).strip(), "-vn", "-map", "0:a:0?",
+                 "-af", "volumedetect", "-f", "null", "-"],
+                capture_output=True, text=True, timeout=FFPROBE_TIMEOUT_SECONDS + 20, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            if attempt == 0:
+                time.sleep(1.0)
+                continue
+            return False
+        match = re.search(r"mean_volume:\s*(-?(?:inf|\d+(?:\.\d+)?))\s*dB",
+                          result.stderr or "", re.IGNORECASE)
+        if match:
+            try:
+                value = float(match.group(1))
+            except ValueError:
+                value = float("nan")
+            return math.isfinite(value) and value > AUDIO_MEAN_VOLUME_MIN_DB
+        if attempt == 0:
+            time.sleep(1.0)
+    return False
+
+
 def _resolve_permalink_video(permalink: str) -> str:
     """Resolve a public Instagram Reel permalink to a direct HTTPS MP4 URL with yt-dlp."""
     if not _instagram_shortcode_from_permalink(permalink):
@@ -1184,6 +1259,13 @@ def _graph_error_is_transient(status_code: int, payload: Any) -> bool:
     return False
 
 
+def _business_discovery_fields(username: str, cursor: str | None = None) -> str:
+    media_fields = ("id,permalink,media_type,media_product_type,media_url,"
+                    "thumbnail_url,caption,like_count,comments_count,timestamp")
+    edge = f"media.after({cursor}).limit({DISCOVERY_PAGE_SIZE})" if cursor else f"media.limit({DISCOVERY_PAGE_SIZE})"
+    return f"business_discovery.username({username}){{{edge}{{{media_fields}}}}}"
+
+
 def _fetch_business_discovery(c: Config, rotation_index: int = 0,
                               posted_ids: set[str] | None = None) -> list[dict[str, Any]]:
     if not c.ig_user_id or not c.ig_access_token:
@@ -1192,119 +1274,153 @@ def _fetch_business_discovery(c: Config, rotation_index: int = 0,
         raise PipelineError("Business Discovery requires a Facebook Login token with Instagram permissions.")
     if not re.fullmatch(r"[0-9]+", c.ig_user_id):
         raise PipelineError("Instagram discovery requires a numeric IG_USER_ID.")
-    posted_ids = posted_ids or set()
+    excluded_ids = {str(value).strip().casefold() for value in (posted_ids or set())
+                    if str(value).strip()}
     names = c.reel_usernames
     start = rotation_index % len(names)
+    target = max(1, int(DISCOVERY_TARGET_ITEMS))
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
     ytdlp_state = {"consecutive_failures": 0, "disabled": False}
     for username in names[start:] + names[:start]:
-        fields = (f"business_discovery.username({username})"
-                  "{media.limit(25){id,permalink,media_type,media_product_type,media_url,"
-                  "thumbnail_url,caption,like_count,comments_count,timestamp}}")
-        response = None
-        payload = {}
-        for attempt in range(4):
-            try:
-                response = requests.get(
-                    f"https://graph.facebook.com/{c.graph_version}/{c.ig_user_id}",
-                    params={"fields": fields},
-                    headers={"Authorization": f"Bearer {c.ig_access_token}"}, timeout=HTTP_TIMEOUT,
-                )
-                try:
-                    payload = response.json()
-                except ValueError:
-                    payload = {}
-            except requests.RequestException as exc:
-                response = None
-                payload = {}
-                if attempt == 3:
-                    log.warning("Business Discovery for %s failed after retries (%s); continuing.",
-                                username, type(exc).__name__)
-                    break
-                time.sleep((2.0, 6.0, 12.0)[attempt])
-                continue
-            if response.status_code == 200:
-                break
-            if _graph_error_is_transient(response.status_code, payload) and attempt < 3:
-                log.warning("Business Discovery for %s got transient HTTP %s; retrying (%d/3).",
-                            username, response.status_code, attempt + 1)
-                time.sleep((2.0, 6.0, 12.0)[attempt])
-                continue
+        if len(items) >= target:
             break
-        if response is None:
-            continue
-        if response.status_code != 200 or not isinstance(payload, dict):
-            error = payload.get("error", {}) if isinstance(payload, dict) else {}
-            error = error if isinstance(error, dict) else {}
-            message = str(error.get("message") or "no Meta error message")
-            for secret in (c.ig_access_token,):
-                if secret:
-                    message = message.replace(secret, "<redacted>")
-            message = re.sub(r"https?://\S+", "<url>", " ".join(message.split()))[:500]
-            log.warning("Business Discovery for %s failed (HTTP %s, code=%s, subcode=%s): %s; continuing.",
-                        username, response.status_code, error.get("code"), error.get("error_subcode"), message)
-            continue
-        discovery = payload.get("business_discovery")
-        media = discovery.get("media") if isinstance(discovery, dict) else None
-        records = media.get("data") if isinstance(media, dict) else None
-        if not isinstance(records, list):
-            log.warning("Business Discovery returned no media for %s; continuing.", username)
-            continue
-        normalized = []
-        for record in records:
-            item = _normalize_business_media(record, username)
-            if not item:
-                continue
-            identifiers = {item["id"], item["shortCode"]}
-            if identifiers & (posted_ids | seen):
-                continue
-            seen.update(identifiers)
-            normalized.append(item)
-        missing_video = [item for item in normalized if not item.get("videoUrl")]
-        if missing_video and not ytdlp_state["disabled"]:
-            # Meta omits media_url for Reels; resolve those from public permalinks in
-            # small batches. If the runner is blocked from anonymous yt-dlp lookups,
-            # stop early rather than retrying every remaining permalink.
-            for start_index in range(0, len(missing_video), 3):
-                if ytdlp_state["disabled"]:
+        cursor = None
+        used_cursors: set[str] = set()
+        for page_index in range(DISCOVERY_MAX_PAGES):
+            if len(items) >= target:
+                break
+            fields = _business_discovery_fields(username, cursor)
+            response = None
+            payload = {}
+            for attempt in range(4):
+                try:
+                    response = requests.get(
+                        f"https://graph.facebook.com/{c.graph_version}/{c.ig_user_id}",
+                        params={"fields": fields},
+                        headers={"Authorization": f"Bearer {c.ig_access_token}"}, timeout=HTTP_TIMEOUT,
+                    )
+                    try:
+                        payload = response.json()
+                    except ValueError:
+                        payload = {}
+                except requests.RequestException as exc:
+                    response = None
+                    payload = {}
+                    if attempt == 3:
+                        log.warning("Business Discovery for %s failed after retries (%s); continuing.",
+                                    username, type(exc).__name__)
+                        break
+                    time.sleep((2.0, 6.0, 12.0)[attempt])
+                    continue
+                if response.status_code == 200:
                     break
-                batch = missing_video[start_index:start_index + 3]
-                with ThreadPoolExecutor(max_workers=3) as executor:
-                    resolved_urls = list(executor.map(
-                        _resolve_permalink_or_empty,
-                        (item.get("permalink") or item.get("url") or "" for item in batch),
-                    ))
-                for item, url in zip(batch, resolved_urls):
-                    if url:
-                        item["videoUrl"] = url
-                        ytdlp_state["consecutive_failures"] = 0
-                    else:
-                        ytdlp_state["consecutive_failures"] += 1
-                        if (ytdlp_state["consecutive_failures"] >= YTDLP_FAILURE_LIMIT
-                                and not ytdlp_state["disabled"]):
-                            ytdlp_state["disabled"] = True
-                            log.warning("yt-dlp failed %d consecutive Reels; skipping remaining "
-                                        "permalink resolutions for this discovery pass.", YTDLP_FAILURE_LIMIT)
-                            break
-        if missing_video:
-            for item in missing_video:
-                if not item.get("videoUrl"):
-                    log.warning("Business Discovery could not resolve Reel %s from its permalink; continuing.",
-                                item["id"])
-            normalized = [item for item in normalized if item.get("videoUrl")]
-        count = 0
-        # Probe concurrently with a small bound so one slow CDN cannot stall discovery.
-        if normalized:
-            with ThreadPoolExecutor(max_workers=4) as executor:
-                durations = executor.map(_probe_reel_duration, (item["videoUrl"] for item in normalized))
+                if _graph_error_is_transient(response.status_code, payload) and attempt < 3:
+                    log.warning("Business Discovery for %s got transient HTTP %s; retrying (%d/3).",
+                                username, response.status_code, attempt + 1)
+                    time.sleep((2.0, 6.0, 12.0)[attempt])
+                    continue
+                break
+            if response is None:
+                break
+            if response.status_code != 200 or not isinstance(payload, dict):
+                error = payload.get("error", {}) if isinstance(payload, dict) else {}
+                error = error if isinstance(error, dict) else {}
+                message = str(error.get("message") or "no Meta error message")
+                for secret in (c.ig_access_token,):
+                    if secret:
+                        message = message.replace(secret, "<redacted>")
+                message = re.sub(r"https?://\S+", "<url>", " ".join(message.split()))[:500]
+                log.warning("Business Discovery for %s failed (HTTP %s, code=%s, subcode=%s): %s; continuing.",
+                            username, response.status_code, error.get("code"), error.get("error_subcode"), message)
+                break
+            discovery = payload.get("business_discovery")
+            media = discovery.get("media") if isinstance(discovery, dict) else None
+            records = media.get("data") if isinstance(media, dict) else None
+            if not isinstance(records, list):
+                log.warning("Business Discovery returned no media for %s; continuing.", username)
+                break
+            normalized = []
+            for record in records:
+                item = _normalize_business_media(record, username)
+                if not item:
+                    continue
+                identifiers = _item_identifiers(item)
+                if identifiers & (excluded_ids | seen):
+                    continue
+                seen.update(identifiers)
+                normalized.append(item)
+            # Stop probing beyond the remaining need plus a small buffer; the
+            # next page/cursor continues if too many records are unusable.
+            normalized = normalized[:max(0, target - len(items)) + DISCOVERY_PROBE_BUFFER]
+            missing_video = [item for item in normalized if not item.get("videoUrl")]
+            if missing_video and not ytdlp_state["disabled"]:
+                # Meta omits media_url for Reels; resolve those from public permalinks in
+                # small batches. If the runner is blocked from anonymous yt-dlp lookups,
+                # stop early rather than retrying every remaining permalink.
+                for start_index in range(0, len(missing_video), 3):
+                    if ytdlp_state["disabled"]:
+                        break
+                    batch = missing_video[start_index:start_index + 3]
+                    with ThreadPoolExecutor(max_workers=3) as executor:
+                        resolved_urls = list(executor.map(
+                            _resolve_permalink_or_empty,
+                            (item.get("permalink") or item.get("url") or "" for item in batch),
+                        ))
+                    for item, url in zip(batch, resolved_urls):
+                        if url:
+                            item["videoUrl"] = url
+                            ytdlp_state["consecutive_failures"] = 0
+                        else:
+                            ytdlp_state["consecutive_failures"] += 1
+                            if (ytdlp_state["consecutive_failures"] >= YTDLP_FAILURE_LIMIT
+                                    and not ytdlp_state["disabled"]):
+                                ytdlp_state["disabled"] = True
+                                log.warning("yt-dlp failed %d consecutive Reels; skipping remaining "
+                                            "permalink resolutions for this discovery pass.", YTDLP_FAILURE_LIMIT)
+                                break
+            if missing_video:
+                for item in missing_video:
+                    if not item.get("videoUrl"):
+                        log.warning("Business Discovery could not resolve Reel %s from its permalink; continuing.",
+                                    item["id"])
+                normalized = [item for item in normalized if item.get("videoUrl")]
+            count = 0
+            # Probe duration and audible audio concurrently with a small bound so
+            # one slow CDN cannot stall deep paginated discovery.
+            if normalized:
+                with ThreadPoolExecutor(max_workers=4) as executor:
+                    durations = list(executor.map(
+                        _probe_reel_duration, (item["videoUrl"] for item in normalized)))
+                duration_ok = []
                 for item, duration in zip(normalized, durations):
                     if duration is None or duration < 1 or duration > MAX_REEL_SECONDS:
+                        continue
+                    duration_ok.append((item, duration))
+                audible_flags: list[bool] = []
+                if duration_ok:
+                    with ThreadPoolExecutor(max_workers=4) as executor:
+                        audible_flags = list(executor.map(
+                            _probe_reel_audible, (item["videoUrl"] for item, _ in duration_ok)))
+                for (item, duration), audible in zip(duration_ok, audible_flags):
+                    if len(items) >= target:
+                        break
+                    if not audible:
+                        log.info("Business Discovery skipped Reel %s: no audible audio track.", item["id"])
                         continue
                     item["videoDuration"] = duration
                     items.append(item)
                     count += 1
-        log.info("Business Discovery found %d eligible videos for %s.", count, username)
+            if count:
+                log.info("Business Discovery found %d eligible audible videos for %s (page %d).",
+                         count, username, page_index + 1)
+            paging = media.get("paging") if isinstance(media, dict) else None
+            cursors = paging.get("cursors") if isinstance(paging, dict) else None
+            after = str(cursors.get("after") or "").strip() if isinstance(cursors, dict) else ""
+            if not after or after in used_cursors or not re.fullmatch(r"[A-Za-z0-9_\-+/=]+", after):
+                break
+            used_cursors.add(after)
+            cursor = after
     return items
 
 
@@ -1321,6 +1437,62 @@ def _discovery_item_key(item: dict[str, Any]) -> str:
         return value.casefold()
     native_id = first(item, ("id", "pk", "mediaId", "media_id"))
     return str(native_id).casefold() if native_id else ""
+
+
+def _item_identifiers(item: dict[str, Any]) -> set[str]:
+    """Return every canonical identifier for one discovery record (casefolded)."""
+    if not isinstance(item, dict):
+        return set()
+    identifiers: set[str] = set()
+    for key in ("shortCode", "shortcode", "short_code", "code",
+                "id", "pk", "mediaId", "media_id"):
+        value = item.get(key)
+        if value not in (None, ""):
+            text = str(value).strip().casefold()
+            if text:
+                identifiers.add(text)
+    for key in ("url", "permalink", "postUrl", "post_url", "shortcodeUrl", "shortcode_url"):
+        value = item.get(key)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        shortcode = _instagram_shortcode_from_permalink(value)
+        if shortcode:
+            identifiers.add(shortcode.casefold())
+            continue
+        parsed = urlparse(value.strip())
+        # Never store signed CDN/media URLs in the shared ledger; only public
+        # Instagram permalinks are stable cross-account identifiers.
+        if (parsed.hostname or "").casefold() in {"instagram.com", "www.instagram.com"}:
+            direct = value.strip().split("?", 1)[0].rstrip("/").casefold()
+            if direct:
+                identifiers.add(direct)
+    primary = _discovery_item_key(item)
+    if primary:
+        identifiers.add(primary)
+    return identifiers
+
+
+def _reel_aliases(reel: dict[str, Any]) -> set[str]:
+    """Return every identifier a selected candidate could be known by."""
+    aliases = _item_identifiers(reel.get("raw") if isinstance(reel.get("raw"), dict) else {})
+    raw = reel.get("raw") if isinstance(reel.get("raw"), dict) else {}
+    permalink = reel.get("permalink") or raw.get("permalink") or raw.get("url") or ""
+    for value in (reel.get("id"), permalink):
+        if value in (None, ""):
+            continue
+        text = str(value).strip()
+        if not text:
+            continue
+        shortcode = _instagram_shortcode_from_permalink(text)
+        if shortcode:
+            aliases.add(shortcode.casefold())
+        elif not text.lower().startswith(("http://", "https://")):
+            aliases.add(text.rstrip("/").casefold())
+    return {alias for alias in aliases if alias}
+
+
+def _exclusion_keys(values: set[str] | None) -> set[str]:
+    return {str(value).strip().casefold() for value in (values or ()) if str(value).strip()}
 
 
 def _dedupe_discovery_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1434,15 +1606,23 @@ def _rotate_candidates_for_account(candidates: list[dict[str, Any]]) -> list[dic
 
 def _account_discovery_candidates(c: Config, shared_items: list[dict[str, Any]] | None,
                                   posted: set[str], rotation_index: int, *,
-                                  local_posted: set[str] | None = None) -> list[dict[str, Any]]:
-    """Use the shared pool first, then account-local reuse and a fresh Meta refresh."""
-    def select(items: list[dict[str, Any]], excluded: set[str]) -> list[dict[str, Any]]:
-        normalized = filter_creator_reels(_dedupe_discovery_items(items), c.reel_usernames)
+                                  excluded: set[str] | None = None) -> list[dict[str, Any]]:
+    """Select Reels never posted or claimed by any account; never reuse a Reel.
+
+    ``posted`` carries IDs already posted/skipped globally (and any active
+    cross-account claims). ``excluded`` adds extra exclusions for the current
+    run, such as candidates already tried or lost to another account's claim.
+    """
+    def select(items: list[dict[str, Any]], excluded_ids: set[str]) -> list[dict[str, Any]]:
+        excluded_keys = _exclusion_keys(excluded_ids)
+        fresh = [item for item in (items or [])
+                 if isinstance(item, dict) and not (_item_identifiers(item) & excluded_keys)]
+        normalized = filter_creator_reels(_dedupe_discovery_items(fresh), c.reel_usernames)
         # Metadata-rank without network first, start at this account's rotated
         # position, then verify only the URLs needed to fill five candidates.
         # This keeps a large shared pool cheap and spreads parallel accounts.
         ranked = choose_reel_candidates(
-            normalized, excluded, limit=max(1, len(normalized)), validate_url=False
+            normalized, excluded_keys, limit=max(1, len(normalized)), validate_url=False
         )
         if not ranked:
             return []
@@ -1450,54 +1630,46 @@ def _account_discovery_candidates(c: Config, shared_items: list[dict[str, Any]] 
         for candidate in _rotate_candidates_for_account(ranked):
             if len(selected) >= MAX_SWAP_CANDIDATES:
                 break
+            if _item_identifiers(candidate.get("raw") if isinstance(candidate.get("raw"), dict) else {}) & excluded_keys:
+                continue
             try:
                 verified = reel_selection.choose_reels(
-                    [candidate["raw"]], excluded, limit=1, validate_url=True
+                    [candidate["raw"]], excluded_keys, limit=1, validate_url=True
                 )[0]
             except ValueError:
+                continue
+            if _reel_aliases(verified) & excluded_keys:
                 continue
             selected.append(verified)
         return selected
 
-    def local_reuse(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if local_posted is None:
-            return []
-        reused = select(items, local_posted)
-        if reused:
-            # The global unposted pool can be smaller than ten accounts on an
-            # eight-creator allowlist. Reuse is still unique per account.
-            log.warning("Global Reel pool exhausted; selected %d candidate(s) unique to this account only.",
-                        len(reused))
-        return reused
-
+    all_excluded = set(posted or ()) | set(excluded or ())
     candidates: list[dict[str, Any]] = []
     if shared_items is not None:
-        candidates = select(shared_items, posted)
+        candidates = select(shared_items, all_excluded)
         log.info("Shared discovery supplied %d eligible candidates.", len(candidates))
         if not candidates:
-            candidates = local_reuse(shared_items)
-        if not candidates:
-            log.info("Shared discovery has no candidate left for this account; refreshing Meta Business Discovery.")
+            log.info("Shared discovery has no globally unposted candidate left for this account; "
+                     "refreshing Meta Business Discovery.")
             fresh_items = filter_creator_reels(
-                _dedupe_discovery_items(_fetch_business_discovery(c, rotation_index, posted)),
+                _dedupe_discovery_items(
+                    _fetch_business_discovery(c, rotation_index, _exclusion_keys(all_excluded))
+                ),
                 c.reel_usernames,
             )
-            candidates = select(fresh_items, posted)
+            candidates = select(fresh_items, all_excluded)
             log.info("Per-account Meta refresh supplied %d eligible candidates.", len(candidates))
-            if not candidates:
-                candidates = local_reuse(fresh_items)
         return candidates
 
     if os.getenv("SHARED_DISCOVERY_FAILED", "").lower() == "true":
         raise PipelineError("Shared discovery failed; refusing repeated per-account discovery requests.")
     feed_items = filter_creator_reels(
-        _dedupe_discovery_items(fetch_trending_reels(c, rotation_index, posted)),
+        _dedupe_discovery_items(
+            fetch_trending_reels(c, rotation_index, _exclusion_keys(all_excluded))
+        ),
         c.reel_usernames,
     )
-    candidates = select(feed_items, posted)
-    if not candidates:
-        candidates = local_reuse(feed_items)
-    return candidates
+    return select(feed_items, all_excluded)
 
 def clean_caption(caption: str, fallback: str = "New reel ✨ #reels") -> str:
     cleaned = re.sub(r"(?<![\w.])@[A-Za-z0-9._]+[!?,;:]?", "", str(caption or ""))
@@ -1598,6 +1770,254 @@ def _all_history_source_ids(history: dict[str, Any], directory: Path = BASE_DIR)
     for path in sorted(directory.glob("history*.json")):
         seen.update(_history_source_ids(load_history(path)))
     return seen
+
+def _claim_account_id() -> str:
+    return os.getenv("ACCOUNT_ID", "account_1").strip() or "account_1"
+
+
+def _claims_local_path() -> Path | None:
+    value = os.getenv("REEL_CLAIMS_PATH", "").strip()
+    return Path(value) if value else None
+
+
+def _claims_token() -> str:
+    return (os.getenv("REPO_PAT", "") or os.getenv("GITHUB_TOKEN", "")).strip()
+
+
+def _claims_remote_enabled() -> bool:
+    return (os.getenv("GITHUB_ACTIONS", "").strip().lower() == "true"
+            and bool(_claims_token()))
+
+
+def _empty_claims_ledger() -> dict[str, Any]:
+    return {"version": 1, "claims": {}}
+
+
+def _parse_claims_ledger(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict) and isinstance(raw.get("claims"), dict):
+        claims = {str(key).casefold(): dict(record) for key, record in raw["claims"].items()
+                  if isinstance(record, dict)}
+        return {"version": 1, "claims": claims}
+    return _empty_claims_ledger()
+
+
+def _prune_claims_ledger(ledger: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
+    now = now or datetime.now(timezone.utc)
+    active: dict[str, dict[str, Any]] = {}
+    for key, record in (ledger.get("claims") or {}).items():
+        if not isinstance(record, dict):
+            continue
+        try:
+            expires = datetime.fromisoformat(str(record.get("expires_at", "")).replace("Z", "+00:00"))
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            continue
+        if expires > now:
+            active[str(key).casefold()] = record
+    return {"version": 1, "claims": active}
+
+
+def _claims_api_headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def _claims_remote_url() -> str:
+    return (f"{GITHUB_API_BASE}/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}"
+            f"/contents/{REEL_CLAIMS_FILENAME}")
+
+
+def _read_claims_remote() -> tuple[dict[str, Any], str | None]:
+    response = None
+    for attempt in range(4):
+        try:
+            response = requests.get(_claims_remote_url(), headers=_claims_api_headers(_claims_token()),
+                                    params={"ref": "main"}, timeout=HTTP_TIMEOUT)
+        except requests.RequestException as exc:
+            if attempt == 3:
+                raise PipelineError("Could not read Reel claim ledger (network error).") from exc
+            time.sleep((0.5, 1.5, 3.0)[attempt])
+            continue
+        if response.status_code in {500, 502, 503, 504} and attempt < 3:
+            time.sleep((0.5, 1.5, 3.0)[attempt])
+            continue
+        break
+    if response is None:
+        raise PipelineError("Could not read Reel claim ledger.")
+    if response.status_code == 404:
+        return _empty_claims_ledger(), None
+    if response.status_code != 200:
+        raise PipelineError(f"Could not read Reel claim ledger (HTTP {response.status_code}).")
+    payload = response.json()
+    if not isinstance(payload, dict):
+        raise PipelineError("Reel claim ledger response was invalid.")
+    content = str(payload.get("content") or "").replace("\n", "")
+    raw: Any = _empty_claims_ledger()
+    if content:
+        try:
+            raw = json.loads(base64.b64decode(content).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise PipelineError("Reel claim ledger is corrupt.") from exc
+    return _parse_claims_ledger(raw), (str(payload.get("sha") or "") or None)
+
+
+def _write_claims_remote(ledger: dict[str, Any], sha: str | None) -> bool:
+    body = json.dumps(ledger, ensure_ascii=True, indent=2, sort_keys=True) + "\n"
+    payload: dict[str, Any] = {
+        "message": "Update Reel uniqueness claim ledger",
+        "content": base64.b64encode(body.encode("utf-8")).decode("ascii"),
+        "branch": "main",
+    }
+    if sha:
+        payload["sha"] = sha
+    response = None
+    for attempt in range(4):
+        try:
+            response = requests.put(_claims_remote_url(), headers=_claims_api_headers(_claims_token()),
+                                    json=payload, timeout=HTTP_TIMEOUT)
+        except requests.RequestException as exc:
+            if attempt == 3:
+                raise PipelineError("Could not update Reel claim ledger (network error).") from exc
+            time.sleep((0.5, 1.5, 3.0)[attempt])
+            continue
+        if response.status_code in {500, 502, 503, 504} and attempt < 3:
+            time.sleep((0.5, 1.5, 3.0)[attempt])
+            continue
+        break
+    if response is None:
+        raise PipelineError("Could not update Reel claim ledger.")
+    if response.status_code in (200, 201):
+        return True
+    if response.status_code in (404, 409, 422):
+        # Another account changed the ledger between read and write.
+        return False
+    raise PipelineError(f"Could not update Reel claim ledger (HTTP {response.status_code}).")
+
+
+def _read_claims_local(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return _empty_claims_ledger()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PipelineError("Reel claim ledger is corrupt.") from exc
+    return _parse_claims_ledger(raw)
+
+
+def _write_claims_local(path: Path, ledger: dict[str, Any]) -> bool:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(ledger, ensure_ascii=True, indent=2, sort_keys=True) + "\n",
+                         encoding="utf-8")
+    os.replace(temporary, path)
+    return True
+
+
+def _read_claims_ledger() -> tuple[dict[str, Any], str | None]:
+    path = _claims_local_path()
+    if path is not None:
+        return _prune_claims_ledger(_read_claims_local(path)), None
+    if _claims_remote_enabled():
+        ledger, sha = _read_claims_remote()
+        return _prune_claims_ledger(ledger), sha
+    return _empty_claims_ledger(), None
+
+
+def _write_claims_ledger(ledger: dict[str, Any], sha: str | None) -> bool:
+    path = _claims_local_path()
+    if path is not None:
+        return _write_claims_local(path, ledger)
+    return _write_claims_remote(ledger, sha)
+
+
+def _load_claim_ids() -> set[str]:
+    """Return all active cross-account claim identifiers, or raise when unreadable."""
+    ledger, _ = _read_claims_ledger()
+    identifiers: set[str] = set()
+    for key, record in (ledger.get("claims") or {}).items():
+        identifiers.add(str(key).casefold())
+        for alias in record.get("aliases", []) or []:
+            if alias:
+                identifiers.add(str(alias).casefold())
+        if record.get("reel_id"):
+            identifiers.add(str(record["reel_id"]).casefold())
+    return identifiers
+
+
+def _claim_reel(reel_id: str, aliases: set[str] | None = None,
+                owner: str | None = None) -> bool:
+    """Atomically claim a Reel for one account. Returns False if another owns it."""
+    keys: list[str] = []
+    for value in (reel_id, *(aliases or ())):
+        text = str(value or "").strip().casefold()
+        if text and text not in keys:
+            keys.append(text)
+    if not keys:
+        raise PipelineError("Cannot claim a Reel without an identifier.")
+    if _claims_local_path() is None and not _claims_remote_enabled():
+        # Local single-process runs rely on the shared history files alone.
+        return True
+    owner = (owner or _claim_account_id()).strip() or "account_1"
+    for attempt in range(10):
+        ledger, sha = _read_claims_ledger()
+        claims = ledger.setdefault("claims", {})
+        existing = next((claims[key] for key in keys if key in claims), None)
+        if existing is not None:
+            if str(existing.get("owner") or "") == owner:
+                return True
+            return False
+        now = datetime.now(timezone.utc)
+        record = {
+            "reel_id": str(reel_id),
+            "aliases": keys,
+            "owner": owner,
+            "claimed_at": now.isoformat(),
+            "expires_at": (now + timedelta(hours=REEL_CLAIM_TTL_HOURS)).isoformat(),
+        }
+        for key in keys:
+            claims[key] = record
+        if _write_claims_ledger(ledger, sha):
+            return True
+        time.sleep((0.2, 0.5, 1.0, 2.0)[min(attempt, 3)])
+    raise PipelineError("Could not record cross-account Reel claim after retries.")
+
+
+def _release_reel_claim(reel_id: str, aliases: set[str] | None = None,
+                        owner: str | None = None) -> None:
+    """Best-effort release for Reels that failed transiently and were not posted."""
+    keys = [str(value or "").strip().casefold() for value in (reel_id, *(aliases or ()))]
+    keys = [key for key in dict.fromkeys(keys) if key]
+    if not keys:
+        return
+    if _claims_local_path() is None and not _claims_remote_enabled():
+        return
+    owner = (owner or _claim_account_id()).strip() or "account_1"
+    for attempt in range(5):
+        try:
+            ledger, sha = _read_claims_ledger()
+            claims = ledger.get("claims") or {}
+            record = next((claims[key] for key in keys if key in claims), None)
+            if record is None:
+                return
+            if owner and str(record.get("owner") or "") != owner:
+                return
+            remove_keys = set(keys)
+            remove_keys.update(str(alias).casefold() for alias in record.get("aliases", []) or [] if alias)
+            if record.get("reel_id"):
+                remove_keys.add(str(record["reel_id"]).casefold())
+            for key in remove_keys:
+                claims.pop(key, None)
+            if _write_claims_ledger(ledger, sha):
+                return
+        except (PipelineError, OSError, ValueError, requests.RequestException) as exc:
+            log.warning("Reel claim release attempt %d failed: %s", attempt + 1, exc)
+        time.sleep((0.2, 0.5, 1.0, 2.0)[min(attempt, 3)])
+    log.warning("Could not release Reel claim %s; it will expire automatically.", reel_id)
+
 
 def _record_swap_skip(history: dict[str, Any], reel: dict[str, Any], error: Exception) -> None:
     if not _is_permanent_content_rejection(error):
@@ -1798,7 +2218,8 @@ def _local_worker_api_base(c: Config) -> str:
 
 def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
               caption: str = "", identity_image_path: Path | None = None,
-              hf_token_index: int = 0, hf_token_index_callback: Any = None) -> str:
+              hf_token_index: int = 0, hf_token_index_callback: Any = None,
+              account_id: str = "", reel_id: str = "") -> str:
     """Run full-body generation, motion transfer, then face lock/fallback."""
     c = c or Config.from_env(live=True)
     validate_https(video_url, "source video URL")
@@ -1832,7 +2253,7 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
                                        mimetypes.guess_type(face_path.name)[0] or "application/octet-stream"),
                         "original_audio_file": (source_video.name, audio_file, "video/mp4"),
                     },
-                    data={"caption": caption},
+                    data={"caption": caption, "account_id": account_id, "reel_id": reel_id},
                     timeout=(30, LOCAL_WORKER_TIMEOUT_SECONDS),
                 )
             if response.status_code >= 400:
@@ -2217,11 +2638,12 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     rotation_index = int(history.get("creator_rotation_index", 0)) % len(c.reel_usernames)
     history["creator_rotation_index"] = (rotation_index + 1) % len(c.reel_usernames)
     save_history(history, history_path)
-    local_posted = _history_source_ids(history)
     posted = _all_history_source_ids(history)
     shared_items = _load_shared_discovery()
+    account_id = _claim_account_id()
+    excluded_ids = _exclusion_keys(set(posted) | _load_claim_ids())
     candidates = _account_discovery_candidates(
-        c, shared_items, posted, rotation_index, local_posted=local_posted
+        c, shared_items, excluded_ids, rotation_index
     )
     if not candidates:
         raise PipelineError("No eligible unposted Reel from the eight selected creators.")
@@ -2230,49 +2652,84 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     quota_error: hf_pipeline.HFSpaceQuotaError | None = None
     swapped_url = ""
     caption = ""
+    attempted_ids: set[str] = set()
+    attempted_aliases: set[str] = set()
     work_root = BASE_DIR / "work"
     work_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="identity-cache-", dir=work_root) as identity_dir:
         identity_image = _prepare_identity_image(c.face_image_url, Path(identity_dir))
         log.info("Identity image is cached for this run and will be reused across Reel candidates.")
-        for index, reel in enumerate(candidates, start=1):
-            caption = clean_caption(reel["caption"])
-            log.info("Face-swap candidate %d/%d: Reel %s (%.2f seconds).",
-                     index, len(candidates), reel["id"], reel["duration"])
-            try:
-                source_media_url = video_url(reel["raw"]) or reel["url"]
-                swapped_url = swap_face(
-                    source_media_url, c.face_image_url, c, caption, identity_image_path=identity_image,
-                    hf_token_index=hf_token_index, hf_token_index_callback=persist_hf_token_index,
-                )
-            except (PipelineError, ValueError, RuntimeError, requests.RequestException) as exc:
-                if isinstance(exc, hf_pipeline.HFSpaceQuotaError):
-                    quota_error = exc
-                    log.error(
-                        "Hugging Face ZeroGPU quota is insufficient; stopping candidate retries: %s",
-                        exc,
-                    )
+        while candidates and selected is None and quota_error is None:
+            for reel in candidates:
+                if quota_error is not None:
                     break
-                if _is_permanent_content_rejection(exc):
-                    _record_swap_skip(history, reel, exc)
-                    posted.add(str(reel["id"]))
-                    save_history(history, history_path)
-                    log.warning("Reel %s permanently failed content quality; trying next candidate: %s",
-                                reel["id"], exc)
-                else:
-                    log.warning("Reel %s face-swap had a temporary processing/service failure; "
-                                "not recording it as skipped so it remains eligible next run: %s",
-                                reel["id"], exc)
-                continue
-            selected = reel
-            break
+                reel_key = str(reel["id"]).casefold()
+                if reel_key in attempted_ids:
+                    continue
+                aliases = _reel_aliases(reel)
+                if not _claim_reel(str(reel["id"]), aliases=aliases, owner=account_id):
+                    log.info("Reel %s is already claimed by another account; advancing.", reel["id"])
+                    excluded_ids.update(aliases)
+                    attempted_aliases.update(aliases)
+                    continue
+                attempted_ids.add(reel_key)
+                attempted_aliases.update(aliases)
+                caption = clean_caption(reel["caption"])
+                log.info("Face-swap candidate %d: Reel %s (%.2f seconds).",
+                         len(attempted_ids), reel["id"], reel["duration"])
+                try:
+                    source_media_url = video_url(reel["raw"]) or reel["url"]
+                    swapped_url = swap_face(
+                        source_media_url, c.face_image_url, c, caption,
+                        identity_image_path=identity_image,
+                        hf_token_index=hf_token_index,
+                        hf_token_index_callback=persist_hf_token_index,
+                        account_id=account_id, reel_id=str(reel["id"]),
+                    )
+                except (PipelineError, ValueError, RuntimeError, requests.RequestException) as exc:
+                    if isinstance(exc, hf_pipeline.HFSpaceQuotaError):
+                        _release_reel_claim(str(reel["id"]), aliases=aliases, owner=account_id)
+                        quota_error = exc
+                        log.error(
+                            "Hugging Face ZeroGPU quota is insufficient; stopping candidate retries: %s",
+                            exc,
+                        )
+                        break
+                    excluded_ids.update(aliases)
+                    if _is_permanent_content_rejection(exc):
+                        _record_swap_skip(history, reel, exc)
+                        posted.add(str(reel["id"]))
+                        save_history(history, history_path)
+                        log.warning("Reel %s permanently failed content quality; trying next candidate: %s",
+                                    reel["id"], exc)
+                    else:
+                        _release_reel_claim(str(reel["id"]), aliases=aliases, owner=account_id)
+                        log.warning("Reel %s face-swap had a temporary processing/service failure; "
+                                    "not recording it as skipped so it remains eligible next run: %s",
+                                    reel["id"], exc)
+                    continue
+                selected = reel
+                break
+            if selected is not None or quota_error is not None:
+                break
+            # Every candidate in this batch was claimed by another account or
+            # failed swap. Refresh against the live claim ledger and continue.
+            refresh_excluded = (set(posted) | _load_claim_ids()
+                                | excluded_ids | attempted_aliases)
+            new_candidates = _account_discovery_candidates(
+                c, shared_items, refresh_excluded, rotation_index
+            )
+            candidates = [item for item in new_candidates
+                          if str(item["id"]).casefold() not in attempted_ids]
+            if not candidates:
+                break
     if selected is None:
         if quota_error is not None:
             raise PipelineError(
                 f"{quota_error}. No Reel was published. Use an HF_TOKEN with enough ZeroGPU quota "
                 "for the motion Space, or configure HF_MOTION_SPACE_ID to a compatible Space."
             ) from quota_error
-        raise PipelineError(f"All {len(candidates)} eligible Reel candidates failed face-swap; nothing was published.")
+        raise PipelineError(f"All {len(attempted_ids)} eligible Reel candidates failed face-swap; nothing was published.")
     reel = selected
     next_number = int(history.get("published_count", len(history.get("posted", [])))) + 1
     collab_slot = is_collab_post(next_number - 1)

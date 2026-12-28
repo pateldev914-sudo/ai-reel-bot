@@ -40,6 +40,8 @@ class SwapRequest(BaseModel):
     image_url: HttpUrl
     public_base_url: HttpUrl
     caption: str = ''
+    account_id: str = ''
+    reel_id: str = ''
 
 def public_ip(value):
     return ipaddress.ip_address(value.split('%', 1)[0]).is_global
@@ -983,6 +985,284 @@ def _polish_frame(frame):
     return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
 
 
+# Deterministic per-account visual identity: every account gets its own outfit
+# palette and cinematic background grade while skin/face stay untouched.
+VISUAL_IDENTITY_PALETTES = (
+    # name, OpenCV hue shift (0..179), saturation scale, value contrast, value lift
+    ('emerald', 38, 1.12, 1.04, 2.0),
+    ('cobalt', 88, 1.16, 1.03, 1.0),
+    ('rose', -16, 1.10, 1.05, 2.0),
+    ('plum', -38, 1.15, 1.02, 1.0),
+    ('teal', 60, 1.08, 1.04, 2.0),
+    ('amber', -28, 1.12, 1.04, 2.0),
+    ('violet', 104, 1.14, 1.03, 1.0),
+    ('coral', -10, 1.10, 1.05, 2.0),
+    ('jade', 46, 1.10, 1.04, 2.0),
+    ('indigo', 98, 1.13, 1.03, 1.0),
+)
+VISUAL_SKIN_YCRCB_Y_MIN = 35
+VISUAL_SKIN_YCRCB_CR_MIN = 133
+VISUAL_SKIN_YCRCB_CR_MAX = 173
+VISUAL_SKIN_YCRCB_CB_MIN = 77
+VISUAL_SKIN_YCRCB_CB_MAX = 127
+VISUAL_SKIN_HSV_H_MAX = 25
+VISUAL_SKIN_HSV_H_WRAP_MIN = 160
+VISUAL_SKIN_HSV_S_MIN = 18
+VISUAL_SKIN_HSV_S_MAX = 190
+VISUAL_SKIN_HSV_V_MIN = 45
+VISUAL_SKIN_DILATE_PX = 5
+VISUAL_SKIN_FEATHER_SIGMA = 2.0
+VISUAL_BACKGROUND_FEATHER_SIGMA = 7.0
+VISUAL_OUTFIT_HUE_JITTER = 6.0
+VISUAL_OUTFIT_SATURATION_JITTER = 0.04
+VISUAL_BACKGROUND_TEMP_MAX = 0.16
+VISUAL_BACKGROUND_TINT_MAX = 0.12
+VISUAL_BACKGROUND_CONTRAST_MIN = 0.96
+VISUAL_BACKGROUND_CONTRAST_MAX = 1.08
+VISUAL_VIGNETTE_MIN = 0.12
+VISUAL_VIGNETTE_MAX = 0.22
+
+
+def _visual_unit(digest, offset):
+    """Map two digest bytes to a deterministic -1..1 float."""
+    value = int.from_bytes(digest[offset:offset + 2], 'big')
+    return (value / 65535.0) * 2.0 - 1.0
+
+
+def _visual_account_number(account_id):
+    digits = ''
+    for char in reversed(str(account_id or '').strip()):
+        if char.isdigit():
+            digits = char + digits
+        else:
+            break
+    return int(digits) if digits else 0
+
+
+def build_visual_identity(seed='', account_id=''):
+    """Deterministic per-account/reel look parameters (no global RNG state)."""
+    key = f"{str(account_id or '').strip().lower()}|{str(seed or '').strip()}"
+    digest = hashlib.sha256(key.encode('utf-8')).digest()
+    number = _visual_account_number(account_id)
+    if number > 0:
+        palette = VISUAL_IDENTITY_PALETTES[(number - 1) % len(VISUAL_IDENTITY_PALETTES)]
+    else:
+        palette = VISUAL_IDENTITY_PALETTES[digest[0] % len(VISUAL_IDENTITY_PALETTES)]
+    name, base_hue, base_saturation, base_contrast, base_lift = palette
+    hue_jitter = _visual_unit(digest, 1) * VISUAL_OUTFIT_HUE_JITTER
+    saturation_jitter = _visual_unit(digest, 3) * VISUAL_OUTFIT_SATURATION_JITTER
+    contrast_mix = (_visual_unit(digest, 9) + 1.0) * 0.5
+    vignette_mix = (_visual_unit(digest, 11) + 1.0) * 0.5
+    return {
+        'name': name,
+        'outfit_hue': int(round(base_hue + hue_jitter)) % 180,
+        'outfit_saturation': float(max(0.85, base_saturation + saturation_jitter)),
+        'outfit_contrast': float(base_contrast),
+        'outfit_lift': float(base_lift),
+        'background_temperature': float(_visual_unit(digest, 5) * VISUAL_BACKGROUND_TEMP_MAX),
+        'background_tint': float(_visual_unit(digest, 7) * VISUAL_BACKGROUND_TINT_MAX),
+        'background_contrast': float(
+            VISUAL_BACKGROUND_CONTRAST_MIN
+            + (VISUAL_BACKGROUND_CONTRAST_MAX - VISUAL_BACKGROUND_CONTRAST_MIN) * contrast_mix),
+        'background_lift': float(_visual_unit(digest, 13) * 3.0),
+        'vignette': float(VISUAL_VIGNETTE_MIN
+                          + (VISUAL_VIGNETTE_MAX - VISUAL_VIGNETTE_MIN) * vignette_mix),
+    }
+
+
+def _skin_protection_mask(frame, tracks=None):
+    """Feathered protection alpha (1 = natural skin/face, never recoloured).
+
+    Combines a YCrCb + HSV human-skin detector (hands, arms, any visible skin)
+    with tracked face contours and neck/upper-chest polygons so the face and
+    neck keep their original tone even where lighting defeats the detector.
+    """
+    height, width = frame.shape[:2]
+    ycrcb = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    y_ch, cr_ch, cb_ch = ycrcb[:, :, 0], ycrcb[:, :, 1], ycrcb[:, :, 2]
+    h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    ycc_skin = ((y_ch >= VISUAL_SKIN_YCRCB_Y_MIN)
+                & (cr_ch >= VISUAL_SKIN_YCRCB_CR_MIN) & (cr_ch <= VISUAL_SKIN_YCRCB_CR_MAX)
+                & (cb_ch >= VISUAL_SKIN_YCRCB_CB_MIN) & (cb_ch <= VISUAL_SKIN_YCRCB_CB_MAX))
+    hsv_skin = (((h_ch <= VISUAL_SKIN_HSV_H_MAX) | (h_ch >= VISUAL_SKIN_HSV_H_WRAP_MIN))
+                & (s_ch >= VISUAL_SKIN_HSV_S_MIN) & (s_ch <= VISUAL_SKIN_HSV_S_MAX)
+                & (v_ch >= VISUAL_SKIN_HSV_V_MIN))
+    skin = (ycc_skin & hsv_skin).astype(np.uint8) * 255
+    skin = cv2.morphologyEx(skin, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    skin = cv2.morphologyEx(skin, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    protected = skin
+    for track in tracks or ():
+        if not isinstance(track, dict):
+            continue
+        bbox = np.asarray(track.get('bbox', []), dtype=np.float32)
+        if bbox.shape == (4,) and np.isfinite(bbox).all():
+            x1, y1, x2, y2 = (float(value) for value in bbox)
+            face_w = max(x2 - x1, 1.0)
+            face_h = max(y2 - y1, 1.0)
+            neck = np.array([
+                [x1 + 0.24 * face_w, y2 - 0.20 * face_h],
+                [x2 - 0.24 * face_w, y2 - 0.20 * face_h],
+                [x2 + 0.08 * face_w, y2 + 0.52 * face_h],
+                [x1 - 0.08 * face_w, y2 + 0.52 * face_h],
+            ], dtype=np.int32)
+            cv2.fillConvexPoly(protected, neck, 255, lineType=cv2.LINE_AA)
+        face = SimpleNamespace(
+            bbox=track.get('bbox'),
+            kps=track.get('kps'),
+            landmark_2d_106=track.get('landmark_2d_106'),
+        )
+        protected = np.maximum(protected, _face_contour_mask(face, frame.shape))
+    binary = (protected > 0).astype(np.uint8) * 255
+    if VISUAL_SKIN_DILATE_PX > 0:
+        size = int(VISUAL_SKIN_DILATE_PX) * 2 + 1
+        binary = cv2.dilate(binary, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))
+    alpha = cv2.GaussianBlur(binary.astype(np.float32) / 255.0, (0, 0), VISUAL_SKIN_FEATHER_SIGMA)
+    # Blur only feathers outward beyond the dilated skin boundary; every pixel
+    # inside the detected skin/face region stays at full protection (zero shift).
+    alpha = np.maximum(alpha, (binary > 0).astype(np.float32))
+    return np.clip(alpha, 0.0, 1.0).astype(np.float32)
+
+
+def _subject_region_mask(shape, tracks=None):
+    """Soft central subject/torso silhouette (1 = subject, 0 = background)."""
+    height, width = shape[:2]
+    binary = np.zeros((height, width), dtype=np.uint8)
+    center_x = width * 0.5
+    top = height * 0.16
+    face_width = width * 0.46
+    boxes = []
+    for track in tracks or ():
+        if not isinstance(track, dict):
+            continue
+        bbox = np.asarray(track.get('bbox', []), dtype=np.float32)
+        if bbox.shape == (4,) and np.isfinite(bbox).all() and bbox[2] > bbox[0] and bbox[3] > bbox[1]:
+            boxes.append(bbox)
+    if boxes:
+        bbox = max(boxes, key=lambda box: float((box[2] - box[0]) * (box[3] - box[1])))
+        x1, y1, x2, y2 = (float(value) for value in bbox)
+        center_x = (x1 + x2) * 0.5
+        face_width = max(x2 - x1, 1.0)
+        face_height = max(y2 - y1, 1.0)
+        top = max(0.0, y1 - 0.35 * face_height)
+        cv2.ellipse(binary, (int(round(center_x)), int(round((y1 + y2) * 0.5))),
+                    (max(2, int(round(face_width * 0.72))), max(2, int(round(face_height * 0.72)))),
+                    0, 0, 360, 255, -1, cv2.LINE_AA)
+    shoulder_half = min(max(width * 0.20, face_width * 1.35), width * 0.48)
+    waist_half = min(width * 0.50, shoulder_half * 1.05)
+    shoulder_y = top + max(face_width * 0.35, height * 0.08)
+    torso = np.array([
+        [center_x - shoulder_half * 0.55, top],
+        [center_x + shoulder_half * 0.55, top],
+        [center_x + shoulder_half, shoulder_y],
+        [center_x + waist_half, height + 2],
+        [center_x - waist_half, height + 2],
+        [center_x - shoulder_half, shoulder_y],
+    ], dtype=np.int32)
+    cv2.fillConvexPoly(binary, torso, 255, lineType=cv2.LINE_AA)
+    soft = cv2.GaussianBlur(binary.astype(np.float32) / 255.0, (0, 0),
+                            VISUAL_BACKGROUND_FEATHER_SIGMA)
+    return np.clip(soft, 0.0, 1.0).astype(np.float32)
+
+
+def _shift_outfit_colors(frame, outfit_alpha, identity):
+    """Apply the per-account HSV outfit shift inside the feathered clothing mask."""
+    if outfit_alpha is None or float(np.max(outfit_alpha)) <= 1e-4:
+        return frame
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV).astype(np.float32)
+    hsv[:, :, 0] = np.mod(hsv[:, :, 0] + float(identity['outfit_hue']), 180.0)
+    hsv[:, :, 1] = np.clip(hsv[:, :, 1] * float(identity['outfit_saturation']), 0.0, 255.0)
+    value = hsv[:, :, 2]
+    value = ((value - 128.0) * float(identity['outfit_contrast'])
+             + 128.0 + float(identity['outfit_lift']))
+    hsv[:, :, 2] = np.clip(value, 0.0, 255.0)
+    shifted = cv2.cvtColor(np.clip(hsv, 0.0, 255.0).astype(np.uint8),
+                           cv2.COLOR_HSV2BGR).astype(np.float32)
+    alpha = outfit_alpha[:, :, None]
+    blended = frame.astype(np.float32) * (1.0 - alpha) + shifted * alpha
+    return np.clip(blended, 0.0, 255.0).astype(np.uint8)
+
+
+def _grade_background(frame, background_alpha, identity):
+    """Cinematic background temperature/tint, gentle contrast and vignette."""
+    if background_alpha is None or float(np.max(background_alpha)) <= 1e-4:
+        return frame
+    height, width = frame.shape[:2]
+    graded = frame.astype(np.float32)
+    temperature = float(identity['background_temperature'])
+    tint = float(identity['background_tint'])
+    graded[:, :, 0] *= 1.0 + 0.65 * tint - 0.55 * temperature
+    graded[:, :, 1] *= 1.0 - 0.35 * tint
+    graded[:, :, 2] *= 1.0 + 0.65 * tint + 0.80 * temperature
+    graded = ((graded - 127.5) * float(identity['background_contrast'])
+              + 127.5 + float(identity['background_lift']))
+    yy, xx = np.ogrid[:height, :width]
+    nx = (xx.astype(np.float32) - (width - 1) * 0.5) / max(width * 0.5, 1.0)
+    ny = (yy.astype(np.float32) - (height - 1) * 0.5) / max(height * 0.5, 1.0)
+    radius = np.sqrt(nx * nx + ny * ny)
+    falloff = np.clip((radius - 0.45) / 0.80, 0.0, 1.0)
+    graded *= (1.0 - float(identity['vignette']) * (falloff ** 1.5))[:, :, None]
+    alpha = background_alpha[:, :, None]
+    blended = frame.astype(np.float32) * (1.0 - alpha) + graded * alpha
+    return np.clip(blended, 0.0, 255.0).astype(np.uint8)
+
+
+def _restore_track_coordinates(tracks, shape):
+    """Map upright-frame tracks back into the restored output frame coordinates.
+
+    ``swap_video`` uprights a rolled frame for face swapping, then restores the
+    original orientation; the saved tracks still use the upright frame space.
+    """
+    height, width = shape[:2]
+    adjusted = []
+    for track in tracks or ():
+        if not isinstance(track, dict):
+            continue
+        angle = float(track.get('upright_angle', 0.0) or 0.0) % 360.0
+        if not math.isfinite(angle) or angle < 1e-9 or 360.0 - angle < 1e-9:
+            adjusted.append(track)
+            continue
+        rotated_width, rotated_height = _rotation_canvas_size(width, height, angle)
+        forward = _expanded_rotation_matrix(width, height, angle, (rotated_width, rotated_height))
+        inverse = cv2.invertAffineTransform(forward)
+        mapped = dict(track)
+        bbox = np.asarray(track.get('bbox', []), dtype=np.float32)
+        if bbox.shape == (4,) and np.isfinite(bbox).all():
+            corners = np.array([[bbox[0], bbox[1]], [bbox[2], bbox[1]],
+                                [bbox[2], bbox[3]], [bbox[0], bbox[3]]], dtype=np.float32)
+            moved = cv2.transform(corners[None], inverse)[0]
+            mapped['bbox'] = np.array([moved[:, 0].min(), moved[:, 1].min(),
+                                       moved[:, 0].max(), moved[:, 1].max()], dtype=np.float32)
+        for key in ('kps', 'landmark_2d_106'):
+            points = track.get(key)
+            if points is None:
+                continue
+            points = np.asarray(points, dtype=np.float32)
+            if points.ndim == 2 and points.size and np.isfinite(points).all():
+                mapped[key] = cv2.transform(points[None], inverse)[0]
+        adjusted.append(mapped)
+    return adjusted
+
+
+def _apply_visual_identity(frame, identity=None, tracks=None):
+    """Recolour the outfit and grade the outer background, protecting skin/face.
+
+    The frame itself is never blurred or resized; only mask edges are feathered.
+    Masked-out skin and face pixels are returned bit-for-bit unchanged.
+    """
+    if identity is None:
+        identity = build_visual_identity()
+    tracks = _restore_track_coordinates(tracks, frame.shape)
+    protected = _skin_protection_mask(frame, tracks)
+    unprotected = np.where(protected >= 0.999, 0.0, 1.0 - protected).astype(np.float32)
+    subject = _subject_region_mask(frame.shape, tracks)
+    outfit_alpha = (subject * unprotected).astype(np.float32)
+    background_alpha = ((1.0 - subject) * unprotected).astype(np.float32)
+    result = _shift_outfit_colors(frame, outfit_alpha, identity)
+    result = _grade_background(result, background_alpha, identity)
+    return result
+
+
 def _swap_frame(frame, timestamp, width, previous_tracks, analysis, model,
                 source_face, restorer):
     """Detect, track/hold, swap, restore and blend one frame."""
@@ -1041,9 +1321,10 @@ def _swap_frame(frame, timestamp, width, previous_tracks, analysis, model,
     return frame, next_tracks, frame_swapped
 
 
-def swap_video(source, image_file, silent, final, audio_source=None):
+def swap_video(source, image_file, silent, final, audio_source=None, seed='', account_id=''):
     audio_source = audio_source or source
     _require_audible_audio(audio_source)
+    visual_identity = build_visual_identity(seed=seed, account_id=account_id)
     final.unlink(missing_ok=True)
     image = cv2.imread(str(image_file))
     if image is None: raise ValueError('Character image could not be decoded.')
@@ -1082,6 +1363,7 @@ def swap_video(source, image_file, silent, final, audio_source=None):
                 frame, total_frames / fps, width, previous_tracks,
                 analysis, model, source_face, restorer)
             if frame_swapped: swapped_frames += 1
+            frame = _apply_visual_identity(frame, visual_identity, previous_tracks)
             frame = _polish_frame(frame)
             writer.write(frame); total_frames += 1
     finally:
@@ -1124,7 +1406,9 @@ def swap(request: SwapRequest, authorization: str | None = Header(default=None))
         download(str(request.video_url), video, MAX_VIDEO_BYTES, 'Source video')
         download(str(request.image_url), image, MAX_IMAGE_BYTES, 'Character image')
         output = STATIC/'output.mp4'; output.unlink(missing_ok=True)
-        duration, frames, swapped_frames, has_audio = swap_video(video, image, temp/'swapped_silent.mp4', output)
+        duration, frames, swapped_frames, has_audio = swap_video(
+            video, image, temp/'swapped_silent.mp4', output,
+            seed=request.reel_id, account_id=request.account_id)
         base = str(request.public_base_url).rstrip('/')
         return {'output': f'{base}/static/output.mp4', 'caption': request.caption, 'duration_seconds': round(duration, 3),
                 'frames_processed': frames, 'swapped_frames': swapped_frames,
@@ -1150,11 +1434,13 @@ def _save_upload(upload: UploadFile, destination: Path, max_bytes: int, label: s
         raise HTTPException(status_code=400, detail=f'{label} is empty.')
 
 def _run_swap_files(video: Path, image: Path, temp: Path,
-                    caption: str, audio_source: Path | None = None):
+                    caption: str, audio_source: Path | None = None,
+                    account_id: str = '', reel_id: str = ''):
     output = STATIC/'output.mp4'
     output.unlink(missing_ok=True)
     duration, frames, swapped_frames, has_audio = swap_video(
-        video, image, temp/'swapped_silent.mp4', output, audio_source=audio_source or video
+        video, image, temp/'swapped_silent.mp4', output, audio_source=audio_source or video,
+        seed=reel_id, account_id=account_id,
     )
     # This worker runs beside the pipeline in GitHub Actions. The caller uploads
     # this file to a GitHub Release; no public tunnel or URL is needed here.
@@ -1167,6 +1453,8 @@ def _run_swap_files(video: Path, image: Path, temp: Path,
 def swap_files(video_file: UploadFile = File(...), image_file: UploadFile = File(...),
                original_audio_file: UploadFile | None = File(default=None),
                caption: str = Form(default=''),
+               account_id: str = Form(default=''),
+               reel_id: str = Form(default=''),
                authorization: str | None = Header(default=None)):
     if authorization != f'Bearer {API_KEY}': raise HTTPException(status_code=401, detail='Invalid API key')
     if not lock.acquire(blocking=False): raise HTTPException(status_code=429, detail='A swap is already running')
@@ -1179,7 +1467,8 @@ def swap_files(video_file: UploadFile = File(...), image_file: UploadFile = File
         if original_audio_file is not None:
             audio_source = temp/'original-audio-video'
             _save_upload(original_audio_file, audio_source, MAX_VIDEO_BYTES, 'Original audio source')
-        return _run_swap_files(video, image, temp, caption, audio_source)
+        return _run_swap_files(video, image, temp, caption, audio_source,
+                               account_id=account_id, reel_id=reel_id)
     except HTTPException: raise
     except Exception as exc: raise HTTPException(status_code=500, detail=f'Swap failed: {exc}') from exc
     finally:

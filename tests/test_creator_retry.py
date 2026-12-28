@@ -1,3 +1,4 @@
+import base64
 import json
 import hashlib
 import os
@@ -69,16 +70,17 @@ class RetryAndCaptionTests(unittest.TestCase):
         discovery.assert_called_once_with(config(), 3, {stale["shortCode"]})
         feed_path.assert_not_called()
 
-    def test_consumed_shared_pool_reuses_candidate_not_posted_by_this_account(self):
+    def test_consumed_shared_pool_never_reuses_candidate_claimed_by_another_account(self):
         shared = reel("shared-for-other-accounts", 100, "caption")
+        fresh = reel("fresh-global-only", 90, "caption")
         with patch.object(main.reel_selection, "validate_public_mp4", return_value=True), \
-             patch.object(main, "_fetch_business_discovery") as discovery:
+             patch.object(main, "_fetch_business_discovery",
+                          return_value=[fresh, shared]) as discovery:
             candidates = main._account_discovery_candidates(
                 config(), [shared], {shared["shortCode"]}, rotation_index=0,
-                local_posted=set(),
             )
-        self.assertEqual([item["id"] for item in candidates], [shared["shortCode"]])
-        discovery.assert_not_called()
+        self.assertEqual([item["id"] for item in candidates], [fresh["shortCode"]])
+        discovery.assert_called_once_with(config(), 0, {shared["shortCode"]})
 
     def test_consumed_shared_pool_with_empty_meta_refresh_returns_no_candidates(self):
         stale = reel("already-used", 100, "caption")
@@ -87,7 +89,6 @@ class RetryAndCaptionTests(unittest.TestCase):
              patch.object(main, "fetch_trending_reels") as feed_path:
             candidates = main._account_discovery_candidates(
                 config(), [stale], {stale["shortCode"]}, rotation_index=3,
-                local_posted={stale["shortCode"]},
             )
         self.assertEqual(candidates, [])
         discovery.assert_called_once_with(config(), 3, {stale["shortCode"]})
@@ -102,7 +103,7 @@ class RetryAndCaptionTests(unittest.TestCase):
                           side_effect=lambda url: "fresh-new" in url), \
              patch.object(main, "_fetch_business_discovery", return_value=[fresh]) as discovery:
             candidates = main._account_discovery_candidates(
-                config(), [old], set(), rotation_index=1, local_posted=set(),
+                config(), [old], set(), rotation_index=1,
             )
         self.assertEqual([item["url"] for item in candidates], [fresh["videoUrl"]])
         discovery.assert_called_once_with(config(), 1, set())
@@ -113,10 +114,9 @@ class RetryAndCaptionTests(unittest.TestCase):
              patch.object(main, "_fetch_business_discovery", return_value=[]) as discovery:
             candidates = main._account_discovery_candidates(
                 config(), [shared], {shared["shortCode"]}, rotation_index=0,
-                local_posted={shared["shortCode"]},
             )
         self.assertEqual(candidates, [])
-        discovery.assert_called_once()
+        discovery.assert_called_once_with(config(), 0, {shared["shortCode"]})
 
     def test_meta_shortfall_returns_only_business_discovery_results(self):
         meta = [reel("meta-one", 100, "caption")]
@@ -538,6 +538,153 @@ class RetryAndCaptionTests(unittest.TestCase):
         self.assertEqual(main.clean_caption("@creator.one"), "New reel ✨ #reels")
         self.assertEqual(main.clean_caption("Contact jane@example.com #style"),
                          "Contact jane@example.com #style")
+
+    def test_claim_ledger_blocks_cross_account_reuse_and_releases_transient_claims(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ledger_path = Path(temp) / "reel_claims.json"
+            with patch.dict(os.environ, {"REEL_CLAIMS_PATH": str(ledger_path),
+                                         "GITHUB_ACTIONS": "", "REPO_PAT": "", "GITHUB_TOKEN": ""}):
+                aliases = {"abc_123", "999888", "https://www.instagram.com/reel/abc_123/"}
+                self.assertTrue(main._claim_reel("abc_123", aliases=aliases, owner="account_1"))
+                self.assertEqual(main._load_claim_ids(), {value.casefold() for value in aliases})
+                self.assertFalse(main._claim_reel("abc_123", aliases={"abc_123"}, owner="account_2"))
+                self.assertFalse(main._claim_reel("999888", aliases={"999888"}, owner="account_2"))
+                # A different account can never release someone else's claim.
+                main._release_reel_claim("abc_123", aliases=aliases, owner="account_2")
+                self.assertIn("abc_123", main._load_claim_ids())
+                # The owner releases a claim after a temporary swap failure.
+                main._release_reel_claim("abc_123", aliases=aliases, owner="account_1")
+                self.assertEqual(main._load_claim_ids(), set())
+                self.assertTrue(main._claim_reel("abc_123", aliases={"abc_123"}, owner="account_2"))
+
+    def test_expired_claim_ledger_entries_are_pruned_and_reusable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ledger_path = Path(temp) / "reel_claims.json"
+            expired = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+            ledger_path.write_text(json.dumps({"version": 1, "claims": {
+                "old-reel": {"reel_id": "old-reel", "aliases": ["old-reel"],
+                             "owner": "account_1", "expires_at": expired},
+            }}), encoding="utf-8")
+            with patch.dict(os.environ, {"REEL_CLAIMS_PATH": str(ledger_path),
+                                         "GITHUB_ACTIONS": ""}):
+                self.assertEqual(main._load_claim_ids(), set())
+                self.assertTrue(main._claim_reel("old-reel", aliases={"old-reel"}, owner="account_2"))
+                self.assertFalse(main._claim_reel("old-reel", aliases={"old-reel"}, owner="account_1"))
+            stored = json.loads(ledger_path.read_text(encoding="utf-8"))
+            self.assertEqual(stored["claims"]["old-reel"]["owner"], "account_2")
+
+    def test_remote_claim_ledger_uses_contents_api_compare_and_swap(self):
+        env = {"REEL_CLAIMS_PATH": "", "GITHUB_ACTIONS": "true",
+               "GITHUB_TOKEN": "test-token", "REPO_PAT": ""}
+
+        def response(status, payload):
+            item = type("Response", (), {"status_code": status, "payload": payload})()
+            item.json = lambda: item.payload
+            return item
+
+        store = {"content": None, "sha": None, "version": 0}
+        race = {"armed": True}
+
+        def fake_get(url, headers=None, params=None, timeout=None):
+            self.assertTrue(url.endswith("/contents/reel_claims.json"))
+            self.assertEqual(params, {"ref": "main"})
+            self.assertEqual(headers["Authorization"], "Bearer test-token")
+            if store["content"] is None:
+                return response(404, {})
+            encoded = base64.b64encode(store["content"].encode()).decode()
+            return response(200, {"content": encoded, "sha": store["sha"]})
+
+        def fake_put(url, headers=None, **kwargs):
+            body = kwargs["json"]
+            self.assertTrue(url.endswith("/contents/reel_claims.json"))
+            self.assertEqual(headers["Authorization"], "Bearer test-token")
+            self.assertEqual(body["branch"], "main")
+            self.assertNotIn("test-token", str(body))
+            if race["armed"]:
+                race["armed"] = False
+                other = main._empty_claims_ledger()
+                other["claims"]["race-reel"] = {
+                    "reel_id": "race-reel", "aliases": ["race-reel"], "owner": "account_2",
+                    "expires_at": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
+                }
+                store["content"] = json.dumps(other)
+                store["version"] += 1
+                store["sha"] = f"sha-{store['version']}"
+            decoded = json.loads(base64.b64decode(body["content"]).decode())
+            if store["content"] is None:
+                if body.get("sha"):
+                    return response(409, {})
+                store["content"] = json.dumps(decoded)
+                store["version"] += 1
+                store["sha"] = f"sha-{store['version']}"
+                return response(201, {})
+            if body.get("sha") != store["sha"]:
+                return response(409, {})
+            store["content"] = json.dumps(decoded)
+            store["version"] += 1
+            store["sha"] = f"sha-{store['version']}"
+            return response(200, {})
+
+        with patch.dict(os.environ, env), \
+             patch.object(main.requests, "get", side_effect=fake_get) as get, \
+             patch.object(main.requests, "put", side_effect=fake_put) as put, \
+             patch.object(main.time, "sleep"):
+            # First create loses a race with account_2's concurrent claim, re-reads
+            # the committed ledger and refuses to duplicate the Reel.
+            self.assertFalse(main._claim_reel("race-reel", aliases={"race-reel"}, owner="account_1"))
+            self.assertGreaterEqual(get.call_count, 2)
+            self.assertEqual(put.call_count, 1)
+            # A fresh Reel is claimed atomically, then blocked for other accounts.
+            self.assertTrue(main._claim_reel("fresh-reel", aliases={"fresh-reel"}, owner="account_1"))
+            self.assertFalse(main._claim_reel("fresh-reel", aliases={"fresh-reel"}, owner="account_2"))
+            self.assertIn("fresh-reel", main._load_claim_ids())
+            self.assertIn("race-reel", main._load_claim_ids())
+            # Owner release writes back with the latest sha.
+            main._release_reel_claim("fresh-reel", aliases={"fresh-reel"}, owner="account_1")
+            self.assertNotIn("fresh-reel", main._load_claim_ids())
+            self.assertIn("race-reel", main._load_claim_ids())
+
+    def test_parallel_accounts_with_shared_discovery_never_publish_same_reel(self):
+        first = reel("unique-alpha", 100, "Alpha look #style")
+        second = reel("unique-beta", 90, "Beta look #style")
+        swapped_reels = []
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            artifact = root / "discovered_reels.json"
+            artifact.write_text(json.dumps([first, second]), encoding="utf-8")
+            claims_path = root / "reel_claims.json"
+            identity = root / "identity.png"
+            for account in ("account_1", "account_2"):
+                env = {"DISCOVERED_REELS_PATH": str(artifact),
+                       "REEL_CLAIMS_PATH": str(claims_path),
+                       "ACCOUNT_ID": account,
+                       "GITHUB_ACTIONS": "", "REPO_PAT": "", "GITHUB_TOKEN": "test-token"}
+                with patch.dict(os.environ, env), \
+                     patch.object(main, "_validate_instagram_token_at_start"), \
+                     patch.object(main, "fetch_trending_reels") as fetch, \
+                     patch.object(main.reel_selection, "validate_public_mp4", return_value=True), \
+                     patch.object(main, "_prepare_identity_image", return_value=identity), \
+                     patch.object(main, "swap_face", return_value="") as swap, \
+                     patch.object(main, "_upload_video_to_github_release",
+                                  return_value=("https://cdn.example.test/final.mp4", 1)), \
+                     patch.object(main, "create_ig_reel_container", return_value="container"), \
+                     patch.object(main, "wait_for_ig_container"), \
+                     patch.object(main, "publish_ig_reel", return_value=f"media-{account}"), \
+                     patch.object(main, "_delete_release_asset"):
+                    result = main.run_pipeline(config(), root / f"history_{account}.json")
+                self.assertEqual(result, f"media-{account}")
+                fetch.assert_not_called()
+                swap.assert_called_once()
+                self.assertEqual(swap.call_args.kwargs["account_id"], account)
+                swapped_reels.append(swap.call_args.kwargs["reel_id"])
+            self.assertEqual(swapped_reels, ["unique-alpha", "unique-beta"])
+            account_one = json.loads((root / "history_account_1.json").read_text(encoding="utf-8"))
+            account_two = json.loads((root / "history_account_2.json").read_text(encoding="utf-8"))
+            self.assertEqual(account_one["posted"][0]["source_id"], "unique-alpha")
+            self.assertEqual(account_two["posted"][0]["source_id"], "unique-beta")
+            claims = json.loads(claims_path.read_text(encoding="utf-8"))["claims"]
+            self.assertEqual(claims["unique-alpha"]["owner"], "account_1")
+            self.assertEqual(claims["unique-beta"]["owner"], "account_2")
 
 
 if __name__ == "__main__":

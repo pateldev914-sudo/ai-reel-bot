@@ -333,17 +333,75 @@ class BusinessDiscoveryPermalinkTests(unittest.TestCase):
         ]
         with patch.object(main.requests, "get", side_effect=responses) as get, \
              patch.object(main, "_resolve_permalink_video", return_value="https://scontent.cdninstagram.com/resolved.mp4") as resolve, \
-             patch.object(main, "_probe_reel_duration", return_value=18.0):
+             patch.object(main, "_probe_reel_duration", return_value=18.0), \
+             patch.object(main, "_probe_reel_audible", return_value=True) as audible:
             items = main._fetch_business_discovery(self.make_config())
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["videoUrl"], "https://scontent.cdninstagram.com/resolved.mp4")
         self.assertEqual(items[0]["shortCode"], "DhLVjNwCmZQ")
         self.assertEqual(items[0]["videoDuration"], 18.0)
         resolve.assert_called_once_with("https://www.instagram.com/reel/DhLVjNwCmZQ/")
+        audible.assert_called_once_with("https://scontent.cdninstagram.com/resolved.mp4")
         fields = get.call_args_list[0].kwargs["params"]["fields"]
         self.assertIn("permalink", fields)
         self.assertNotIn("shortcode", fields)
-        self.assertIn("media.limit(25)", fields)
+        self.assertIn("media.limit(50)", fields)
+
+    def test_fetch_business_discovery_paginates_up_to_three_pages_per_creator(self):
+        class Response:
+            def __init__(self, status_code, payload):
+                self.status_code, self.payload = status_code, payload
+
+            def json(self):
+                return self.payload
+
+        def media(index):
+            return {
+                "id": f"id-{index}",
+                "permalink": f"https://www.instagram.com/reel/code{index}/",
+                "media_type": "VIDEO",
+                "media_product_type": "REELS",
+                "media_url": f"https://scontent.cdninstagram.com/reel-{index}.mp4",
+                "caption": "Style",
+                "like_count": 100 - index,
+                "comments_count": 5,
+                "timestamp": "2026-12-20T16:32:00+0000",
+            }
+
+        page_one = [media(index) for index in range(50)]
+        posted_ids = {f"code{index}" for index in range(50)}
+        fresh = media(60)
+        responses = [
+            Response(200, {"business_discovery": {"media": {
+                "data": page_one,
+                "paging": {"cursors": {"after": "cursor-one"}},
+            }}}),
+            Response(200, {"business_discovery": {"media": {
+                "data": [fresh],
+                "paging": {"cursors": {"after": "cursor-two"}},
+            }}}),
+            Response(200, {"business_discovery": {"media": {
+                "data": [],
+                "paging": {"cursors": {"after": "cursor-three"}},
+            }}}),
+        ] + [Response(200, {}) for _ in range(len(main.DEFAULT_REEL_USERNAMES))]
+        with patch.object(main.requests, "get", side_effect=responses) as get, \
+             patch.object(main, "_probe_reel_duration", return_value=12.0), \
+             patch.object(main, "_probe_reel_audible", return_value=True):
+            items = main._fetch_business_discovery(self.make_config(), posted_ids=posted_ids)
+        self.assertEqual([item["shortCode"] for item in items], ["code60"])
+        # Three pages for the first creator (the cap), then one fresh page for
+        # each remaining creator: pagination never runs past the configured depth.
+        self.assertEqual(get.call_count, 3 + len(main.DEFAULT_REEL_USERNAMES) - 1)
+        fields = [call.kwargs["params"]["fields"] for call in get.call_args_list]
+        creator = main.DEFAULT_REEL_USERNAMES[0]
+        self.assertIn(f"business_discovery.username({creator}){{media.limit(50)", fields[0])
+        self.assertIn("media.after(cursor-one).limit(50)", fields[1])
+        self.assertIn("media.after(cursor-two).limit(50)", fields[2])
+        self.assertNotIn("cursor-three", " ".join(fields))
+        second_creator = main.DEFAULT_REEL_USERNAMES[1]
+        self.assertIn(f"business_discovery.username({second_creator}){{media.limit(50)", fields[3])
+        self.assertTrue(all("media.after" not in field for field in fields[3:]))
 
     def test_permalink_resolver_accepts_video_format_without_top_level_mp4_ext(self):
         info = {"ext": "unknown", "formats": [
