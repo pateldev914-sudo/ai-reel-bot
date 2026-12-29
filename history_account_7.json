@@ -35,12 +35,19 @@
       "instagram_media_id": "18127664044938480",
       "posted_at": "2026-12-28T16:26:29.812691+00:00",
       "content_mode": "brand_collab"
+    },
+    {
+      "source_id": "Df7M4zqvANT",
+      "source_reel_url": "https://www.instagram.com/reel/Df7M4zqvANT/",
+      "instagram_media_id": "18137799910780517",
+      "posted_at": "2026-12-29T04:28:33.451604+00:00",
+      "content_mode": "viral_aesthetic"
     }
   ],
   "skipped": [],
-  "creator_rotation_index": 3,
+  "creator_rotation_index": 4,
   "hf_token_index": 0,
   "token_fingerprint": "258d4b467e49ce9d",
   "token_first_seen_at": "2026-12-26T03:56:45.374268+00:00",
-  "published_count": 5
+  "published_count": 6
 }
