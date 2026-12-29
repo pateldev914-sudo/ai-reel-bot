@@ -1,5 +1,15 @@
 {
   "claims": {
+    "17952608448074335": {
+      "aliases": [
+        "dhiyvcnx-l4",
+        "17952608448074335"
+      ],
+      "claimed_at": "2026-12-29T02:44:24.611480+00:00",
+      "expires_at": "2026-12-31T02:44:24.611480+00:00",
+      "owner": "account_2",
+      "reel_id": "DhIYvcNx-l4"
+    },
     "17978746706944219": {
       "aliases": [
         "dglbrphtu7s",
@@ -159,6 +169,16 @@
       "expires_at": "2026-12-30T16:07:58.707210+00:00",
       "owner": "account_7",
       "reel_id": "DgPZL41seBU"
+    },
+    "dhiyvcnx-l4": {
+      "aliases": [
+        "dhiyvcnx-l4",
+        "17952608448074335"
+      ],
+      "claimed_at": "2026-12-29T02:44:24.611480+00:00",
+      "expires_at": "2026-12-31T02:44:24.611480+00:00",
+      "owner": "account_2",
+      "reel_id": "DhIYvcNx-l4"
     }
   },
   "version": 1
