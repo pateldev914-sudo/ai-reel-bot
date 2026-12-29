@@ -90,12 +90,17 @@ class OutputQualityTests(unittest.TestCase):
         self.assertIn("_dominant_face_roll(faces)", source)
         self.assertIn("_rotate_frame_upright(frame, rotation)", source)
         self.assertIn("_restore_upright_frame(frame, upright_angle, (width, height))", source)
-        self.assertIn("hull = center + (hull - center) * 0.93", source)
+        self.assertIn("FACE_UPPER_CONTOUR_SCALE = 1.0", source)
+        self.assertIn("FACE_LOWER_CONTOUR_SCALE = 0.93", source)
+        self.assertIn("FACE_UPPER_CONTOUR_RIDGE_RATIO = 0.25", source)
+        self.assertIn("FEATURE_LOCK_DILATE_PX = 2", source)
         self.assertIn("LAB_MATCH_STRENGTH = 0.78", source)
         self.assertIn("LAB_STATS_CURRENT_WEIGHT = 0.8", source)
-        self.assertIn("sigma = max(FACE_FEATHER_MIN_SIGMA, float(w) * FACE_FEATHER_WIDTH_RATIO)", source)
-        self.assertIn("FACE_FEATHER_MIN_SIGMA = 8.5", source)
-        self.assertIn("FACE_FEATHER_WIDTH_RATIO = 0.055", source)
+        self.assertIn("FACE_UPPER_FEATHER_SIGMA = 2.5", source)
+        self.assertIn("FACE_LOWER_FEATHER_SIGMA = 6.0", source)
+        self.assertIn("FACE_LOWER_FEATHER_SECONDARY_RATIO = 0.5", source)
+        self.assertNotIn("FACE_FEATHER_MIN_SIGMA", source)
+        self.assertNotIn("FACE_FEATHER_WIDTH_RATIO", source)
         self.assertIn("def _dual_zone_face_alpha(", source)
         self.assertIn("RESTORE_TEXTURE_BLEND_AMOUNT = 0.14", source)
         self.assertIn("def _feature_lock_mask(", source)
@@ -230,8 +235,11 @@ class OutputQualityTests(unittest.TestCase):
                  "_match_face_lab", "_dual_zone_face_alpha", "_protect_face_blend",
                  "_estimate_face_yaw_ratio", "_yaw_blend_multiplier"}
         constants = {"FFHQ_512", "LAB_MATCH_STRENGTH", "LAB_STATS_CURRENT_WEIGHT", "BLEND_EDGE_BAND_RATIO",
-                     "FACE_FEATHER_MIN_SIGMA", "FACE_FEATHER_WIDTH_RATIO",
-                     "FACE_FEATHER_SECONDARY_RATIO",
+                     "FACE_UPPER_CONTOUR_SCALE", "FACE_LOWER_CONTOUR_SCALE",
+                     "FACE_UPPER_CONTOUR_RIDGE_RATIO", "FEATURE_LOCK_DILATE_PX",
+                     "FACE_UPPER_FEATHER_SIGMA", "FACE_LOWER_FEATHER_SIGMA",
+                     "FACE_LOWER_FEATHER_SECONDARY_RATIO", "FACE_LOWER_FEATHER_ROW_START",
+                     "FACE_LOWER_FEATHER_ROW_END",
                      "FRAME_UPRIGHT_ROLL_DEG", "GFPGAN_FACE_WEIGHT", "RESTORE_UNSHARP_AMOUNT",
                      "RESTORE_UNSHARP_RADIUS", "RESTORE_DETAIL_SIGMA", "RESTORE_TEXTURE_SCALE_MIN",
                      "RESTORE_TEXTURE_SCALE_MAX", "RESTORE_NOISE_SIGMA_MAX", "RESTORE_NOISE_MIN_SIGMA",
@@ -256,7 +264,8 @@ class OutputQualityTests(unittest.TestCase):
             "_face_contour_mask", "_is_quarter_turn", "_rotation_canvas_size",
             "_expanded_rotation_matrix", "_rotate_frame_upright", "_restore_upright_frame",
             "_visual_unit", "_visual_account_number", "build_visual_identity",
-            "_skin_protection_mask", "_subject_region_mask", "_shift_outfit_colors",
+            "_skin_protection_mask", "_visual_face_anchor", "_head_region_mask",
+            "_selfie_segmentation_mask", "_torso_cloth_mask", "_shift_outfit_colors",
             "_grade_background", "_restore_track_coordinates", "_apply_visual_identity",
         }
         constants = {
@@ -266,8 +275,12 @@ class OutputQualityTests(unittest.TestCase):
             "VISUAL_SKIN_HSV_H_MAX", "VISUAL_SKIN_HSV_H_WRAP_MIN",
             "VISUAL_SKIN_HSV_S_MIN", "VISUAL_SKIN_HSV_S_MAX", "VISUAL_SKIN_HSV_V_MIN",
             "VISUAL_SKIN_DILATE_PX", "VISUAL_SKIN_FEATHER_SIGMA",
-            "VISUAL_BACKGROUND_FEATHER_SIGMA", "VISUAL_OUTFIT_HUE_JITTER",
-            "VISUAL_OUTFIT_SATURATION_JITTER", "VISUAL_BACKGROUND_TEMP_MAX",
+            "VISUAL_OUTFIT_FEATHER_SIGMA", "VISUAL_OUTFIT_HUE_JITTER",
+            "VISUAL_OUTFIT_SATURATION_JITTER", "VISUAL_OUTFIT_SATURATION_MIN",
+            "VISUAL_OUTFIT_SATURATION_MAX", "VISUAL_OUTFIT_DARK_V_MIN",
+            "VISUAL_OUTFIT_DARK_L_MAX", "VISUAL_BACKGROUND_TEMP_MAX",
+            "FACE_UPPER_CONTOUR_SCALE", "FACE_LOWER_CONTOUR_SCALE",
+            "FACE_UPPER_CONTOUR_RIDGE_RATIO",
             "VISUAL_BACKGROUND_TINT_MAX", "VISUAL_BACKGROUND_CONTRAST_MIN",
             "VISUAL_BACKGROUND_CONTRAST_MAX", "VISUAL_VIGNETTE_MIN",
             "VISUAL_VIGNETTE_MAX",
@@ -380,7 +393,7 @@ class OutputQualityTests(unittest.TestCase):
         self.assertLess(matched_detail, restored_detail * 0.6)
         self.assertGreater(matched_noise, 0.5)
 
-    def test_dual_zone_alpha_keeps_inner_features_crisp_and_feathers_outer_perimeter(self):
+    def test_dual_zone_alpha_locks_upper_brow_and_forehead_without_lower_feather_bleed(self):
         helpers = self.blend_helpers()
         face = self.semantic_face(cx=150, cy=150, rx=70, ry=82)
         original = np.full((300, 300, 3), (100, 140, 180), dtype=np.uint8)
@@ -390,51 +403,70 @@ class OutputQualityTests(unittest.TestCase):
         dist = cv2.distanceTransform(inside.astype(np.uint8), cv2.DIST_L2, 5)
         edge_band = max(2.0, min(w, h) * helpers["BLEND_EDGE_BAND_RATIO"])
         feature_lock = helpers["_feature_lock_mask"](face, original.shape)
-        sigma = max(helpers["FACE_FEATHER_MIN_SIGMA"], float(w) * helpers["FACE_FEATHER_WIDTH_RATIO"])
-        self.assertAlmostEqual(sigma, max(8.5, float(w) * 0.055), places=5)
-        self.assertGreaterEqual(sigma, 8.5)
+        sigma = float(helpers["FACE_LOWER_FEATHER_SIGMA"])
+        upper_sigma = float(helpers["FACE_UPPER_FEATHER_SIGMA"])
+        self.assertAlmostEqual(upper_sigma, 2.5, places=5)
+        self.assertAlmostEqual(sigma, 6.0, places=5)
+        self.assertEqual(helpers["FACE_UPPER_CONTOUR_SCALE"], 1.0)
+        self.assertEqual(helpers["FACE_LOWER_CONTOUR_SCALE"], 0.93)
         alpha = helpers["_dual_zone_face_alpha"](
             inside.astype(np.float32), dist, feature_lock, edge_band, sigma)
-        # Zone 1: inner facial features (eyes, nose, lips) and inner core are 100% crisp.
+        # Upper forehead/brow ridge keeps the full 1.00 contour scale: the mask
+        # reaches the landmark top while the lower jaw/chin stays contracted.
+        rows = np.flatnonzero(inside.any(axis=1))
+        top, bottom = int(rows[0]), int(rows[-1])
+        self.assertLessEqual(top, 70)
+        self.assertLess(bottom, 228)
+        # Zone 1: brows, glabella/bindi, eyes, nose and lips are all locked at 1.0.
         nose_hull = cv2.convexHull(face.landmark_2d_106[72:87]).reshape(-1, 2)
         nose_row, nose_col = (int(round(nose_hull[:, 1].mean())),
                               int(round(nose_hull[:, 0].mean())))
         eye_row, eye_col = 150 - 14, 150 - 20
         lip_row, lip_col = 150 + 23, 150
-        for row, col in ((eye_row, eye_col), (lip_row, lip_col), (nose_row, nose_col)):
-            self.assertTrue(feature_lock[row, col])
-            self.assertEqual(float(alpha[row, col]), 1.0)
+        checks = ((eye_row, eye_col), (lip_row, lip_col), (nose_row, nose_col),
+                  (125, 128), (125, 172), (115, 150))
+        for row, col in checks:
+            self.assertTrue(feature_lock[row, col], (row, col))
+            self.assertEqual(float(alpha[row, col]), 1.0, (row, col))
+            self.assertTrue(inside[row, col], (row, col))
+        # Upper forehead is inside the solid core and fully opaque (alpha 1.0).
+        self.assertTrue(inside[106, 150])
+        self.assertEqual(float(alpha[106, 150]), 1.0)
         self.assertTrue(np.all(alpha[feature_lock] == 1.0))
-        self.assertTrue(inside[eye_row, eye_col] and inside[lip_row, lip_col])
         core = dist >= edge_band
         self.assertTrue(core.any())
         self.assertTrue(np.all(alpha[core] == 1.0))
-        # Zone 2: jawline/forehead/cheek perimeter feather uses the wide sigma and
-        # transitions gradually from ~0.5 at the contour to ~0 outside it.
-        row = 150
-        cols = np.flatnonzero(inside[row])
-        right_edge = int(cols.max())
-        self.assertGreater(float(alpha[row, right_edge]), 0.25)
-        self.assertLess(float(alpha[row, right_edge]), 0.75)
-        profile = alpha[row, right_edge:right_edge + int(math.ceil(3.5 * sigma))]
-        self.assertTrue(np.all(profile[:-1] >= profile[1:] - 1e-4))
-        self.assertLess(float(profile[-1]), 0.01)
-        self.assertGreaterEqual(int(np.count_nonzero((profile > 0.05) & (profile < 0.95))), 8)
-        # The wide perimeter feather is much softer than the old narrow sigma
-        # would have produced for the same face width (narrow ~ 0.07 * face_width).
-        mid = right_edge + int(round(sigma))
-        self.assertGreater(float(alpha[row, mid]), 0.02)
-        # Formula follows max(8.5, face_width * 0.055): small faces get a wider
-        # 8.5 px minimum feather than the previous 7 px floor.
-        small_face = self.semantic_face(cx=100, cy=100, rx=28, ry=34)
-        small_mask = helpers["_face_contour_mask"](small_face, (200, 200, 3))
-        _, _, small_w, _ = cv2.boundingRect(small_mask)
-        small_sigma = max(helpers["FACE_FEATHER_MIN_SIGMA"],
-                          float(small_w) * helpers["FACE_FEATHER_WIDTH_RATIO"])
-        self.assertEqual(small_sigma, 8.5)
-        self.assertGreater(small_sigma, max(7.0, float(small_w) * 0.07))
-        self.assertEqual(max(helpers["FACE_FEATHER_MIN_SIGMA"], 400.0 * helpers["FACE_FEATHER_WIDTH_RATIO"]),
-                         22.0)
+        # Zone 2: upper forehead perimeter uses the tight 2.5 sigma so original
+        # eyebrow/bindi pixels cannot bleed through, while the lower jaw/chin
+        # boundary keeps the softer wide 6.0 sigma feather.
+        upper_row = 112
+        upper_cols = np.flatnonzero(inside[upper_row])
+        upper_edge = int(upper_cols.max())
+        upper_profile = alpha[upper_row, upper_edge:upper_edge + int(math.ceil(3.5 * upper_sigma))]
+        self.assertTrue(np.all(upper_profile[:-1] >= upper_profile[1:] - 1e-4))
+        self.assertGreater(float(upper_profile[0]), 0.25)
+        self.assertLess(float(upper_profile[0]), 0.75)
+        self.assertLess(float(upper_profile[-1]), 0.01)
+        upper_tail = float(alpha[upper_row, upper_edge + int(round(sigma))])
+
+        lower_row = bottom - 5
+        span = max(bottom - top, 1)
+        self.assertGreater((lower_row - top) / span, helpers["FACE_LOWER_FEATHER_ROW_END"])
+        lower_cols = np.flatnonzero(inside[lower_row])
+        lower_edge = int(lower_cols.max())
+        lower_profile = alpha[lower_row, lower_edge:lower_edge + int(math.ceil(3.5 * sigma))]
+        self.assertTrue(np.all(lower_profile[:-1] >= lower_profile[1:] - 1e-4))
+        self.assertGreater(float(lower_profile[0]), 0.25)
+        self.assertLess(float(lower_profile[0]), 0.75)
+        self.assertLess(float(lower_profile[-1]), 0.12)
+        lower_tail = float(alpha[lower_row, lower_edge + int(round(sigma))])
+        # Six pixels outside the contour the upper edge has essentially closed,
+        # while the lower jaw/chin still carries the wide soft feather.
+        self.assertLess(upper_tail, 0.06)
+        self.assertGreater(lower_tail, 0.08)
+        self.assertGreater(lower_tail, upper_tail * 4.0)
+        self.assertGreaterEqual(
+            int(np.count_nonzero((lower_profile > 0.05) & (lower_profile < 0.95))), 8)
 
     def test_restore_face_blends_subtle_target_high_frequency_microtexture(self):
         helpers = self.blend_helpers()
@@ -551,9 +583,11 @@ class OutputQualityTests(unittest.TestCase):
         self.assertIn("BLEND_EDGE_BAND_RATIO = 0.12", source)
         self.assertIn("LAB_STATS_CURRENT_WEIGHT = 0.8", source)
         self.assertIn("LAB_MATCH_STRENGTH = 0.78", source)
-        self.assertIn("sigma = max(FACE_FEATHER_MIN_SIGMA, float(w) * FACE_FEATHER_WIDTH_RATIO)", source)
+        self.assertIn("sigma = float(FACE_LOWER_FEATHER_SIGMA)", source)
         self.assertIn("alpha = _dual_zone_face_alpha(contour, dist, feature_lock, edge_band, sigma)", source)
-        self.assertIn("sigmaX=max(1.0, sigma * FACE_FEATHER_SECONDARY_RATIO)", source)
+        self.assertIn("sigmaX=max(1.0, sigma * FACE_LOWER_FEATHER_SECONDARY_RATIO)", source)
+        self.assertIn("FACE_UPPER_FEATHER_SIGMA = 2.5", source)
+        self.assertIn("FACE_LOWER_FEATHER_SIGMA = 6.0", source)
         helpers = self.blend_helpers()
         face = self.semantic_face(cx=48, cy=48, rx=34, ry=38)
         original = np.full((96, 96, 3), (100, 140, 180), dtype=np.uint8)
@@ -585,7 +619,7 @@ class OutputQualityTests(unittest.TestCase):
         start = right_edge - int(math.ceil(edge_band)) - 1
         edge_profile = [float(alpha[48, x]) for x in range(start, right_edge + 1)]
         self.assertGreater(edge_profile[0], 0.75)
-        self.assertLess(edge_profile[-1], 0.55)
+        self.assertLess(edge_profile[-1], 0.65)
         self.assertTrue(all(edge_profile[i] >= edge_profile[i + 1] - 1e-2
                             for i in range(len(edge_profile) - 1)))
         self.assertGreaterEqual(sum(1 for value in edge_profile if 0.1 < value < 0.9), 2)
@@ -601,14 +635,15 @@ class OutputQualityTests(unittest.TestCase):
         original[39:49, 75:85] = (25, 25, 35)  # bindi detail
         swapped = np.full_like(original, (150, 120, 200))
         locked = helpers["_feature_lock_mask"](face, original.shape)
-        # Left eye, left eyebrow, nose bridge and outer lip are locked; the
-        # small forehead bindi is not a feature polygon.
+        # Left eye, both eyebrows, glabella/bindi, nose bridge and outer lip are
+        # all locked so original brows/bindis can never ghost through.
         self.assertTrue(locked[66, 60])
         self.assertTrue(locked[57, 60])
+        self.assertTrue(locked[57, 100])
         self.assertTrue(locked[66, 100])
         self.assertGreater(int(locked[68:76, 76:84].sum()), 0)
         self.assertTrue(locked[103, 80])
-        self.assertFalse(locked[44, 80])
+        self.assertTrue(locked[44, 80])
         result = helpers["_protect_face_blend"](original, swapped, face)
         for row, col in ((66, 60), (44, 80)):
             self.assertFalse(np.array_equal(result[row, col], original[row, col]))
@@ -625,7 +660,7 @@ class OutputQualityTests(unittest.TestCase):
         self.assertTrue(np.isfinite(result).all())
         # The large finger occluder stays cleanly in front of the swapped face.
         self.assertTrue(np.array_equal(result[74, 74], original[74, 74]))
-        self.assertIn("sigma = max(FACE_FEATHER_MIN_SIGMA, float(w) * FACE_FEATHER_WIDTH_RATIO)",
+        self.assertIn("sigma = float(FACE_LOWER_FEATHER_SIGMA)",
                       (ROOT / "server.py").read_text(encoding="utf-8"))
 
     def test_frame_roll_rotates_whole_frame_upright_before_gfpgan_and_restores_after(self):
@@ -976,7 +1011,7 @@ class OutputQualityTests(unittest.TestCase):
         self.assertTrue(locked[66, 60])
         self.assertTrue(locked[57, 60])
         self.assertTrue(locked[103, 80])
-        self.assertFalse(locked[44, 80])
+        self.assertTrue(locked[44, 80])
         foreground = helpers["_foreground_occluder_mask"](original, face)
         # Large hand area (>= 4.5% face box) stays fully opaque in front.
         self.assertGreaterEqual(float(foreground[98, 52]), 0.99)
@@ -1160,6 +1195,87 @@ class OutputQualityTests(unittest.TestCase):
                              source.index("\ndef _swap_frame(")]
         self.assertNotIn("resize(", visual_body)
         self.assertNotIn("GaussianBlur(frame", visual_body)
+
+    def test_visual_identity_has_no_rectangular_subject_mask_and_grades_globally(self):
+        helpers = self.visual_helpers()
+        source = (ROOT / "server.py").read_text(encoding="utf-8")
+        self.assertNotIn("_subject_region_mask", source)
+        self.assertNotIn("def _subject_region_mask", source)
+        grade_body = source[source.index("def _grade_background("):
+                             source.index("\ndef _restore_track_coordinates(")]
+        for forbidden in ("cv2.boundingRect", "cv2.fillConvexPoly", "cv2.rectangle",
+                          "foreground"):
+            self.assertNotIn(forbidden, grade_body)
+        anchor_body = source[source.index("def _visual_face_anchor("):
+                             source.index("\ndef _head_region_mask(")]
+        torso_body = source[source.index("def _torso_cloth_mask("):
+                             source.index("\ndef _shift_outfit_colors(")]
+        self.assertNotIn("bbox", anchor_body)
+        self.assertNotIn("bbox", torso_body)
+        self.assertIn("import mediapipe as mp", source)
+        self.assertIn("SelfieSegmentation", source)
+        self.assertIn("_selfie_segmentation_mask(frame)", torso_body)
+
+        frame, _, _ = self.visual_fixture()
+        identity = helpers["build_visual_identity"](seed="reel-abc", account_id="account_1")
+        zero = helpers["_grade_background"](
+            frame, np.zeros(frame.shape[:2], dtype=np.float32), identity)
+        full = helpers["_grade_background"](
+            frame, np.ones(frame.shape[:2], dtype=np.float32), identity)
+        # The old subject mask input is ignored: grading is mask-free and global.
+        self.assertTrue(np.array_equal(zero, full))
+        uniform = np.full((360, 240, 3), (110, 120, 130), dtype=np.uint8)
+        graded = helpers["_grade_background"](uniform, None, identity)
+        self.assertFalse(np.array_equal(graded, uniform))
+        # A smooth global LUT + vignette has no rectangular edge discontinuity.
+        self.assertLessEqual(int(np.abs(np.diff(graded.astype(np.int16), axis=1)).max()), 4)
+        self.assertLessEqual(int(np.abs(np.diff(graded.astype(np.int16), axis=0)).max()), 4)
+        # Optional MediaPipe path degrades safely to the morphological fallback.
+        helpers["_MEDIAPIPE_CACHE"] = None
+        self.assertIsNone(helpers["_selfie_segmentation_mask"](frame))
+
+    def test_visual_identity_outfit_palettes_are_gentle_and_dark_hair_gets_zero_shift(self):
+        helpers = self.visual_helpers()
+        identities = [helpers["build_visual_identity"](seed="same-reel", account_id=f"account_{i}")
+                      for i in range(1, 11)]
+        self.assertEqual(len({item["name"] for item in identities}), 10)
+        for identity in identities:
+            self.assertGreaterEqual(identity["outfit_hue"], -10)
+            self.assertLessEqual(identity["outfit_hue"], 10)
+            self.assertGreaterEqual(identity["outfit_saturation"], 0.98)
+            self.assertLessEqual(identity["outfit_saturation"], 1.06)
+
+        # Bright natural cloth everywhere; dark V<80, dark L*<38 (even with V=80)
+        # and bright head-region pixels must receive zero outfit hue shift.
+        frame = np.full((120, 120, 3), (220, 120, 80), dtype=np.uint8)
+        frame[8:28, 8:50] = (20, 30, 40)       # V < 80 dark shadow/hair
+        frame[36:56, 8:50] = (80, 0, 0)        # V == 80 but L* < 38
+        head_mask = np.zeros((120, 120), dtype=np.float32)
+        head_mask[68:102, 70:116] = 1.0        # bright pixels inside head/hair region
+        alpha = np.ones((120, 120), dtype=np.float32)
+        identity = identities[0]
+        shifted = helpers["_shift_outfit_colors"](frame, alpha, identity, head_mask=head_mask)
+        self.assertTrue(np.array_equal(shifted[8:28, 8:50], frame[8:28, 8:50]))
+        self.assertTrue(np.array_equal(shifted[36:56, 8:50], frame[36:56, 8:50]))
+        self.assertTrue(np.array_equal(shifted[68:102, 70:116], frame[68:102, 70:116]))
+        cloth = np.s_[68:105, 8:56]
+        self.assertFalse(np.array_equal(shifted[cloth], frame[cloth]))
+        old_hue = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)[75, 20, 0]
+        new_hue = cv2.cvtColor(shifted, cv2.COLOR_BGR2HSV)[75, 20, 0]
+        hue_delta = abs(((int(new_hue) - int(old_hue) + 90) % 180) - 90)
+        self.assertLessEqual(hue_delta, 10)
+
+        # Torso-only cloth mask: zero on the head region and on dark hair pixels,
+        # active over the outfit torso.
+        fixture, track, _ = self.visual_fixture()
+        fixture[30:48, 92:148] = (15, 15, 18)  # dark hair on top of the head region
+        fixture[200:360, 60:190] = (220, 120, 80)  # bright natural outfit torso
+        protected = helpers["_skin_protection_mask"](fixture, [track])
+        head = helpers["_head_region_mask"](fixture.shape, [track])
+        outfit_alpha = helpers["_torso_cloth_mask"](fixture, protected, [track], head)
+        self.assertLess(float(outfit_alpha[30:80, 95:145].max()), 0.05)
+        self.assertLess(float(outfit_alpha[30:48, 92:148].max()), 0.05)
+        self.assertGreater(float(outfit_alpha[230:350, 70:180].mean()), 0.80)
 
     def test_visual_identity_maps_upright_tracks_back_to_the_restored_frame(self):
         helpers = self.visual_helpers()

@@ -257,7 +257,8 @@ class RetryAndCaptionTests(unittest.TestCase):
                 patch.object(main, "wait_for_ig_container"),
                 patch.object(main, "publish_ig_reel", return_value="published-id"),
                 patch.object(main, "_delete_release_asset") as delete_asset,
-                patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+                patch.dict(os.environ, {"GITHUB_TOKEN": "test-token", "GITHUB_ACTIONS": "",
+                                         "REPO_PAT": "", "CAPTION_HISTORY_PATH": ""}),
             ):
                 result = main.run_pipeline(config(), history_path)
 
@@ -292,7 +293,8 @@ class RetryAndCaptionTests(unittest.TestCase):
                 patch.object(main, "wait_for_ig_container"),
                 patch.object(main, "publish_ig_reel", return_value="published"),
                 patch.object(main, "_delete_release_asset", side_effect=main.PipelineError("HTTP 403")),
-                patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+                patch.dict(os.environ, {"GITHUB_TOKEN": "test-token", "GITHUB_ACTIONS": "",
+                                         "REPO_PAT": "", "CAPTION_HISTORY_PATH": ""}),
             ):
                 self.assertEqual(main.run_pipeline(config(), history_path), "published")
 
@@ -491,7 +493,8 @@ class RetryAndCaptionTests(unittest.TestCase):
                 patch.object(main, "wait_for_ig_container"),
                 patch.object(main, "publish_ig_reel", return_value="published-id"),
                 patch.object(main, "_delete_release_asset"),
-                patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+                patch.dict(os.environ, {"GITHUB_TOKEN": "test-token", "GITHUB_ACTIONS": "",
+                                         "REPO_PAT": "", "CAPTION_HISTORY_PATH": ""}),
             ):
                 result = main.run_pipeline(config(), history_path)
             self.assertEqual(result, "published-id")
@@ -566,6 +569,199 @@ class RetryAndCaptionTests(unittest.TestCase):
             self.assertLessEqual(len(tags), 5)
             self.assertIn("#OOTDIndia", tags)
             self.assertNotIn("#VirtualCreator", tags)
+
+    def test_caption_engine_pools_personas_and_rotating_hashtags(self):
+        hooks = [hook for persona in main.CAPTION_PERSONAS for hook in main.CAPTION_HOOKS[persona]]
+        self.assertGreaterEqual(len(hooks), 50)
+        self.assertEqual(len(hooks), len(set(hooks)))
+        self.assertGreaterEqual(len(main.CAPTION_CTAS), 30)
+        self.assertEqual(len(main.CAPTION_CTAS), len(set(main.CAPTION_CTAS)))
+        self.assertGreaterEqual(len(main.INDIAN_HASHTAGS), 80)
+        self.assertGreaterEqual(
+            len({tag.casefold() for tag in main.INDIAN_HASHTAGS}), 80)
+        self.assertNotIn("#VirtualCreator", main.INDIAN_HASHTAGS)
+        self.assertEqual(main.CAPTION_HISTORY_FILENAME, "caption_history.json")
+        for persona in ("ethnic", "dance", "ootd", "glam"):
+            self.assertIn(persona, main.CAPTION_HOOKS)
+            self.assertIn(persona, main.CAPTION_PERSONA_HASHTAGS)
+
+        self.assertEqual(main.detect_caption_persona("festive saree lehenga"), "ethnic")
+        self.assertEqual(main.detect_caption_persona("dance cover hookstep beat"), "dance")
+        self.assertEqual(main.detect_caption_persona("streetwear denim aesthetic"), "ootd")
+        self.assertEqual(main.detect_caption_persona("GRWM soft glam makeup"), "glam")
+        self.assertEqual(main.detect_caption_persona("", "Desi Glam"), "glam")
+        self.assertEqual(main.detect_caption_persona("", "Aesthetic OOTD"), "ootd")
+        self.assertEqual(main.detect_caption_persona("", "Dance/Vibe"), "dance")
+        self.assertEqual(main.detect_caption_persona("", "Ethnic/Traditional"), "ethnic")
+
+        seeds = {
+            "ethnic": "saree festive ethnic look",
+            "dance": "dance cover trending beat vibe",
+            "ootd": "streetwear denim casual outfit",
+            "glam": "GRWM soft glam makeup skincare",
+        }
+        seen_hooks, seen_ctas, seen_sets, seen_captions = set(), set(), set(), set()
+        for persona, seed in seeds.items():
+            for attempt in range(12):
+                package = main.build_caption_package(
+                    is_collab=(attempt % 5 == 4), seed=seed, post_number=attempt + 1,
+                    attempt=attempt,
+                )
+                self.assertEqual(package["persona"], persona)
+                tags = package["hashtags"]
+                self.assertGreaterEqual(len(tags), 4)
+                self.assertLessEqual(len(tags), 5)
+                self.assertEqual(len(tags), len({tag.casefold() for tag in tags}))
+                self.assertIn("#OOTDIndia", tags)
+                self.assertNotIn("#VirtualCreator", tags)
+                self.assertNotIn("@", package["caption"])
+                if attempt % 5 == 4:
+                    self.assertIn("\nAI virtual creator styling showcase\n", package["caption"])
+                seen_hooks.add(package["hook"])
+                seen_ctas.add(package["cta"])
+                seen_sets.add("|".join(sorted(tag.casefold() for tag in tags)))
+                seen_captions.add(package["caption"])
+        self.assertGreaterEqual(len(seen_hooks), 10)
+        self.assertGreaterEqual(len(seen_ctas), 12)
+        self.assertGreaterEqual(len(seen_sets), 30)
+        self.assertGreaterEqual(len(seen_captions), 40)
+
+    def test_caption_history_prevents_cross_account_duplicates_and_is_idempotent(self):
+        seed = "streetwear denim aesthetic street style"
+        pure = main.build_seo_caption(False, seed, 1)
+        with tempfile.TemporaryDirectory() as temp:
+            history_file = Path(temp) / "caption_history.json"
+            env = {"GITHUB_ACTIONS": "", "REPO_PAT": "", "GITHUB_TOKEN": "",
+                   "CAPTION_HISTORY_PATH": "", "ACCOUNT_ID": ""}
+            with patch.dict(os.environ, env):
+                captions, hashtag_sets = [], []
+                for account_index in range(1, 11):
+                    for post_index in range(2):
+                        account = f"account_{account_index}"
+                        caption = main.build_seo_caption(
+                            False, seed, 1, account_id=account,
+                            reel_id=f"reel-{account}-{post_index}",
+                            history_path=history_file,
+                        )
+                        lines = caption.splitlines()
+                        self.assertNotIn("@", caption)
+                        self.assertNotIn("#VirtualCreator", caption)
+                        tags = [word for word in lines[-1].split() if word.startswith("#")]
+                        self.assertGreaterEqual(len(tags), 4)
+                        self.assertLessEqual(len(tags), 5)
+                        self.assertEqual(len(tags), len({tag.casefold() for tag in tags}))
+                        self.assertIn("#OOTDIndia", tags)
+                        captions.append(caption)
+                        hashtag_sets.append("|".join(sorted(tag.casefold() for tag in tags)))
+                self.assertEqual(captions[0], pure)
+                self.assertEqual(len(set(captions)), len(captions))
+                self.assertEqual(len(set(hashtag_sets)), len(hashtag_sets))
+                stored = main.load_caption_history(history_file)
+                self.assertEqual(len(stored["entries"]), 20)
+                self.assertEqual(len(stored["captions"]), 20)
+                self.assertEqual(len(stored["hashtag_sets"]), 20)
+                # Same account + reel id is idempotent and never consumes a new slot.
+                again = main.build_seo_caption(
+                    False, seed, 1, account_id="account_1",
+                    reel_id="reel-account_1-0", history_path=history_file,
+                )
+                self.assertEqual(again, captions[0])
+                self.assertEqual(len(main.load_caption_history(history_file)["entries"]), 20)
+                # CAPTION_HISTORY_PATH override selects the same shared local ledger.
+                with patch.dict(os.environ, {"CAPTION_HISTORY_PATH": str(history_file)}):
+                    via_env = main.build_seo_caption(
+                        True, "festive saree styling", 6,
+                        account_id="account_1", reel_id="queued-reel-1",
+                    )
+                    self.assertNotIn(via_env, captions)
+                    self.assertNotIn("@", via_env)
+                    self.assertIn("AI virtual creator styling showcase", via_env)
+                self.assertEqual(len(main.load_caption_history(history_file)["entries"]), 21)
+                self.assertTrue(history_file.is_file())
+
+    def test_remote_caption_history_uses_contents_api_compare_and_swap(self):
+        env = {"CAPTION_HISTORY_PATH": "", "GITHUB_ACTIONS": "true",
+               "GITHUB_TOKEN": "test-token", "REPO_PAT": ""}
+
+        def response(status, payload):
+            item = type("Response", (), {"status_code": status, "payload": payload})()
+            item.json = lambda: item.payload
+            return item
+
+        seed = "festive saree ethnic"
+        store = {"content": None, "sha": None, "version": 0}
+        race = {"armed": True}
+
+        def fake_get(url, headers=None, params=None, timeout=None):
+            self.assertTrue(url.endswith("/contents/caption_history.json"))
+            self.assertEqual(params, {"ref": "main"})
+            self.assertEqual(headers["Authorization"], "Bearer test-token")
+            if store["content"] is None:
+                return response(404, {})
+            encoded = base64.b64encode(store["content"].encode()).decode()
+            return response(200, {"content": encoded, "sha": store["sha"]})
+
+        def fake_put(url, headers=None, **kwargs):
+            body = kwargs["json"]
+            self.assertTrue(url.endswith("/contents/caption_history.json"))
+            self.assertEqual(headers["Authorization"], "Bearer test-token")
+            self.assertEqual(body["branch"], "main")
+            self.assertNotIn("test-token", str(body))
+            if race["armed"]:
+                race["armed"] = False
+                other = main._empty_caption_history()
+                package = main.build_caption_package(False, seed, 1, attempt=0)
+                row = {
+                    "account_id": "account_2", "reel_id": "race-reel",
+                    "post_number": 1, "persona": package["persona"],
+                    "caption": package["caption"], "hashtags": list(package["hashtags"]),
+                    "caption_key": package["caption_key"], "hashtag_key": package["hashtag_key"],
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+                other["captions"][row["caption_key"]] = row
+                other["hashtag_sets"][row["hashtag_key"]] = row
+                other["entries"].append(row)
+                store["content"] = json.dumps(other)
+                store["version"] += 1
+                store["sha"] = f"sha-{store['version']}"
+                return response(409, {})
+            decoded = json.loads(base64.b64decode(body["content"]).decode())
+            if body.get("sha") != store["sha"]:
+                return response(409, {})
+            store["content"] = json.dumps(decoded)
+            store["version"] += 1
+            store["sha"] = f"sha-{store['version']}"
+            return response(200, {})
+
+        race_package = main.build_caption_package(False, seed, 1, attempt=0)
+        with patch.dict(os.environ, env), \
+             patch.object(main.requests, "get", side_effect=fake_get) as get, \
+             patch.object(main.requests, "put", side_effect=fake_put) as put, \
+             patch.object(main.time, "sleep"):
+            caption = main.build_seo_caption(
+                False, seed, 1, account_id="account_1", reel_id="reel-a")
+            self.assertNotEqual(caption, race_package["caption"])
+            self.assertGreaterEqual(get.call_count, 2)
+            self.assertEqual(put.call_count, 2)
+            stored = json.loads(store["content"])
+            self.assertEqual(len(stored["entries"]), 2)
+            self.assertEqual(len(stored["captions"]), 2)
+            self.assertEqual(len(stored["hashtag_sets"]), 2)
+            self.assertEqual(stored["entries"][0]["account_id"], "account_2")
+            self.assertEqual(stored["entries"][1]["account_id"], "account_1")
+            self.assertEqual(stored["entries"][1]["caption"], caption)
+            # Same account + reel id returns the committed caption without writing.
+            self.assertEqual(main.build_seo_caption(
+                False, seed, 1, account_id="account_1", reel_id="reel-a"), caption)
+            self.assertEqual(put.call_count, 2)
+            # A different account still gets a distinct caption and hashtag set.
+            other_caption = main.build_seo_caption(
+                False, seed, 1, account_id="account_3", reel_id="reel-c")
+            self.assertNotIn(other_caption, {caption, race_package["caption"]})
+            final_entries = json.loads(store["content"])["entries"]
+            self.assertEqual(len(final_entries), 3)
+            self.assertEqual(len({row["caption"] for row in final_entries}), 3)
+            self.assertEqual(len({row["hashtag_key"] for row in final_entries}), 3)
 
     def test_caption_strips_mentions_preserves_safe_hashtags_and_falls_back(self):
         self.assertEqual(main.clean_caption("New look by @creator! #fashion #reels"),
@@ -683,6 +879,7 @@ class RetryAndCaptionTests(unittest.TestCase):
         first = reel("unique-alpha", 100, "Alpha look #style")
         second = reel("unique-beta", 90, "Beta look #style")
         swapped_reels = []
+        published_captions = []
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             artifact = root / "discovered_reels.json"
@@ -692,7 +889,7 @@ class RetryAndCaptionTests(unittest.TestCase):
             for account in ("account_1", "account_2"):
                 env = {"DISCOVERED_REELS_PATH": str(artifact),
                        "REEL_CLAIMS_PATH": str(claims_path),
-                       "ACCOUNT_ID": account,
+                       "ACCOUNT_ID": account, "CAPTION_HISTORY_PATH": "",
                        "GITHUB_ACTIONS": "", "REPO_PAT": "", "GITHUB_TOKEN": "test-token"}
                 with patch.dict(os.environ, env), \
                      patch.object(main, "_validate_instagram_token_at_start"), \
@@ -702,7 +899,7 @@ class RetryAndCaptionTests(unittest.TestCase):
                      patch.object(main, "swap_face", return_value="") as swap, \
                      patch.object(main, "_upload_video_to_github_release",
                                   return_value=("https://cdn.example.test/final.mp4", 1)), \
-                     patch.object(main, "create_ig_reel_container", return_value="container"), \
+                     patch.object(main, "create_ig_reel_container", return_value="container") as create, \
                      patch.object(main, "wait_for_ig_container"), \
                      patch.object(main, "publish_ig_reel", return_value=f"media-{account}"), \
                      patch.object(main, "_delete_release_asset"):
@@ -712,7 +909,14 @@ class RetryAndCaptionTests(unittest.TestCase):
                 swap.assert_called_once()
                 self.assertEqual(swap.call_args.kwargs["account_id"], account)
                 swapped_reels.append(swap.call_args.kwargs["reel_id"])
+                published_captions.append(create.call_args.args[2])
             self.assertEqual(swapped_reels, ["unique-alpha", "unique-beta"])
+            self.assertEqual(len(set(published_captions)), 2)
+            caption_history = json.loads((root / "caption_history.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(caption_history["entries"]), 2)
+            self.assertEqual({row["caption"] for row in caption_history["entries"]},
+                             set(published_captions))
+            self.assertEqual(len({row["hashtag_key"] for row in caption_history["entries"]}), 2)
             account_one = json.loads((root / "history_account_1.json").read_text(encoding="utf-8"))
             account_two = json.loads((root / "history_account_2.json").read_text(encoding="utf-8"))
             self.assertEqual(account_one["posted"][0]["source_id"], "unique-alpha")

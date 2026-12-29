@@ -861,7 +861,8 @@ def run_queue_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     collab_slot = is_collab_post(next_number - 1)
     caption = build_seo_caption(
         is_collab=collab_slot, seed=str(asset.get("label") or ""), post_number=next_number,
-        persona=os.getenv("ACCOUNT_PERSONA", "")
+        persona=os.getenv("ACCOUNT_PERSONA", ""), account_id=account_id,
+        reel_id=source_id, history_path=_caption_history_file_for(history_path),
     )
     publish_attempted = False
     try:
@@ -1686,77 +1687,536 @@ def is_collab_post(published_count: int) -> bool:
     return next_number % 10 in {0, 5}
 
 
-def build_seo_caption(is_collab: bool = False, seed: str = "", post_number: int = 1,
-                     persona: str = "") -> str:
-    """Build a rotating caption from public source cues and optional account persona."""
-    sequence = max(1, int(post_number))
-    cues = f"{clean_caption(seed, fallback='')} {persona}".casefold()
-    categories = (
-        ("festive", ("saree", "sari", "ethnic", "festive", "lehenga", "kurta")),
-        ("streetwear", ("streetwear", "denim", "sneaker", "casual", "jeans", "oversized")),
-        ("party", ("party", "glam", "evening", "night out", "dress", "heels")),
-        ("beauty", ("beauty", "grwm", "makeup", "skincare", "glow", "lipstick")),
-        ("lifestyle", ("aesthetic", "lifestyle", "coffee", "travel", "morning", "vibe")),
+# 100% free local Viral Indian Reel Caption & Hashtag Engine.
+# Four context personas, 60 hooks (Hinglish + English), 32 engagement CTAs and
+# 80+ rotating Indian fashion/dance/viral hashtags. Every post picks 4-5
+# relevant tags (Meta's 3-5 best practice) and caption_history.json prevents
+# any two posts/accounts from sharing a caption or a hashtag set.
+CAPTION_PERSONAS = ("ethnic", "ootd", "glam", "dance")
+CAPTION_PERSONA_CUES = {
+    "ethnic": ("saree", "sari", "ethnic", "traditional", "festive", "lehenga",
+               "kurta", "kurti", "dupatta", "bindi", "wedding", "shaadi",
+               "navratri", "diwali", "anarkali", "jhumka", "ethnicwear"),
+    "dance": ("dance", "dancing", "dancecover", "choreography", "choreo", "beat",
+              "beats", "move", "moves", "hookstep", "trending", "vibe", "vibes",
+              "groove", "energy", "song", "music", "bollywood", "hook", "step"),
+    "glam": ("glam", "makeup", "grwm", "beauty", "skincare", "lipstick", "glow",
+             "glamour", "party", "heels", "evening", "night", "glossy",
+             "getready", "softglam", "desiglam"),
+    "ootd": ("ootd", "outfit", "fashion", "style", "styling", "streetwear",
+             "street", "denim", "casual", "aesthetic", "jeans", "sneaker",
+             "sneakers", "coord", "blazer", "everyday", "look", "wear",
+             "lifestyle", "minimal", "wardrobe"),
+}
+CAPTION_HOOKS = {
+    "ethnic": (
+        "Saree festive ethnic wear styling? Wait till you see how this drape turns out ✨",
+        "Festive saree ethnic wear styling idea with a fresh twist — desi girls, save this look",
+        "Ethnic saree look for festive season, styled in under 2 minutes",
+        "This festive saree styling is giving pure ethnic queen energy",
+        "Saree look for wedding season with a modern ethnic touch",
+        "Festive ethnic wear, but make it effortless and royal",
+        "Saree styling hacks for festive days that every desi girl needs",
+        "Ethnic festive vibe with this saree drape and minimal glam",
+        "Lehenga and ethnic festive look for your next shaadi function",
+        "Kurta set ethnic wear for festive mornings with a clean finish",
+        "Traditional saree look with a soft festive glow, save for later",
+        "Desi festive outfit check: saree, bindi and golden hour magic",
+        "Navratri festive ethnic wear styling that feels fresh every time",
+        "Diwali ethnic look with a saree twist and subtle sparkle",
+        "Wedding season ethnic wear: saree styling done the playful way",
+    ),
+    "dance": (
+        "Dance reel energy that makes you want to hit replay",
+        "This hookstep trending dance vibe is pure dopamine",
+        "Dance cover with clean moves and full vibe check",
+        "Trending dance reel you will want to learn tonight",
+        "Beat drop dance reel with an effortless vibe",
+        "Desi dance vibe for your next trending reel",
+        "Hitting this dance trend with a Bollywood beat twist",
+        "Dance practice turned into a full vibe reel",
+        "This trending hookstep dance deserves a rewatch",
+        "Dance reel with main character energy and desi beat",
+        "Groove check: trending dance moves for your next reel",
+        "POV: your favourite song comes on and the dance vibe starts",
+        "Full energy dance reel that sets the trending mood",
+        "Bollywood beat dance reel with clean choreography",
+        "Turn up the music and let the dance vibe take over",
+    ),
+    "ootd": (
+        "Streetwear outfit check with denim layers and casual cool",
+        "Denim streetwear casual look that works for every plan",
+        "Aesthetic OOTD with a clean streetwear finish",
+        "Streetwear denim styling for an easy casual day",
+        "Everyday casual outfit with a streetwear edge",
+        "Aesthetic outfit inspo with denim and neutral tones",
+        "Casual streetwear fit check that deserves a save",
+        "Denim on denim streetwear look with an aesthetic vibe",
+        "Minimal aesthetic OOTD for college and coffee runs",
+        "Streetwear casual outfit idea with sneakers and denim",
+        "Clean aesthetic look for your next outfit check",
+        "Everyday streetwear styling with a relaxed fit",
+        "Outfit of the day: casual denim with a streetwear touch",
+        "Aesthetic OOTD styling for a simple yet standout look",
+        "Streetwear layers and casual denim for the win",
+    ),
+    "glam": (
+        "GRWM soft glam makeup and outfit for a night out",
+        "GRWM beauty routine with skincare prep and soft makeup magic",
+        "Desi glam makeup look that glows on camera",
+        "GRWM golden hour glam with minimal makeup magic",
+        "GRWM soft glam makeup with skincare prep and bold lipstick",
+        "GRWM party glam: makeup, hair and outfit ready",
+        "Desi glam outfit with glossy makeup and statement earrings",
+        "Beauty GRWM for a wedding night with flawless base",
+        "Skincare first, then soft glam makeup for the evening",
+        "GRWM date night glam with dewy base and lipstick",
+        "Glam makeup transition with a fresh beauty glow",
+        "GRWM effortless desi glam for festive evenings",
+        "Makeup and outfit GRWM with a luminous beauty finish",
+        "Glossy desi glam look with soft curls and lipstick",
+        "GRWM everyday beauty to evening glam in minutes",
+    ),
+}
+CAPTION_CTAS = (
+    "Save this for your next outfit plan!",
+    "Comment your favourite look below!",
+    "Send this to your style bestie right now!",
+    "Follow for daily desi fashion inspo!",
+    "Tag someone who needs this look!",
+    "Double tap if you would wear this!",
+    "Share this with your reel partner!",
+    "Drop a fire emoji if you love this vibe!",
+    "Save it, try it, and thank us later!",
+    "Which look is your favourite? Tell us below!",
+    "Comment SAVE if you want more styling ideas!",
+    "Follow along for more viral Indian reels!",
+    "Send this to the friend who steals your outfits!",
+    "Share this on your story and tag us!",
+    "Comment your next outfit request!",
+    "Save this before your next shopping spree!",
+    "Double tap for more looks like this!",
+    "Tell us your vibe in the comments!",
+    "Share this with someone planning their next look!",
+    "Follow for your daily dose of desi glam!",
+    "Comment a heart if this made you smile!",
+    "Save this reel for later inspiration!",
+    "Tag your dress-up partner in crime!",
+    "Drop your city in the comments!",
+    "Share this with your bestie group chat!",
+    "Follow for more trending Indian fashion!",
+    "Comment yes if you would style it this way!",
+    "Save this look for your next big day!",
+    "Send this to someone who loves ethnic fits!",
+    "Double tap and share the love!",
+    "Tell us which trend you want next!",
+    "Follow and save so you never miss a look!",
+)
+CAPTION_CORE_HASHTAGS = (
+    "#OOTDIndia", "#IndianFashion", "#ReelItFeelIt", "#ViralReels",
+    "#ExplorePage", "#TrendingReels", "#DesiVibes", "#IndianCreator",
+    "#FashionReels", "#StyleInspo", "#InstaFashion", "#IndianStyle",
+)
+CAPTION_PERSONA_HASHTAGS = {
+    "ethnic": (
+        "#SareeStyle", "#EthnicWear", "#FestiveLook", "#SareeInspo",
+        "#IndianWear", "#DesiFashion", "#EthnicFashion", "#LehengaLove",
+        "#KurtaStyle", "#SareeLove", "#TraditionalWear", "#FestiveFashion",
+        "#WeddingSeason", "#DesiLook", "#BindiStyle", "#IndianWedding",
+        "#EthnicStyle", "#SareeDraping", "#FestiveVibes", "#IndianOutfit",
+        "#DesiStyle", "#SareeLook", "#EthnicVibes", "#FestiveSeason",
+        "#TraditionalLook", "#IndianFestival",
+    ),
+    "dance": (
+        "#DanceReels", "#DanceVideo", "#HookStep", "#BollywoodDance",
+        "#DanceChallenge", "#ReelVibes", "#ViralDance", "#DanceTrend",
+        "#Choreography", "#DanceCover", "#DancePractice", "#TrendingAudio",
+        "#ReelsTrending", "#DesiDance", "#BollywoodBeats", "#DanceVibes",
+        "#MoveWithMe", "#ReelTransition", "#DanceCommunity", "#ReelFamous",
+        "#TrendingNow", "#DanceLife", "#GrooveOn", "#BeatDrop",
+        "#ReelIndia", "#DancingQueen",
+    ),
+    "ootd": (
+        "#DenimStyle", "#StreetwearIndia", "#CasualOutfit", "#AestheticOOTD",
+        "#OutfitIdeas", "#OOTDStyle", "#StreetStyle", "#DailyStyle",
+        "#EverydayFashion", "#LookBook", "#OutfitInspo", "#FashionInspo",
+        "#CasualStyle", "#StreetwearLook", "#AestheticStyle", "#MinimalStyle",
+        "#CollegeOutfit", "#CoffeeRunLook", "#EffortlessStyle", "#TrendyOutfit",
+        "#StyleDiaries", "#OOTDInspo", "#FashionDaily", "#OutfitCheck",
+        "#WardrobeIdeas", "#IndianStreetStyle", "#UrbanStyle",
+    ),
+    "glam": (
+        "#DesiGlam", "#GRWM", "#SoftGlam", "#MakeupInspo",
+        "#BeautyIndia", "#GlamLook", "#IndianMakeup", "#SkincareRoutine",
+        "#LipstickLove", "#GlowUp", "#PartyMakeup", "#EveningGlam",
+        "#BeautyCreator", "#MakeupArtist", "#DesiBeauty", "#FestiveGlam",
+        "#WeddingMakeup", "#NaturalMakeup", "#BeautyReels", "#GetReadyWithMe",
+        "#GlamVibes", "#MakeupLook", "#SkincareIndia", "#IndianBeauty",
+        "#GlamReel", "#BridalGlam",
+    ),
+}
+INDIAN_HASHTAGS = tuple(dict.fromkeys(
+    CAPTION_CORE_HASHTAGS + tuple(
+        tag for tags in CAPTION_PERSONA_HASHTAGS.values() for tag in tags
     )
-    category = next((name for name, terms in categories if any(term in cues for term in terms)), "fashion")
-    hooks = {
-        "festive": (
-            "Indian festive fashion, styled for your next celebration ✨ Save this look for outfit inspo.",
-            "Saree styling idea for festive season ✨ Save this Indian ethnic wear look.",
-            "Indian ethnic wear with a festive finish ✨ Keep this styling inspo saved.",
-            "Festive saree styling inspo ✨ Send this look to someone planning an outfit.",
-            "A fresh Indian festive look ✨ Save it for your next celebration.",
-        ),
-        "streetwear": (
-            "Modern streetwear outfit idea ✨ Save this casual look for later.",
-            "Denim styling inspo for an easy everyday fit ✨ Save this look.",
-            "Casual Indian street style ✨ Send this outfit idea to your style friend.",
-            "Everyday streetwear with a clean finish ✨ Keep this fit inspo handy.",
-            "A relaxed denim outfit idea ✨ Save it for your next styling day.",
-        ),
-        "party": (
-            "Party outfit inspo with a glam finish ✨ Save this look for later.",
-            "Evening wear styling idea ✨ Send this look to your going-out friend.",
-            "A polished party look ✨ Save it for your next night out.",
-            "Glam outfit inspiration for the evening ✨ Keep this look saved.",
-            "Party styling with a little extra shine ✨ Save this outfit idea.",
-        ),
-        "beauty": (
-            "GRWM beauty and outfit inspo ✨ Save this look for your next get-ready day.",
-            "Everyday makeup with a soft glam finish ✨ Keep this beauty inspo saved.",
-            "Beauty and lifestyle styling idea ✨ Send this GRWM look to a friend.",
-            "A fresh makeup and outfit mood ✨ Save it for your next GRWM.",
-            "Soft glam beauty inspo ✨ Keep this look handy for later.",
-        ),
-        "lifestyle": (
-            "Aesthetic lifestyle and outfit inspo ✨ Save this mood for later.",
-            "Everyday fashion with an easy lifestyle feel ✨ Send this look to a friend.",
-            "A little style inspiration for your day ✨ Keep this look saved.",
-            "Fashion and lifestyle moodboard inspo ✨ Save this idea for later.",
-            "A soft aesthetic outfit moment ✨ Share this styling mood with a friend.",
-        ),
-        "fashion": (
-            "Indian fashion and outfit styling inspo ✨ Save this look for later.",
-            "A modern outfit idea with an aesthetic finish ✨ Send it to a style friend.",
-            "Fashion creator styling inspiration ✨ Keep this look saved for later.",
-            "A fresh Indian fashion mood ✨ Save this outfit idea for another day.",
-            "Everyday style inspo with a polished finish ✨ Share this look with a friend.",
-        ),
-    }
-    tag_sets = {
-        "festive": ("#IndianFashion #SareeStyle #FestiveLook #OOTDIndia", "#EthnicWear #SareeInspo #FestiveStyle #OOTDIndia"),
-        "streetwear": ("#StreetwearIndia #DenimStyle #CasualOutfit #OOTDIndia", "#OOTDIndia #StreetStyle #DenimInspo #IndianFashion"),
-        "party": ("#PartyWear #GlamStyle #EveningLook #OOTDIndia", "#PartyOutfit #IndianFashion #StyleInspo #OOTDIndia"),
-        "beauty": ("#GRWM #BeautyIndia #SoftGlam #OOTDIndia", "#MakeupInspo #BeautyCreator #OOTDIndia #IndianFashion"),
-        "lifestyle": ("#AestheticReels #LifestyleIndia #StyleInspo #OOTDIndia", "#IndianFashion #DailyStyle #OOTDIndia #StyleInspo"),
-        "fashion": ("#IndianFashion #OOTDIndia #StyleInspo #OutfitIdeas", "#OutfitIdeas #FashionCreator #AestheticReels #OOTDIndia"),
-    }
-    index = (sequence - 1) % len(hooks[category])
-    lines = [hooks[category][index]]
+))
+CAPTION_HISTORY_FILENAME = "caption_history.json"
+CAPTION_HISTORY_PATH = BASE_DIR / CAPTION_HISTORY_FILENAME
+CAPTION_UNIQUE_ATTEMPTS = 256
+
+
+def _caption_seed_words(seed: str) -> list[str]:
+    cleaned = clean_caption(seed, fallback="")
+    return [word for word in re.findall(r"[a-z0-9]+", cleaned.casefold()) if len(word) >= 3]
+
+
+def detect_caption_persona(seed: str = "", persona: str = "") -> str:
+    """Detect one of ethnic / dance / ootd / glam from source caption + account persona."""
+    cues = f"{clean_caption(seed, fallback='')} {persona}".casefold()
+    if not cues.strip():
+        return "ootd"
+    scores = {}
+    for key in CAPTION_PERSONAS:
+        scores[key] = sum(cues.count(term) for term in CAPTION_PERSONA_CUES[key])
+    best = max(CAPTION_PERSONAS, key=lambda key: (scores[key], -CAPTION_PERSONAS.index(key)))
+    if scores[best] <= 0:
+        return "ootd"
+    return best
+
+
+def _select_caption_hook(persona: str, seed_words: list[str], post_number: int,
+                         attempt: int) -> str:
+    hooks = CAPTION_HOOKS[persona]
+    unique_words = list(dict.fromkeys(seed_words))
+    scored = [sum(1 for word in unique_words if word in hook.casefold()) for hook in hooks]
+    top = max(scored) if scored else 0
+    seed_hash = int(hashlib.sha256(
+        clean_caption(" ".join(seed_words), fallback="").encode("utf-8")
+    ).hexdigest()[:8], 16)
+    if top > 0:
+        # Attempt 0 always picks from the best keyword-matched hooks so a fresh
+        # post stays tightly on-vibe. Collision retries then rotate outward
+        # through the remaining hooks of the same persona for full variety.
+        primary = [index for index, score in enumerate(scored) if score == top]
+        rest = sorted((index for index, score in enumerate(scored) if score < top),
+                      key=lambda index: (-scored[index], index))
+        start = (int(post_number) - 1 + seed_hash) % len(primary)
+        ordered = primary[start:] + primary[:start] + rest
+    else:
+        ordered = list(range(len(hooks)))
+        start = (int(post_number) - 1 + seed_hash) % len(ordered)
+        ordered = ordered[start:] + ordered[:start]
+    return hooks[ordered[int(attempt) % len(ordered)]]
+
+
+def _select_caption_hashtags(persona: str, seed_words: list[str], post_number: int,
+                             attempt: int) -> list[str]:
+    pool = list(dict.fromkeys(list(CAPTION_CORE_HASHTAGS)
+                              + list(CAPTION_PERSONA_HASHTAGS[persona])))
+    unique_words = list(dict.fromkeys(seed_words))
+    matched = [tag for tag in pool
+               if any(len(word) >= 3 and word in tag.casefold() for word in unique_words)]
+    tag_count = 4 + ((int(post_number) + len(unique_words) + attempt) % 2)
+    chosen = ["#OOTDIndia"]
+    if matched:
+        matched_pick = matched[(int(post_number) - 1 + attempt) % len(matched)]
+        if matched_pick not in chosen:
+            chosen.append(matched_pick)
+    seed_hash = int(hashlib.sha256(
+        clean_caption(" ".join(seed_words), fallback="").encode("utf-8")
+    ).hexdigest()[:8], 16)
+    cursor = (seed_hash + int(post_number) * 3 + attempt * 5) % len(pool)
+    scanned = 0
+    while len(chosen) < tag_count and scanned < len(pool) * 2:
+        tag = pool[cursor % len(pool)]
+        if tag not in chosen:
+            chosen.append(tag)
+        cursor += 1
+        scanned += 1
+    return chosen
+
+
+def build_caption_package(is_collab: bool = False, seed: str = "", post_number: int = 1,
+                          persona: str = "", attempt: int = 0) -> dict[str, Any]:
+    """Build one deterministic caption package (hook + CTA + disclosure + 4-5 tags)."""
+    sequence = max(1, int(post_number))
+    cleaned_seed = clean_caption(seed, fallback="")
+    words = _caption_seed_words(cleaned_seed)
+    persona_key = detect_caption_persona(seed=seed, persona=persona)
+    hook = _select_caption_hook(persona_key, words, sequence, attempt)
+    seed_hash = int(hashlib.sha256(cleaned_seed.casefold().encode("utf-8")).hexdigest()[:8], 16)
+    cta_index = (sequence - 1 + (seed_hash % len(CAPTION_CTAS)) + attempt * 7) % len(CAPTION_CTAS)
+    cta = CAPTION_CTAS[cta_index]
+    hashtags = _select_caption_hashtags(persona_key, words, sequence, attempt)
+    lines = [f"{hook} {cta}"]
     if is_collab:
-        lines.append("AI virtual creator styling showcase.")
-    lines.append(tag_sets[category][(sequence - 1) % 2])
-    return "\n".join(lines)
+        lines.append("AI virtual creator styling showcase")
+    lines.append(" ".join(hashtags))
+    caption = "\n".join(lines)
+    return {
+        "caption": caption,
+        "hook": hook,
+        "cta": cta,
+        "hashtags": hashtags,
+        "persona": persona_key,
+        "caption_key": hashlib.sha256(caption.encode("utf-8")).hexdigest(),
+        "hashtag_key": "|".join(sorted(tag.casefold() for tag in hashtags)),
+    }
+
+
+def _empty_caption_history() -> dict[str, Any]:
+    return {"version": 1, "captions": {}, "hashtag_sets": {}, "entries": []}
+
+
+def _parse_caption_history(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return _empty_caption_history()
+    raw_captions = raw.get("captions")
+    raw_hashtag_sets = raw.get("hashtag_sets")
+    raw_entries = raw.get("entries")
+    captions = {
+        str(key): dict(value) for key, value in (
+            raw_captions.items() if isinstance(raw_captions, dict) else ())
+        if isinstance(value, dict)
+    }
+    hashtag_sets = {
+        str(key): dict(value) for key, value in (
+            raw_hashtag_sets.items() if isinstance(raw_hashtag_sets, dict) else ())
+        if isinstance(value, dict)
+    }
+    entries = [dict(row) for row in (
+        raw_entries if isinstance(raw_entries, (list, tuple)) else ())
+        if isinstance(row, dict)]
+    for row in entries:
+        caption_key = str(row.get("caption_key") or "")
+        if caption_key and caption_key not in captions:
+            captions[caption_key] = row
+        hashtag_key = str(row.get("hashtag_key") or "")
+        if hashtag_key and hashtag_key not in hashtag_sets:
+            hashtag_sets[hashtag_key] = row
+    return {
+        "version": 1,
+        "captions": captions,
+        "hashtag_sets": hashtag_sets,
+        "entries": entries,
+    }
+
+
+def _caption_history_env_path() -> Path | None:
+    value = os.getenv("CAPTION_HISTORY_PATH", "").strip()
+    return Path(value) if value else None
+
+
+def _caption_history_token() -> str:
+    return (os.getenv("REPO_PAT", "") or os.getenv("GITHUB_TOKEN", "")).strip()
+
+
+def _caption_history_remote_enabled() -> bool:
+    return (os.getenv("GITHUB_ACTIONS", "").strip().lower() == "true"
+            and bool(_caption_history_token()))
+
+
+def _caption_history_file_for(history_path: Path | None) -> Path | None:
+    """Resolve the shared caption ledger: env override, Actions API, or local file."""
+    env_path = _caption_history_env_path()
+    if env_path is not None:
+        return env_path
+    if _caption_history_remote_enabled():
+        return None
+    base = Path(history_path).resolve().parent if history_path is not None else BASE_DIR
+    return base / CAPTION_HISTORY_FILENAME
+
+
+def load_caption_history(path: Path | str | None = None) -> dict[str, Any]:
+    target = Path(path) if path is not None else (
+        _caption_history_env_path() or CAPTION_HISTORY_PATH)
+    if not target.is_file():
+        return _empty_caption_history()
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PipelineError("Caption history is corrupt.") from exc
+    return _parse_caption_history(raw)
+
+
+def _save_caption_history_local(path: Path, history: dict[str, Any]) -> bool:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
+    temporary.write_text(
+        json.dumps(history, ensure_ascii=True, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(temporary, path)
+    return True
+
+
+def save_caption_history(history: dict[str, Any], path: Path | str | None = None) -> bool:
+    target = Path(path) if path is not None else (
+        _caption_history_env_path() or CAPTION_HISTORY_PATH)
+    return _save_caption_history_local(target, _parse_caption_history(history))
+
+
+def _caption_history_remote_url() -> str:
+    return (f"{GITHUB_API_BASE}/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}"
+            f"/contents/{CAPTION_HISTORY_FILENAME}")
+
+
+def _caption_history_api_headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def _read_caption_history_remote() -> tuple[dict[str, Any], str | None]:
+    response = None
+    for attempt in range(4):
+        try:
+            response = requests.get(
+                _caption_history_remote_url(),
+                headers=_caption_history_api_headers(_caption_history_token()),
+                params={"ref": "main"}, timeout=HTTP_TIMEOUT,
+            )
+        except requests.RequestException as exc:
+            if attempt == 3:
+                raise PipelineError("Could not read caption history (network error).") from exc
+            time.sleep((0.5, 1.5, 3.0)[attempt])
+            continue
+        if response.status_code in {500, 502, 503, 504} and attempt < 3:
+            time.sleep((0.5, 1.5, 3.0)[attempt])
+            continue
+        break
+    if response is None:
+        raise PipelineError("Could not read caption history.")
+    if response.status_code == 404:
+        return _empty_caption_history(), None
+    if response.status_code != 200:
+        raise PipelineError(f"Could not read caption history (HTTP {response.status_code}).")
+    payload = response.json()
+    if not isinstance(payload, dict):
+        raise PipelineError("Caption history response was invalid.")
+    content = str(payload.get("content") or "").replace("\n", "")
+    raw: Any = _empty_caption_history()
+    if content:
+        try:
+            raw = json.loads(base64.b64decode(content).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise PipelineError("Caption history is corrupt.") from exc
+    return _parse_caption_history(raw), (str(payload.get("sha") or "") or None)
+
+
+def _write_caption_history_remote(history: dict[str, Any], sha: str | None) -> bool:
+    body = json.dumps(history, ensure_ascii=True, indent=2, sort_keys=True) + "\n"
+    payload: dict[str, Any] = {
+        "message": "Update caption history",
+        "content": base64.b64encode(body.encode("utf-8")).decode("ascii"),
+        "branch": "main",
+    }
+    if sha:
+        payload["sha"] = sha
+    response = None
+    for attempt in range(4):
+        try:
+            response = requests.put(
+                _caption_history_remote_url(),
+                headers=_caption_history_api_headers(_caption_history_token()),
+                json=payload, timeout=HTTP_TIMEOUT,
+            )
+        except requests.RequestException as exc:
+            if attempt == 3:
+                raise PipelineError("Could not update caption history (network error).") from exc
+            time.sleep((0.5, 1.5, 3.0)[attempt])
+            continue
+        if response.status_code in {500, 502, 503, 504} and attempt < 3:
+            time.sleep((0.5, 1.5, 3.0)[attempt])
+            continue
+        break
+    if response is None:
+        raise PipelineError("Could not update caption history.")
+    if response.status_code in (200, 201):
+        return True
+    if response.status_code in (404, 409, 422):
+        return False
+    raise PipelineError(f"Could not update caption history (HTTP {response.status_code}).")
+
+
+def _select_caption_with_history(is_collab: bool, seed: str, post_number: int,
+                                 persona: str, account_id: str, reel_id: str,
+                                 history_file: Path | None, use_remote: bool) -> str:
+    account_key = str(account_id or _claim_account_id() or "").strip()
+    reel_key = str(reel_id or "").strip()
+    for attempt in range(CAPTION_UNIQUE_ATTEMPTS):
+        if use_remote:
+            history, sha = _read_caption_history_remote()
+        else:
+            history = load_caption_history(history_file)
+            sha = None
+        if reel_key:
+            for row in history.get("entries", []):
+                if (str(row.get("account_id", "")) == account_key
+                        and str(row.get("reel_id", "")) == reel_key
+                        and row.get("caption")):
+                    return str(row["caption"])
+        package = build_caption_package(
+            is_collab=is_collab, seed=seed, post_number=post_number,
+            persona=persona, attempt=attempt,
+        )
+        caption_key = package["caption_key"]
+        hashtag_key = package["hashtag_key"]
+        if caption_key in history["captions"] or hashtag_key in history["hashtag_sets"]:
+            continue
+        row = {
+            "account_id": account_key,
+            "reel_id": reel_key,
+            "post_number": int(post_number),
+            "persona": package["persona"],
+            "caption": package["caption"],
+            "hashtags": list(package["hashtags"]),
+            "caption_key": caption_key,
+            "hashtag_key": hashtag_key,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        history["captions"][caption_key] = row
+        history["hashtag_sets"][hashtag_key] = row
+        history["entries"].append(row)
+        if use_remote:
+            if _write_caption_history_remote(history, sha):
+                return package["caption"]
+            time.sleep((0.2, 0.5, 1.0, 2.0)[min(attempt % 4, 3)])
+            continue
+        _save_caption_history_local(history_file, history)
+        return package["caption"]
+    raise PipelineError("Could not allocate a unique caption and hashtag set.")
+
+
+def build_seo_caption(is_collab: bool = False, seed: str = "", post_number: int = 1,
+                      persona: str = "", account_id: str = "", reel_id: str = "",
+                      history_path: Path | str | None = None) -> str:
+    """Build a viral caption; when history context is given, dedupe globally."""
+    history_file: Path | None = None
+    use_remote = False
+    if history_path is not None:
+        history_file = Path(history_path)
+    else:
+        env_path = _caption_history_env_path()
+        if env_path is not None:
+            history_file = env_path
+        elif account_id or reel_id:
+            if _caption_history_remote_enabled():
+                use_remote = True
+            else:
+                history_file = CAPTION_HISTORY_PATH
+    if not use_remote and history_file is None:
+        return build_caption_package(
+            is_collab=is_collab, seed=seed, post_number=post_number,
+            persona=persona, attempt=0,
+        )["caption"]
+    return _select_caption_with_history(
+        is_collab=is_collab, seed=seed, post_number=post_number, persona=persona,
+        account_id=account_id, reel_id=reel_id, history_file=history_file,
+        use_remote=use_remote,
+    )
 
 def _history_source_ids(history: dict[str, Any]) -> set[str]:
     seen: set[str] = set()
@@ -2737,7 +3197,8 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     collab_slot = is_collab_post(next_number - 1)
     caption = build_seo_caption(
         is_collab=collab_slot, seed=caption, post_number=next_number,
-        persona=os.getenv("ACCOUNT_PERSONA", "")
+        persona=os.getenv("ACCOUNT_PERSONA", ""), account_id=account_id,
+        reel_id=str(reel["id"]), history_path=_caption_history_file_for(history_path),
     )
     log.info("Face-swap passed. Output file: static/output.mp4")
 

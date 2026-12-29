@@ -637,6 +637,12 @@ def _restore_face(frame, face, session):
     alpha = np.clip(alpha, 0.0, 1.0)[:, :, None]
     return np.clip(frame.astype(np.float32) * (1-alpha) + patch.astype(np.float32) * alpha, 0, 255).astype(np.uint8)
 
+FACE_UPPER_CONTOUR_SCALE = 1.0
+FACE_LOWER_CONTOUR_SCALE = 0.93
+FACE_UPPER_CONTOUR_RIDGE_RATIO = 0.25
+FEATURE_LOCK_DILATE_PX = 2
+
+
 def _face_contour_mask(face, shape):
     """Build a frame-sized inner-face mask from detected landmarks."""
     height, width = shape[:2]
@@ -645,9 +651,16 @@ def _face_contour_mask(face, shape):
     points = np.asarray(landmarks, dtype=np.float32) if landmarks is not None else np.empty((0, 2))
     if points.shape == (106, 2) and np.isfinite(points).all():
         hull = cv2.convexHull(points.astype(np.float32)).reshape(-1, 2)
-        # Inset the hull slightly to avoid sampling beyond the visible jaw.
+        # Keep the upper brow/forehead ridge at full landmark scale (1.00) so
+        # original eyebrows and bindis are completely covered, and contract
+        # only the lower jaw/chin boundary slightly instead.
         center = hull.mean(axis=0)
-        hull = center + (hull - center) * 0.93
+        span = max(float(np.ptp(hull[:, 1])), 1.0)
+        upper = np.clip((center[1] - hull[:, 1]) / (FACE_UPPER_CONTOUR_RIDGE_RATIO * span),
+                        0.0, 1.0)
+        scales = FACE_LOWER_CONTOUR_SCALE + (
+            FACE_UPPER_CONTOUR_SCALE - FACE_LOWER_CONTOUR_SCALE) * upper
+        hull = center + (hull - center) * scales[:, None]
     else:
         kps = np.asarray(getattr(face, 'kps', []), dtype=np.float32)
         if kps.shape != (5, 2) or not np.isfinite(kps).all():
@@ -744,6 +757,29 @@ def _feature_lock_mask(face, shape):
             pts[:, 0] = np.clip(pts[:, 0], 0, width - 1)
             pts[:, 1] = np.clip(pts[:, 1], 0, height - 1)
             cv2.fillConvexPoly(mask, pts, 255, lineType=cv2.LINE_AA)
+        left_brow, right_brow = points[43:52], points[97:106]
+        if len(left_brow) >= 3 and len(right_brow) >= 3:
+            # Lock the complete eyebrow band plus the glabella as one solid
+            # region so the original eyebrow never ghosts through the swap.
+            brow_band = np.concatenate([left_brow, right_brow], axis=0)
+            hull = cv2.convexHull(brow_band.astype(np.float32)).reshape(-1, 2)
+            pts = np.rint(hull).astype(np.int32)
+            pts[:, 0] = np.clip(pts[:, 0], 0, width - 1)
+            pts[:, 1] = np.clip(pts[:, 1], 0, height - 1)
+            cv2.fillConvexPoly(mask, pts, 255, lineType=cv2.LINE_AA)
+            # Bindi/forehead-glint lock: ellipse above the glabella between
+            # the inner brows covers a small bindi or forehead detail.
+            x_min, x_max = float(brow_band[:, 0].min()), float(brow_band[:, 0].max())
+            y_top, y_bottom = float(brow_band[:, 1].min()), float(brow_band[:, 1].max())
+            brow_span = max(x_max - x_min, 4.0)
+            brow_height = max(y_bottom - y_top, 3.0)
+            center = (int(round((x_min + x_max) * 0.5)), int(round(y_top)))
+            axes = (max(3, int(round(brow_span * 0.18))),
+                    max(4, int(round(brow_height * 1.8 + 3.0))))
+            cv2.ellipse(mask, center, axes, 0, 0, 360, 255, -1, cv2.LINE_AA)
+        if FEATURE_LOCK_DILATE_PX > 0:
+            size = FEATURE_LOCK_DILATE_PX * 2 + 1
+            mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))
         return mask > 0
     kps = np.asarray(getattr(face, 'kps', []), dtype=np.float32)
     if kps.shape != (5, 2) or not np.isfinite(kps).all():
@@ -760,6 +796,10 @@ def _feature_lock_mask(face, shape):
     cv2.line(mask, (int(round(float(eye_mid[0]))), int(round(float(eye_mid[1])))),
              (int(round(float(kps[2][0]))), int(round(float(kps[2][1])))),
              255, thickness=max(3, int(round(eye_span * 0.14))), lineType=cv2.LINE_AA)
+    cv2.ellipse(mask,
+                (int(round(float(eye_mid[0]))), int(round(float(eye_mid[1] - eye_ry * 2.0)))),
+                (max(2, int(round(eye_span * 0.22))), max(2, int(round(eye_ry * 1.6)))),
+                0, 0, 360, 255, -1, cv2.LINE_AA)
     mouth_center = (kps[3] + kps[4]) * 0.5
     mouth_half = max(3.0, float(np.linalg.norm(kps[4] - kps[3])) * 0.5)
     cv2.ellipse(mask, (int(round(float(mouth_center[0]))), int(round(float(mouth_center[1])))),
@@ -812,6 +852,11 @@ def _foreground_occluder_mask(frame, face, feature_mask=None, reference=None):
     region = face_mask & ~locked
     if not region.any():
         return np.zeros((height, width), dtype=np.float32)
+    # Detect the occluder across the whole face contour (including feature
+    # polygons) so large hands/brows/bindis cannot split a hand component into
+    # pieces below the area threshold. Feature locks are still forced to swapped
+    # alpha 1.0 by the caller, so an occluder never punches holes in them.
+    face_region = face_mask
     bbox = np.asarray(getattr(face, 'bbox', []), dtype=np.float32)
     contour_x, contour_y, contour_w, contour_h = cv2.boundingRect(face_mask.astype(np.uint8))
     if bbox.shape == (4,) and np.isfinite(bbox).all() and bbox[2] > bbox[0] and bbox[3] > bbox[1]:
@@ -827,6 +872,7 @@ def _foreground_occluder_mask(frame, face, feature_mask=None, reference=None):
     right = min(width, contour_x + contour_w + pad)
     bottom = min(height, contour_y + contour_h + pad)
     region_roi = region[top:bottom, left:right]
+    face_roi = face_region[top:bottom, left:right]
     if int(np.count_nonzero(region_roi)) < 12:
         return np.zeros((height, width), dtype=np.float32)
     lab = cv2.cvtColor(frame[top:bottom, left:right], cv2.COLOR_BGR2LAB).astype(np.float32)
@@ -843,14 +889,14 @@ def _foreground_occluder_mask(frame, face, feature_mask=None, reference=None):
                                    OCCLUSION_LUMA_THRESHOLD_RATIO * float(ref_std[0])))
     chroma_threshold = min(32.0, max(OCCLUSION_CHROMA_THRESHOLD_MIN,
                                      OCCLUSION_CHROMA_THRESHOLD_RATIO * float(np.hypot(ref_std[1], ref_std[2]))))
-    diverged = region_roi & ((luma_delta > luma_threshold) | (chroma_delta > chroma_threshold))
+    diverged = face_roi & ((luma_delta > luma_threshold) | (chroma_delta > chroma_threshold))
     if int(np.count_nonzero(diverged)) < 12:
         return np.zeros((height, width), dtype=np.float32)
     candidate = (diverged.astype(np.uint8) * 255)
     close_size = max(5, int(round(face_width * 0.06)) | 1)
     candidate = cv2.morphologyEx(candidate, cv2.MORPH_CLOSE,
                                  np.ones((close_size, close_size), np.uint8))
-    candidate = (candidate > 0) & region_roi
+    candidate = (candidate > 0) & face_roi
     count, labels, stats, _ = cv2.connectedComponentsWithStats(candidate.astype(np.uint8), connectivity=8)
     min_area = OCCLUSION_MIN_FACE_AREA_RATIO * face_box_area
     kept = np.zeros(candidate.shape, dtype=np.uint8)
@@ -884,9 +930,11 @@ def _foreground_occluder_mask(frame, face, feature_mask=None, reference=None):
 LAB_MATCH_STRENGTH = 0.78
 BLEND_EDGE_BAND_RATIO = 0.12
 LAB_STATS_CURRENT_WEIGHT = 0.8
-FACE_FEATHER_MIN_SIGMA = 8.5
-FACE_FEATHER_WIDTH_RATIO = 0.055
-FACE_FEATHER_SECONDARY_RATIO = 0.5
+FACE_UPPER_FEATHER_SIGMA = 2.5
+FACE_LOWER_FEATHER_SIGMA = 6.0
+FACE_LOWER_FEATHER_SECONDARY_RATIO = 0.5
+FACE_LOWER_FEATHER_ROW_START = 0.58
+FACE_LOWER_FEATHER_ROW_END = 0.80
 
 def _match_face_lab(target, patch, sample_mask, strength=LAB_MATCH_STRENGTH,
                     previous_stats=None, return_stats=False):
@@ -917,18 +965,36 @@ def _match_face_lab(target, patch, sample_mask, strength=LAB_MATCH_STRENGTH,
     result = cv2.cvtColor(matched, cv2.COLOR_LAB2BGR)
     return (result, stats) if return_stats else result
 
-def _dual_zone_face_alpha(contour, dist, feature_lock, edge_band, sigma):
-    """Dual-zone face blend: crisp inner features + wide perimeter feather.
+def _dual_zone_face_alpha(contour, dist, feature_lock, edge_band, sigma,
+                          upper_sigma=FACE_UPPER_FEATHER_SIGMA):
+    """Asymmetric dual-zone face blend: tight upper face, soft jaw/chin.
 
-    Zone 1 keeps the inner face core and every feature polygon (eyes, nose,
-    lips, brows) at alpha 1.0 so swapped details stay 100% crisp. Zone 2 keeps
-    the wide Gaussian gradient along the jawline, forehead and cheeks so the
-    transition into the original jaw, ears and neck is invisible.
+    Upper brow/forehead ridge uses a tight sigma (2.5) and every eyebrow,
+    glabella, eye, nose and mouth feature polygon is locked at alpha 1.0 so
+    original brows/bindis can never ghost into the swapped face. The wider
+    sigma (6.0) is restricted to the lower jawline/chin rows so that edge
+    stays seamless.
     """
-    alpha = cv2.GaussianBlur(contour, (0, 0), sigmaX=sigma, sigmaY=sigma)
-    alpha = cv2.GaussianBlur(alpha, (0, 0),
-                             sigmaX=max(1.0, sigma * FACE_FEATHER_SECONDARY_RATIO),
-                             sigmaY=max(1.0, sigma * FACE_FEATHER_SECONDARY_RATIO))
+    contour = np.clip(np.asarray(contour, dtype=np.float32), 0.0, 1.0)
+    sigma = max(0.1, float(sigma))
+    upper_sigma = max(0.1, float(upper_sigma))
+    alpha_upper = cv2.GaussianBlur(contour, (0, 0), sigmaX=upper_sigma, sigmaY=upper_sigma)
+    alpha_lower = cv2.GaussianBlur(contour, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    alpha_lower = cv2.GaussianBlur(
+        alpha_lower, (0, 0),
+        sigmaX=max(1.0, sigma * FACE_LOWER_FEATHER_SECONDARY_RATIO),
+        sigmaY=max(1.0, sigma * FACE_LOWER_FEATHER_SECONDARY_RATIO))
+    rows = np.flatnonzero(np.any(contour > 0.5, axis=1))
+    if rows.size:
+        top, bottom = int(rows[0]), int(rows[-1])
+        span = max(bottom - top, 1)
+        t = np.clip((np.arange(contour.shape[0], dtype=np.float32) - top) / span, 0.0, 1.0)
+        blend = np.clip((t - FACE_LOWER_FEATHER_ROW_START)
+                        / (FACE_LOWER_FEATHER_ROW_END - FACE_LOWER_FEATHER_ROW_START), 0.0, 1.0)
+        lower_weight = (blend * blend * (3.0 - 2.0 * blend))[:, None]
+    else:
+        lower_weight = np.zeros((contour.shape[0], 1), dtype=np.float32)
+    alpha = alpha_upper * (1.0 - lower_weight) + alpha_lower * lower_weight
     core = dist >= edge_band
     alpha = np.where(core, 1.0, alpha)
     alpha = np.where(feature_lock, 1.0, alpha)
@@ -936,16 +1002,16 @@ def _dual_zone_face_alpha(contour, dist, feature_lock, edge_band, sigma):
 
 
 def _protect_face_blend(original, swapped, face, previous_stats=None, return_stats=False):
-    """Blend a 93%-contracted face contour with dual-zone Gaussian feathering."""
+    """Blend the face contour with asymmetric upper-tight / lower-soft feathering."""
     mask = _face_contour_mask(face, original.shape)
     x, y, w, h = cv2.boundingRect(mask)
     if w < 4 or h < 4:
         return (original, previous_stats) if return_stats else original
     yaw_ratio = _estimate_face_yaw_ratio(face)
     yaw_multiplier = _yaw_blend_multiplier(yaw_ratio)
-    # Wide perimeter feather so jaw/forehead/cheek edges melt into the original
-    # jaw, ears and neck; the inner feature zone stays fully crisp below.
-    sigma = max(FACE_FEATHER_MIN_SIGMA, float(w) * FACE_FEATHER_WIDTH_RATIO)
+    # Wide feather only along the lower jawline/chin; the upper brow/forehead
+    # side of _dual_zone_face_alpha uses its tight 2.5 sigma instead.
+    sigma = float(FACE_LOWER_FEATHER_SIGMA)
     # Extra-wide feathering as the head turns toward an extreme side profile,
     # avoiding a half-cut floating jawline or mismatched ear/cheek seam.
     sigma *= 1.0 + YAW_PROFILE_FEATHER_BOOST * (1.0 - yaw_multiplier)
@@ -969,8 +1035,9 @@ def _protect_face_blend(original, swapped, face, previous_stats=None, return_sta
     reference = _tracked_cheek_reference(target, sample_mask, previous_stats)
     if reference is not None and isinstance(stats, dict):
         stats['cheek_mean'], stats['cheek_std'] = reference
-    # Dual-zone alpha: inner facial features stay 100% crisp (alpha 1.0) while
-    # the wide perimeter feather blends jawline/forehead/cheeks invisibly.
+    # Asymmetric dual-zone alpha: upper brow/forehead stays tight and every
+    # locked feature is alpha 1.0, while the lower jaw/chin keeps the wider
+    # soft feather for a seamless neck transition.
     alpha = _dual_zone_face_alpha(contour, dist, feature_lock, edge_band, sigma)
     # Large hands, arms or hair crossing the cheek/jaw stay in front; locked
     # feature polygons never get occluder holes.
@@ -1020,20 +1087,23 @@ def _polish_frame(frame):
     return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
 
 
-# Deterministic per-account visual identity: every account gets its own outfit
-# palette and cinematic background grade while skin/face stay untouched.
+# Deterministic per-account visual identity: every account gets a gentle
+# natural-fabric outfit shift plus a mask-free global cinematic grade while
+# skin, face and dark hair/shadows stay untouched.
 VISUAL_IDENTITY_PALETTES = (
-    # name, OpenCV hue shift (0..179), saturation scale, value contrast, value lift
-    ('emerald', 38, 1.12, 1.04, 2.0),
-    ('cobalt', 88, 1.16, 1.03, 1.0),
-    ('rose', -16, 1.10, 1.05, 2.0),
-    ('plum', -38, 1.15, 1.02, 1.0),
-    ('teal', 60, 1.08, 1.04, 2.0),
-    ('amber', -28, 1.12, 1.04, 2.0),
-    ('violet', 104, 1.14, 1.03, 1.0),
-    ('coral', -10, 1.10, 1.05, 2.0),
-    ('jade', 46, 1.10, 1.04, 2.0),
-    ('indigo', 98, 1.13, 1.03, 1.0),
+    # name, gentle signed OpenCV hue shift (degrees / 2), saturation scale,
+    # value contrast, value lift. Kept within +-10 hue units and ~1.0x
+    # saturation so clothes never turn neon purple or green.
+    ('terracotta', 9, 1.03, 1.03, 1.5),
+    ('indigo', 7, 1.02, 1.03, 1.0),
+    ('rosewood', 5, 1.03, 1.04, 1.5),
+    ('plum', 3, 1.02, 1.03, 1.0),
+    ('teal', 1, 1.02, 1.03, 1.5),
+    ('amber', -1, 1.03, 1.04, 1.5),
+    ('olive', -3, 1.01, 1.03, 1.0),
+    ('coral', -5, 1.04, 1.04, 1.5),
+    ('sage', -7, 1.01, 1.03, 1.5),
+    ('slate', -9, 1.02, 1.03, 1.0),
 )
 VISUAL_SKIN_YCRCB_Y_MIN = 35
 VISUAL_SKIN_YCRCB_CR_MIN = 133
@@ -1047,9 +1117,13 @@ VISUAL_SKIN_HSV_S_MAX = 190
 VISUAL_SKIN_HSV_V_MIN = 45
 VISUAL_SKIN_DILATE_PX = 5
 VISUAL_SKIN_FEATHER_SIGMA = 2.0
-VISUAL_BACKGROUND_FEATHER_SIGMA = 7.0
-VISUAL_OUTFIT_HUE_JITTER = 6.0
-VISUAL_OUTFIT_SATURATION_JITTER = 0.04
+VISUAL_OUTFIT_HUE_JITTER = 0.4
+VISUAL_OUTFIT_SATURATION_JITTER = 0.02
+VISUAL_OUTFIT_SATURATION_MIN = 0.98
+VISUAL_OUTFIT_SATURATION_MAX = 1.06
+VISUAL_OUTFIT_DARK_V_MIN = 80
+VISUAL_OUTFIT_DARK_L_MAX = 38.0
+VISUAL_OUTFIT_FEATHER_SIGMA = 6.0
 VISUAL_BACKGROUND_TEMP_MAX = 0.16
 VISUAL_BACKGROUND_TINT_MAX = 0.12
 VISUAL_BACKGROUND_CONTRAST_MIN = 0.96
@@ -1090,8 +1164,10 @@ def build_visual_identity(seed='', account_id=''):
     vignette_mix = (_visual_unit(digest, 11) + 1.0) * 0.5
     return {
         'name': name,
-        'outfit_hue': int(round(base_hue + hue_jitter)) % 180,
-        'outfit_saturation': float(max(0.85, base_saturation + saturation_jitter)),
+        'outfit_hue': int(round(base_hue + hue_jitter)),
+        'outfit_saturation': float(min(
+            VISUAL_OUTFIT_SATURATION_MAX,
+            max(VISUAL_OUTFIT_SATURATION_MIN, base_saturation + saturation_jitter))),
         'outfit_contrast': float(base_contrast),
         'outfit_lift': float(base_lift),
         'background_temperature': float(_visual_unit(digest, 5) * VISUAL_BACKGROUND_TEMP_MAX),
@@ -1159,52 +1235,172 @@ def _skin_protection_mask(frame, tracks=None):
     return np.clip(alpha, 0.0, 1.0).astype(np.float32)
 
 
-def _subject_region_mask(shape, tracks=None):
-    """Soft central subject/torso silhouette (1 = subject, 0 = background)."""
+def _visual_face_anchor(shape, tracks=None):
+    """Organic face anchor from landmarks/keypoints (never a rectangular box)."""
     height, width = shape[:2]
-    binary = np.zeros((height, width), dtype=np.uint8)
     center_x = width * 0.5
-    top = height * 0.16
-    face_width = width * 0.46
-    boxes = []
+    face_top = height * 0.12
+    face_bottom = height * 0.42
+    face_width = width * 0.42
+    best_area = -1.0
     for track in tracks or ():
         if not isinstance(track, dict):
             continue
-        bbox = np.asarray(track.get('bbox', []), dtype=np.float32)
-        if bbox.shape == (4,) and np.isfinite(bbox).all() and bbox[2] > bbox[0] and bbox[3] > bbox[1]:
-            boxes.append(bbox)
-    if boxes:
-        bbox = max(boxes, key=lambda box: float((box[2] - box[0]) * (box[3] - box[1])))
-        x1, y1, x2, y2 = (float(value) for value in bbox)
-        center_x = (x1 + x2) * 0.5
-        face_width = max(x2 - x1, 1.0)
-        face_height = max(y2 - y1, 1.0)
-        top = max(0.0, y1 - 0.35 * face_height)
-        cv2.ellipse(binary, (int(round(center_x)), int(round((y1 + y2) * 0.5))),
-                    (max(2, int(round(face_width * 0.72))), max(2, int(round(face_height * 0.72)))),
-                    0, 0, 360, 255, -1, cv2.LINE_AA)
-    shoulder_half = min(max(width * 0.20, face_width * 1.35), width * 0.48)
-    waist_half = min(width * 0.50, shoulder_half * 1.05)
-    shoulder_y = top + max(face_width * 0.35, height * 0.08)
+        landmarks = np.asarray(track.get('landmark_2d_106', []), dtype=np.float32)
+        if landmarks.shape == (106, 2) and np.isfinite(landmarks).all():
+            xs, ys = landmarks[:, 0], landmarks[:, 1]
+            width_est = max(float(np.ptp(xs)), width * 0.08)
+            height_est = max(float(np.ptp(ys)), height * 0.08)
+            if width_est * height_est > best_area:
+                best_area = width_est * height_est
+                center_x = float(xs.mean())
+                face_top = float(ys.min())
+                face_bottom = float(ys.max())
+                face_width = width_est
+            continue
+        kps = np.asarray(track.get('kps', []), dtype=np.float32)
+        if kps.shape == (5, 2) and np.isfinite(kps).all():
+            eye_span = max(float(np.linalg.norm(kps[1] - kps[0])), 2.0)
+            width_est = eye_span * 3.2
+            height_est = eye_span * 4.0
+            if width_est * height_est > best_area:
+                best_area = width_est * height_est
+                center_x = float((kps[0][0] + kps[1][0] + kps[2][0]) / 3.0)
+                face_top = float(min(kps[0][1], kps[1][1])) - eye_span * 1.35
+                face_bottom = float(max(kps[3][1], kps[4][1])) + eye_span * 0.55
+                face_width = width_est
+    center_x = float(np.clip(center_x, width * 0.12, width * 0.88))
+    face_width = float(np.clip(face_width, width * 0.12, width * 0.78))
+    face_top = float(np.clip(face_top, 0.0, height - 1.0))
+    face_bottom = float(np.clip(max(face_bottom, face_top + height * 0.08), 0.0, height - 1.0))
+    face_height = max(face_bottom - face_top, height * 0.08)
+    shoulder_y = float(np.clip(face_bottom + face_height * 0.02, 0.0, float(height)))
+    return {
+        'center_x': center_x,
+        'face_width': face_width,
+        'face_height': face_height,
+        'face_top': face_top,
+        'face_bottom': face_bottom,
+        'shoulder_y': shoulder_y,
+    }
+
+
+def _head_region_mask(shape, tracks=None):
+    """Smooth organic head + hair ellipse above the shoulder line (0..1)."""
+    height, width = shape[:2]
+    anchor = _visual_face_anchor(shape, tracks)
+    mask = np.zeros((height, width), dtype=np.uint8)
+    center_x = int(round(anchor['center_x']))
+    center_y = int(round(anchor['face_top'] + 0.38 * anchor['face_height']))
+    rx = max(2, int(round(anchor['face_width'] * 0.72)))
+    ry = max(2, int(round(anchor['face_height'] * 0.72)))
+    cv2.ellipse(mask, (center_x, center_y), (rx, ry), 0, 0, 360, 255, -1, cv2.LINE_AA)
+    limit = int(round(min(max(anchor['shoulder_y'], 0.0), float(height))))
+    if limit < height:
+        mask[limit:, :] = 0
+    soft = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (0, 0), 3.0)
+    return np.clip(np.maximum(soft, (mask > 0).astype(np.float32)), 0.0, 1.0).astype(np.float32)
+
+
+def _selfie_segmentation_mask(frame):
+    """Optional MediaPipe SelfieSegmentation person mask (0..1), else None.
+
+    The optional dependency is imported lazily and its segmenter is cached for
+    the process so per-frame video processing does not re-initialise it.
+    """
+    mp = globals().get('_MEDIAPIPE_CACHE', 'unloaded')
+    if mp == 'unloaded':
+        try:
+            import mediapipe as mp
+        except Exception:
+            mp = None
+        globals()['_MEDIAPIPE_CACHE'] = mp
+    if not mp:
+        return None
+    try:
+        segmenter = globals().get('_SELFIE_SEGMENTER_CACHE')
+        if segmenter is None:
+            selfie = getattr(getattr(getattr(mp, 'solutions', None), 'selfie_segmentation', None),
+                             'SelfieSegmentation', None)
+            if selfie is None:
+                return None
+            segmenter = selfie(model_selection=1)
+            globals()['_SELFIE_SEGMENTER_CACHE'] = segmenter
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        result = segmenter.process(rgb)
+        mask = getattr(result, 'segmentation_mask', None)
+        if mask is None:
+            return None
+        mask = np.asarray(mask, dtype=np.float32)
+        if mask.shape[:2] != frame.shape[:2]:
+            mask = cv2.resize(mask, (frame.shape[1], frame.shape[0]))
+        return np.clip(mask, 0.0, 1.0)
+    except Exception:
+        return None
+
+
+def _torso_cloth_mask(frame, protected, tracks=None, head_mask=None):
+    """Smooth torso-only clothing mask; excludes head/hair, dark pixels and skin."""
+    height, width = frame.shape[:2]
+    anchor = _visual_face_anchor(frame.shape, tracks)
+    center_x = float(anchor['center_x'])
+    face_width = float(anchor['face_width'])
+    face_height = float(anchor['face_height'])
+    top_y = float(min(height - 1.0, max(0.0, anchor['shoulder_y'])))
+    shoulder_full = float(min(height - 1.0, top_y + 0.10 * face_height))
+    half_top = max(face_width * 0.52, width * 0.08)
+    half_shoulder = min(width * 0.48, max(face_width * 0.95, width * 0.18))
+    half_waist = min(width * 0.50, max(face_width * 1.25, width * 0.28))
     torso = np.array([
-        [center_x - shoulder_half * 0.55, top],
-        [center_x + shoulder_half * 0.55, top],
-        [center_x + shoulder_half, shoulder_y],
-        [center_x + waist_half, height + 2],
-        [center_x - waist_half, height + 2],
-        [center_x - shoulder_half, shoulder_y],
-    ], dtype=np.int32)
-    cv2.fillConvexPoly(binary, torso, 255, lineType=cv2.LINE_AA)
-    soft = cv2.GaussianBlur(binary.astype(np.float32) / 255.0, (0, 0),
-                            VISUAL_BACKGROUND_FEATHER_SIGMA)
-    return np.clip(soft, 0.0, 1.0).astype(np.float32)
+        [center_x - half_top, top_y],
+        [center_x + half_top, top_y],
+        [center_x + half_shoulder, shoulder_full],
+        [center_x + half_waist, height + 2.0],
+        [center_x - half_waist, height + 2.0],
+        [center_x - half_shoulder, shoulder_full],
+    ], dtype=np.float32)
+    binary = np.zeros((height, width), dtype=np.uint8)
+    cv2.fillConvexPoly(binary, np.rint(torso).astype(np.int32), 255, lineType=cv2.LINE_AA)
+    binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    torso_soft = cv2.GaussianBlur(binary.astype(np.float32) / 255.0, (0, 0),
+                                  VISUAL_OUTFIT_FEATHER_SIGMA)
+    person = _selfie_segmentation_mask(frame)
+    if person is not None:
+        person_binary = (person > 0.5).astype(np.uint8) * 255
+        person_binary = cv2.morphologyEx(person_binary, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        person_binary = cv2.morphologyEx(person_binary, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        person_soft = cv2.GaussianBlur(person_binary.astype(np.float32) / 255.0, (0, 0),
+                                       VISUAL_OUTFIT_FEATHER_SIGMA)
+        torso_soft = np.minimum(torso_soft, person_soft)
+    if head_mask is None:
+        head_mask = _head_region_mask(frame.shape, tracks)
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+    value = hsv[:, :, 2].astype(np.float32)
+    lstar = lab[:, :, 0].astype(np.float32) * (100.0 / 255.0)
+    dark = (value < VISUAL_OUTFIT_DARK_V_MIN) | (lstar < VISUAL_OUTFIT_DARK_L_MAX)
+    gate = 1.0 - np.clip(np.asarray(protected, dtype=np.float32), 0.0, 1.0)
+    gate *= 1.0 - np.clip(np.asarray(head_mask, dtype=np.float32), 0.0, 1.0)
+    gate *= (~dark).astype(np.float32)
+    return np.clip(torso_soft * gate, 0.0, 1.0).astype(np.float32)
 
 
-def _shift_outfit_colors(frame, outfit_alpha, identity):
-    """Apply the per-account HSV outfit shift inside the feathered clothing mask."""
-    if outfit_alpha is None or float(np.max(outfit_alpha)) <= 1e-4:
+def _shift_outfit_colors(frame, outfit_alpha, identity, head_mask=None):
+    """Apply the gentle per-account HSV outfit shift inside the clothing mask."""
+    if outfit_alpha is None:
+        return frame
+    alpha = np.clip(np.asarray(outfit_alpha, dtype=np.float32), 0.0, 1.0)
+    if float(alpha.max()) <= 1e-4:
         return frame
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV).astype(np.float32)
+    lstar = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)[:, :, 0].astype(np.float32) * (100.0 / 255.0)
+    dark = (hsv[:, :, 2] < VISUAL_OUTFIT_DARK_V_MIN) | (lstar < VISUAL_OUTFIT_DARK_L_MAX)
+    alpha = alpha * (~dark).astype(np.float32)
+    if head_mask is not None:
+        alpha = alpha * (1.0 - np.clip(np.asarray(head_mask, dtype=np.float32), 0.0, 1.0))
+    if float(alpha.max()) <= 1e-4:
+        return frame
     hsv[:, :, 0] = np.mod(hsv[:, :, 0] + float(identity['outfit_hue']), 180.0)
     hsv[:, :, 1] = np.clip(hsv[:, :, 1] * float(identity['outfit_saturation']), 0.0, 255.0)
     value = hsv[:, :, 2]
@@ -1213,15 +1409,23 @@ def _shift_outfit_colors(frame, outfit_alpha, identity):
     hsv[:, :, 2] = np.clip(value, 0.0, 255.0)
     shifted = cv2.cvtColor(np.clip(hsv, 0.0, 255.0).astype(np.uint8),
                            cv2.COLOR_HSV2BGR).astype(np.float32)
-    alpha = outfit_alpha[:, :, None]
-    blended = frame.astype(np.float32) * (1.0 - alpha) + shifted * alpha
+    weight = alpha[:, :, None]
+    blended = frame.astype(np.float32) * (1.0 - weight) + shifted * weight
     return np.clip(blended, 0.0, 255.0).astype(np.uint8)
 
 
-def _grade_background(frame, background_alpha, identity):
-    """Cinematic background temperature/tint, gentle contrast and vignette."""
-    if background_alpha is None or float(np.max(background_alpha)) <= 1e-4:
-        return frame
+def _grade_background(frame, background_alpha=None, identity=None):
+    """Mask-free global cinematic LUT (temperature/tint/contrast) + vignette.
+
+    The whole frame gets the same smooth grade so no rectangular subject mask
+    can ever leave a halo. ``background_alpha`` is accepted for backwards
+    compatibility and intentionally ignored.
+    """
+    if identity is None:
+        if isinstance(background_alpha, dict):
+            identity = background_alpha
+        else:
+            identity = build_visual_identity()
     height, width = frame.shape[:2]
     graded = frame.astype(np.float32)
     temperature = float(identity['background_temperature'])
@@ -1237,9 +1441,7 @@ def _grade_background(frame, background_alpha, identity):
     radius = np.sqrt(nx * nx + ny * ny)
     falloff = np.clip((radius - 0.45) / 0.80, 0.0, 1.0)
     graded *= (1.0 - float(identity['vignette']) * (falloff ** 1.5))[:, :, None]
-    alpha = background_alpha[:, :, None]
-    blended = frame.astype(np.float32) * (1.0 - alpha) + graded * alpha
-    return np.clip(blended, 0.0, 255.0).astype(np.uint8)
+    return np.clip(graded, 0.0, 255.0).astype(np.uint8)
 
 
 def _restore_track_coordinates(tracks, shape):
@@ -1280,22 +1482,24 @@ def _restore_track_coordinates(tracks, shape):
 
 
 def _apply_visual_identity(frame, identity=None, tracks=None):
-    """Recolour the outfit and grade the outer background, protecting skin/face.
+    """Shift torso clothing and apply a mask-free global grade; protect skin/face.
 
-    The frame itself is never blurred or resized; only mask edges are feathered.
-    Masked-out skin and face pixels are returned bit-for-bit unchanged.
+    The frame itself is never blurred or resized. No bounding-box subject mask
+    is built: the background grade is a smooth global LUT + vignette, outfit
+    hue rotation is torso-only and excludes dark/hair pixels and the head
+    region, and protected skin/face pixels are restored bit-for-bit unchanged.
     """
     if identity is None:
         identity = build_visual_identity()
     tracks = _restore_track_coordinates(tracks, frame.shape)
     protected = _skin_protection_mask(frame, tracks)
-    unprotected = np.where(protected >= 0.999, 0.0, 1.0 - protected).astype(np.float32)
-    subject = _subject_region_mask(frame.shape, tracks)
-    outfit_alpha = (subject * unprotected).astype(np.float32)
-    background_alpha = ((1.0 - subject) * unprotected).astype(np.float32)
-    result = _shift_outfit_colors(frame, outfit_alpha, identity)
-    result = _grade_background(result, background_alpha, identity)
-    return result
+    head = _head_region_mask(frame.shape, tracks)
+    outfit_alpha = _torso_cloth_mask(frame, protected, tracks, head)
+    result = _shift_outfit_colors(frame, outfit_alpha, identity, head_mask=head)
+    graded = _grade_background(result, None, identity)
+    restore = protected[:, :, None]
+    final = graded.astype(np.float32) * (1.0 - restore) + frame.astype(np.float32) * restore
+    return np.clip(final, 0.0, 255.0).astype(np.uint8)
 
 
 def _swap_frame(frame, timestamp, width, previous_tracks, analysis, model,

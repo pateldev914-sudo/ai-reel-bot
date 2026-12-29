@@ -170,7 +170,8 @@ class QueueModeTests(unittest.TestCase):
                 patch.object(main, "wait_for_ig_container") as wait,
                 patch.object(main, "publish_ig_reel", return_value="ig-media-id") as publish,
                 patch.object(main, "_delete_release_asset") as delete,
-                patch.dict(os.environ, {"GITHUB_TOKEN": "gh-test"}),
+                patch.dict(os.environ, {"GITHUB_TOKEN": "gh-test", "GITHUB_ACTIONS": "",
+                                         "REPO_PAT": "", "CAPTION_HISTORY_PATH": ""}),
             ):
                 self.assertEqual(main.run_queue_pipeline(queue_config(), history_path), "ig-media-id")
 
@@ -186,6 +187,13 @@ class QueueModeTests(unittest.TestCase):
             self.assertEqual(history["posted"][-1]["queue_asset_id"], "42")
             self.assertEqual(history["published_count"], 5)
             self.assertEqual(history["posted"][-1]["content_mode"], "brand_collab")
+            caption_history_file = Path(temp) / "caption_history.json"
+            self.assertTrue(caption_history_file.is_file())
+            caption_history = json.loads(caption_history_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(caption_history["entries"]), 1)
+            self.assertEqual(caption_history["entries"][0]["caption"], create.call_args.args[2])
+            self.assertEqual(caption_history["entries"][0]["reel_id"], "source-123")
+            self.assertNotIn("@", create.call_args.args[2])
 
     def test_empty_queue_falls_back_to_live_generation_pipeline(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -194,7 +202,8 @@ class QueueModeTests(unittest.TestCase):
                 patch.object(main, "_ready_queue_assets", return_value=[]),
                 patch.object(main.Config, "from_env", return_value=queue_config()) as from_env,
                 patch.object(main, "run_pipeline", return_value="published-id") as run_pipeline,
-                patch.dict(os.environ, {"GITHUB_TOKEN": "gh-test"}),
+                patch.dict(os.environ, {"GITHUB_TOKEN": "gh-test", "GITHUB_ACTIONS": "",
+                                         "REPO_PAT": "", "CAPTION_HISTORY_PATH": ""}),
                 self.assertLogs(main.log, level="INFO") as captured,
             ):
                 result = main.run_queue_pipeline(queue_config(), Path(temp) / "history.json")
@@ -218,7 +227,8 @@ class QueueModeTests(unittest.TestCase):
                 patch.object(main, "wait_for_ig_container"),
                 patch.object(main, "publish_ig_reel", return_value="ig-id"),
                 patch.object(main, "_delete_release_asset"),
-                patch.dict(os.environ, {"GITHUB_TOKEN": "gh-test"}),
+                patch.dict(os.environ, {"GITHUB_TOKEN": "gh-test", "GITHUB_ACTIONS": "",
+                                         "REPO_PAT": "", "CAPTION_HISTORY_PATH": ""}),
             ):
                 result = main.run_queue_pipeline(queue_config(), Path(temp) / "history.json")
         self.assertEqual(result, "ig-id")
