@@ -1,5 +1,15 @@
 {
   "claims": {
+    "17911027131519590": {
+      "aliases": [
+        "decopvcsqkj",
+        "17911027131519590"
+      ],
+      "claimed_at": "2026-12-29T15:30:29.121613+00:00",
+      "expires_at": "2026-12-31T15:30:29.121613+00:00",
+      "owner": "account_4",
+      "reel_id": "DecOPvcsQkj"
+    },
     "17947951425400445": {
       "aliases": [
         "dhffj1fxwl4",
@@ -239,6 +249,16 @@
       "expires_at": "2026-12-30T16:53:36.031870+00:00",
       "owner": "account_10",
       "reel_id": "De_KoXSgT3n"
+    },
+    "decopvcsqkj": {
+      "aliases": [
+        "decopvcsqkj",
+        "17911027131519590"
+      ],
+      "claimed_at": "2026-12-29T15:30:29.121613+00:00",
+      "expires_at": "2026-12-31T15:30:29.121613+00:00",
+      "owner": "account_4",
+      "reel_id": "DecOPvcsQkj"
     },
     "detit6crhii": {
       "aliases": [
