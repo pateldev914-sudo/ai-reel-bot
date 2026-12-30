@@ -237,6 +237,13 @@
       "instagram_media_id": "18105251384452049",
       "posted_at": "2026-12-29T18:17:20.132150+00:00",
       "content_mode": "viral_aesthetic"
+    },
+    {
+      "source_id": "Dhi3XDWIGTA",
+      "source_reel_url": "https://www.instagram.com/reel/Dhi3XDWIGTA/",
+      "instagram_media_id": "18507318598111220",
+      "posted_at": "2026-12-30T03:02:11.846781+00:00",
+      "content_mode": "brand_collab"
     }
   ],
   "skipped": [
@@ -248,9 +255,9 @@
       "skipped_at": "2026-12-29T14:45:07.778473+00:00"
     }
   ],
-  "creator_rotation_index": 5,
+  "creator_rotation_index": 6,
   "hf_token_index": 0,
   "token_fingerprint": "258d4b467e49ce9d",
   "token_first_seen_at": "2026-12-26T02:50:27.003562+00:00",
-  "published_count": 34
+  "published_count": 35
 }
