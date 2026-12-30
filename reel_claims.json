@@ -110,26 +110,6 @@
       "owner": "account_4",
       "reel_id": "DgnrcG9hSjW"
     },
-    "18084111344715687": {
-      "aliases": [
-        "dghmvo6tyrv",
-        "18084111344715687"
-      ],
-      "claimed_at": "2026-12-28T16:19:29.486769+00:00",
-      "expires_at": "2026-12-30T16:19:29.486769+00:00",
-      "owner": "account_8",
-      "reel_id": "DgHMvO6TyrV"
-    },
-    "18099257513443372": {
-      "aliases": [
-        "dghj3lbzkyq",
-        "18099257513443372"
-      ],
-      "claimed_at": "2026-12-28T15:46:04.971753+00:00",
-      "expires_at": "2026-12-30T15:46:04.971753+00:00",
-      "owner": "account_6",
-      "reel_id": "DgHj3lBzKyq"
-    },
     "18101874191241137": {
       "aliases": [
         "detit6crhii",
@@ -140,15 +120,15 @@
       "owner": "account_1",
       "reel_id": "DeTiT6cRHii"
     },
-    "18102833165655588": {
+    "18103208828411252": {
       "aliases": [
-        "dgfs6awi8zs",
-        "18102833165655588"
+        "dgzimp9zn7j",
+        "18103208828411252"
       ],
-      "claimed_at": "2026-12-28T15:26:40.215576+00:00",
-      "expires_at": "2026-12-30T15:26:40.215576+00:00",
-      "owner": "account_5",
-      "reel_id": "DgfS6Awi8ZS"
+      "claimed_at": "2026-12-30T17:39:56.661045+00:00",
+      "expires_at": "2027-01-01T17:39:56.661045+00:00",
+      "owner": "account_1",
+      "reel_id": "DgZimP9zn7j"
     },
     "18110130746345998": {
       "aliases": [
@@ -169,26 +149,6 @@
       "expires_at": "2026-12-31T15:09:17.563514+00:00",
       "owner": "account_3",
       "reel_id": "DeYe1dhyGxo"
-    },
-    "18112800098629500": {
-      "aliases": [
-        "dgggeu1zu_8",
-        "18112800098629500"
-      ],
-      "claimed_at": "2026-12-28T16:41:05.296851+00:00",
-      "expires_at": "2026-12-30T16:41:05.296851+00:00",
-      "owner": "account_9",
-      "reel_id": "DggGEu1zu_8"
-    },
-    "18117277688323490": {
-      "aliases": [
-        "de_koxsgt3n",
-        "18117277688323490"
-      ],
-      "claimed_at": "2026-12-28T16:53:36.031870+00:00",
-      "expires_at": "2026-12-30T16:53:36.031870+00:00",
-      "owner": "account_10",
-      "reel_id": "De_KoXSgT3n"
     },
     "18118270768795384": {
       "aliases": [
@@ -219,16 +179,6 @@
       "expires_at": "2026-12-31T04:10:42.242846+00:00",
       "owner": "account_7",
       "reel_id": "Df7M4zqvANT"
-    },
-    "18139910248729584": {
-      "aliases": [
-        "dgpzl41sebu",
-        "18139910248729584"
-      ],
-      "claimed_at": "2026-12-28T16:07:58.707210+00:00",
-      "expires_at": "2026-12-30T16:07:58.707210+00:00",
-      "owner": "account_7",
-      "reel_id": "DgPZL41seBU"
     },
     "18142699894645814": {
       "aliases": [
@@ -300,16 +250,6 @@
       "owner": "account_7",
       "reel_id": "DeXZKy-yKGn"
     },
-    "18419327473082403": {
-      "aliases": [
-        "dgks6idisgb",
-        "18419327473082403"
-      ],
-      "claimed_at": "2026-12-28T15:24:01.547889+00:00",
-      "expires_at": "2026-12-30T15:24:01.547889+00:00",
-      "owner": "account_4",
-      "reel_id": "DgkS6IDiSgB"
-    },
     "de6mzvjr80q": {
       "aliases": [
         "de6mzvjr80q",
@@ -319,16 +259,6 @@
       "expires_at": "2026-12-31T04:18:46.755942+00:00",
       "owner": "account_8",
       "reel_id": "De6MzVjR80q"
-    },
-    "de_koxsgt3n": {
-      "aliases": [
-        "de_koxsgt3n",
-        "18117277688323490"
-      ],
-      "claimed_at": "2026-12-28T16:53:36.031870+00:00",
-      "expires_at": "2026-12-30T16:53:36.031870+00:00",
-      "owner": "account_10",
-      "reel_id": "De_KoXSgT3n"
     },
     "de_labzaoem": {
       "aliases": [
@@ -440,56 +370,6 @@
       "owner": "account_5",
       "reel_id": "DgEw80hhRdl"
     },
-    "dgfs6awi8zs": {
-      "aliases": [
-        "dgfs6awi8zs",
-        "18102833165655588"
-      ],
-      "claimed_at": "2026-12-28T15:26:40.215576+00:00",
-      "expires_at": "2026-12-30T15:26:40.215576+00:00",
-      "owner": "account_5",
-      "reel_id": "DgfS6Awi8ZS"
-    },
-    "dgggeu1zu_8": {
-      "aliases": [
-        "dgggeu1zu_8",
-        "18112800098629500"
-      ],
-      "claimed_at": "2026-12-28T16:41:05.296851+00:00",
-      "expires_at": "2026-12-30T16:41:05.296851+00:00",
-      "owner": "account_9",
-      "reel_id": "DggGEu1zu_8"
-    },
-    "dghj3lbzkyq": {
-      "aliases": [
-        "dghj3lbzkyq",
-        "18099257513443372"
-      ],
-      "claimed_at": "2026-12-28T15:46:04.971753+00:00",
-      "expires_at": "2026-12-30T15:46:04.971753+00:00",
-      "owner": "account_6",
-      "reel_id": "DgHj3lBzKyq"
-    },
-    "dghmvo6tyrv": {
-      "aliases": [
-        "dghmvo6tyrv",
-        "18084111344715687"
-      ],
-      "claimed_at": "2026-12-28T16:19:29.486769+00:00",
-      "expires_at": "2026-12-30T16:19:29.486769+00:00",
-      "owner": "account_8",
-      "reel_id": "DgHMvO6TyrV"
-    },
-    "dgks6idisgb": {
-      "aliases": [
-        "dgks6idisgb",
-        "18419327473082403"
-      ],
-      "claimed_at": "2026-12-28T15:24:01.547889+00:00",
-      "expires_at": "2026-12-30T15:24:01.547889+00:00",
-      "owner": "account_4",
-      "reel_id": "DgkS6IDiSgB"
-    },
     "dgkzsbiyp65": {
       "aliases": [
         "dgkzsbiyp65",
@@ -530,16 +410,6 @@
       "owner": "account_1",
       "reel_id": "DgPTLHIz4iq"
     },
-    "dgpzl41sebu": {
-      "aliases": [
-        "dgpzl41sebu",
-        "18139910248729584"
-      ],
-      "claimed_at": "2026-12-28T16:07:58.707210+00:00",
-      "expires_at": "2026-12-30T16:07:58.707210+00:00",
-      "owner": "account_7",
-      "reel_id": "DgPZL41seBU"
-    },
     "dgrkqgui5h_": {
       "aliases": [
         "dgrkqgui5h_",
@@ -559,6 +429,16 @@
       "expires_at": "2026-12-31T04:57:16.255494+00:00",
       "owner": "account_10",
       "reel_id": "DgxzIz7zMGq"
+    },
+    "dgzimp9zn7j": {
+      "aliases": [
+        "dgzimp9zn7j",
+        "18103208828411252"
+      ],
+      "claimed_at": "2026-12-30T17:39:56.661045+00:00",
+      "expires_at": "2027-01-01T17:39:56.661045+00:00",
+      "owner": "account_1",
+      "reel_id": "DgZimP9zn7j"
     },
     "dhffj1fxwl4": {
       "aliases": [
