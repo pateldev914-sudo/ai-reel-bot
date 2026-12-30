@@ -213,10 +213,196 @@ class AccountMatrixTests(unittest.TestCase):
                          ["account_1", "account_3", "account_5", "account_6", "account_7", "account_8", "account_9", "account_10"])
         self.assertEqual(account_config.resolve_target_accounts("account_2", accounts), [])
         workflow = (ROOT / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
+        triggers = workflow.split("permissions:", 1)[0]
         self.assertIn("account_config.py --resolve", workflow)
+        self.assertIn("--ist-slot", workflow)
         self.assertIn("fromJSON(needs.resolve-accounts.outputs.account_matrix)", workflow)
         self.assertIn("max-parallel: 2", workflow)
-        self.assertNotIn("schedule:", workflow.split("permissions:", 1)[0])
+        self.assertIn("schedule:", triggers)
+        self.assertIn("workflow_dispatch:", triggers)
+        self.assertIn('cron: "40 2 * * *"', triggers)
+        self.assertIn('cron: "40 5 * * *"', triggers)
+        self.assertIn('cron: "40 14 * * *"', triggers)
+        self.assertIn('cron: "10 16 * * *"', triggers)
+
+    def test_scheduled_windows_isolate_accounts_and_support_ist_catch_up(self):
+        workflow = (ROOT / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
+        triggers = workflow.split("permissions:", 1)[0]
+        self.assertNotIn("group: auto-instagram-reels\n", workflow)
+        publish = workflow.split("  publish-reel:", 1)[1]
+        concurrency = publish.split("    concurrency:", 1)[1].split("    strategy:", 1)[0]
+        self.assertIn("group: auto-instagram-reels-${{ matrix.account_id }}", concurrency)
+        self.assertIn("cancel-in-progress: false", concurrency)
+        self.assertIn("Resolve IST catch-up window", workflow)
+        self.assertIn('"40 2 * * *"|"40 5 * * *") slot="morning"', workflow)
+        self.assertIn('"40 14 * * *"|"10 16 * * *") slot="evening"', workflow)
+        self.assertIn("DAILY_IST_SLOT: ${{ needs.resolve-accounts.outputs.ist_slot }}", publish)
+        self.assertIn("github.event_name == 'schedule' || (inputs.dry_run == false && inputs.selection_only == false)", publish)
+        self.assertIn("github.event_name == 'schedule' || (inputs.dry_run == false && inputs.selection_only == false)", workflow.split("  discover-reels:", 1)[1].split("  publish-reel:", 1)[0])
+
+    def test_ist_catch_up_matrix_skips_accounts_that_already_posted_in_the_window(self):
+        from datetime import datetime, timezone
+        accounts = account_config.load_accounts()
+        now = datetime(2026, 12, 31, 4, 0, tzinfo=timezone.utc)  # 09:30 IST
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "history.json").write_text(json.dumps({
+                "posted": [{"source_id": "morning-1", "posted_at": "2026-12-31T03:00:00+00:00"}],
+            }), encoding="utf-8")
+            (root / "history_account_2.json").write_text(json.dumps({
+                "posted": [{"source_id": "old-evening-2", "posted_at": "2026-12-30T16:00:00+00:00"}],
+            }), encoding="utf-8")
+            (root / "history_account_3.json").write_text(json.dumps({
+                "posted": [{"source_id": "tonight-3", "posted_at": "2026-12-31T15:00:00+00:00"}],
+            }), encoding="utf-8")
+            morning = account_config.resolve_target_accounts("all", accounts, ist_slot="morning", now=now, root=root)
+            evening = account_config.resolve_target_accounts("all", accounts, ist_slot="evening", now=now, root=root)
+        self.assertNotIn("account_1", morning)
+        self.assertIn("account_2", morning)
+        self.assertIn("account_3", morning)
+        self.assertEqual(len(morning), 9)
+        self.assertIn("account_1", evening)
+        self.assertNotIn("account_3", evening)
+        self.assertEqual(len(evening), 9)
+
+    def test_ist_slot_boundaries_use_the_ist_calendar_day_and_evening_cutoff(self):
+        from datetime import datetime, timezone
+        ca = account_config
+        self.assertEqual(ca.ist_date_for_datetime(datetime(2026, 12, 30, 18, 29, tzinfo=timezone.utc)), "2026-12-30")
+        self.assertEqual(ca.ist_date_for_datetime(datetime(2026, 12, 30, 18, 30, tzinfo=timezone.utc)), "2026-12-31")
+        self.assertEqual(ca.ist_slot_for_datetime(datetime(2026, 12, 31, 3, 0, tzinfo=timezone.utc)), "morning")
+        self.assertEqual(ca.ist_slot_for_datetime(datetime(2026, 12, 31, 10, 29, tzinfo=timezone.utc)), "morning")
+        self.assertEqual(ca.ist_slot_for_datetime(datetime(2026, 12, 31, 10, 30, tzinfo=timezone.utc)), "evening")
+        now = datetime(2026, 12, 31, 15, 0, tzinfo=timezone.utc)  # 20:30 IST
+        history = {"posted": [
+            {"source_id": "old", "posted_at": "2026-12-30T10:00:00+00:00"},
+            {"source_id": "today", "posted_at": "2026-12-31T03:15:00+00:00"},
+        ]}
+        self.assertEqual(ca.posted_row_in_ist_slot(history, "morning", now)["source_id"], "today")
+        self.assertIsNone(ca.posted_row_in_ist_slot(history, "evening", now))
+        history["posted"].append({"source_id": "tonight", "posted_at": "2026-12-31T15:00:00+00:00"})
+        self.assertEqual(ca.posted_row_in_ist_slot(history, "evening", now)["source_id"], "tonight")
+
+    def test_discovery_backup_html_resolver_extracts_video_versions(self):
+        html = (
+            '<html><script>{"x":1,"video_versions":[{"type":101,"width":720,'
+            '"url":"https:\\/\\/instagram.famd8-1.fna.fbcdn.net\\/o1\\/v\\/reel.mp4?efg=abc"},'
+            '{"type":102,"url":"https:\\/\\/cdn.example.test\\/fallback.mp4"}]}</script></html>'
+        )
+        urls = main._video_urls_from_instagram_html(html)
+        self.assertEqual(urls[0], "https://instagram.famd8-1.fna.fbcdn.net/o1/v/reel.mp4?efg=abc")
+        self.assertEqual(urls[1], "https://cdn.example.test/fallback.mp4")
+        self.assertEqual(main._video_urls_from_instagram_html("<html>login required</html>"), [])
+
+    def test_discovery_falls_back_to_public_html_when_ytdlp_blocks_permalinks(self):
+        class Response:
+            def __init__(self, status_code, payload):
+                self.status_code, self.payload = status_code, payload
+
+            def json(self):
+                return self.payload
+
+        media = {
+            "id": "18133806046926289",
+            "permalink": "https://www.instagram.com/reel/DhLVjNwCmZQ/",
+            "media_type": "VIDEO",
+            "media_product_type": "REELS",
+            "thumbnail_url": "https://scontent.cdninstagram.com/thumb.jpg",
+            "caption": "Style",
+            "like_count": 23157,
+            "comments_count": 237,
+            "timestamp": "2026-12-20T16:32:00+0000",
+        }
+        responses = [Response(200, {"business_discovery": {"media": {"data": [media]}}})] + [
+            Response(200, {}) for _ in range(len(main.DEFAULT_REEL_USERNAMES) - 1)
+        ]
+        with patch.object(main.requests, "get", side_effect=responses), \
+             patch.object(main, "_resolve_permalink_video", side_effect=main.PipelineError("yt-dlp blocked")) as ytdlp, \
+             patch.object(main, "_resolve_permalink_video_html",
+                          return_value="https://instagram.famd8-1.fna.fbcdn.net/o1/v/reel.mp4") as html_resolver, \
+             patch.object(main, "_probe_reel_duration", return_value=18.0), \
+             patch.object(main, "_probe_reel_audible", return_value=True), \
+             patch.object(main.time, "sleep"):
+            items = main._fetch_business_discovery(main.Config(
+                "local", "", "", "", "", "https://example.test/face.jpg",
+                "17841469217595419", "test-token", "v27.0",
+            ))
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["videoUrl"], "https://instagram.famd8-1.fna.fbcdn.net/o1/v/reel.mp4")
+        self.assertEqual(items[0]["shortCode"], "DhLVjNwCmZQ")
+        self.assertEqual(items[0]["videoDuration"], 18.0)
+        self.assertGreaterEqual(ytdlp.call_count, 1)
+        html_resolver.assert_called_once()
+
+    def test_html_resolver_primes_anonymous_session_and_parses_reel_page(self):
+        class FakeResponse:
+            def __init__(self, status_code, text):
+                self.status_code, self.text = status_code, text
+
+        class FakeSession:
+            def __init__(self):
+                self.headers = {}
+                self.cookies = {}
+                self.urls = []
+
+            def get(self, url, timeout=None):
+                self.urls.append(url)
+                if url == "https://www.instagram.com/":
+                    self.cookies["csrftoken"] = "csrf-token"
+                    return FakeResponse(200, "<html>home</html>")
+                if url == "https://www.instagram.com/reel/DhLVjNwCmZQ/":
+                    return FakeResponse(200, '<script>{"video_versions":[{"url":"https:\\/\\/cdn.example.test\\/v.mp4?x=1"}]}</script>')
+                return FakeResponse(404, "")
+
+        session = FakeSession()
+        url = main._resolve_permalink_video_html("https://www.instagram.com/reel/DhLVjNwCmZQ/", session=session)
+        self.assertEqual(url, "https://cdn.example.test/v.mp4?x=1")
+        self.assertEqual(session.urls[0], "https://www.instagram.com/")
+        self.assertEqual(session.urls[1], "https://www.instagram.com/reel/DhLVjNwCmZQ/")
+        self.assertEqual(session.headers["x-csrftoken"], "csrf-token")
+        self.assertIn("x-ig-app-id", session.headers)
+
+    def test_scheduled_window_guard_skips_already_published_slot_and_allows_other_slot(self):
+        from datetime import datetime, timezone
+        from test_creator_retry import config, reel
+        from datetime import timedelta
+        ist = timezone(timedelta(hours=5, minutes=30))
+        today_ist = datetime.now(timezone.utc).astimezone(ist).date()
+        morning_post = datetime(today_ist.year, today_ist.month, today_ist.day, 9, 0, tzinfo=ist)
+        history_row = {"source_id": "already", "source_media_id": "media-1",
+                       "instagram_media_id": "media-1", "posted_at": morning_post.isoformat()}
+        with tempfile.TemporaryDirectory() as temp:
+            history_path = Path(temp) / "history.json"
+            history_path.write_text(json.dumps({"posted": [history_row], "skipped": []}), encoding="utf-8")
+            with patch.dict(os.environ, {"DAILY_IST_SLOT": "morning", "ACCOUNT_ID": "account_1"}), \
+                 patch.object(main, "_validate_instagram_token_at_start"), \
+                 patch.object(main, "fetch_trending_reels") as fetch, \
+                 patch.object(main, "swap_face") as swap, \
+                 self.assertLogs(main.log, level="INFO") as logs:
+                result = main.run_pipeline(config(), history_path)
+            self.assertEqual(result, "media-1")
+            fetch.assert_not_called()
+            swap.assert_not_called()
+            self.assertTrue(any("skipping this scheduled window" in line for line in logs.output))
+            # Another slot later the same IST day is still allowed to publish.
+            candidate = reel("fresh-slot-reel", 100, "Alpha look #style")
+            with patch.dict(os.environ, {"DAILY_IST_SLOT": "evening", "ACCOUNT_ID": "account_1"}), \
+                 patch.object(main, "_validate_instagram_token_at_start"), \
+                 patch.object(main, "fetch_trending_reels", return_value=[candidate]) as fetch, \
+                 patch.object(main.reel_selection, "validate_public_mp4", return_value=True), \
+                 patch.object(main, "_prepare_identity_image", return_value=Path(temp) / "identity.png"), \
+                 patch.object(main, "swap_face", return_value="") as swap, \
+                 patch.object(main, "_upload_video_to_github_release", return_value=("https://cdn.example.test/final.mp4", 1)), \
+                 patch.object(main, "create_ig_reel_container", return_value="container"), \
+                 patch.object(main, "wait_for_ig_container"), \
+                 patch.object(main, "publish_ig_reel", return_value="media-2"), \
+                 patch.object(main, "_delete_release_asset"), \
+                 patch.dict(os.environ, {"GITHUB_TOKEN": "test-token", "GITHUB_ACTIONS": "",
+                                          "REPO_PAT": "", "CAPTION_HISTORY_PATH": ""}):
+                result = main.run_pipeline(config(), history_path)
+            self.assertEqual(result, "media-2")
+            fetch.assert_called_once()
+            swap.assert_called_once()
 
     def test_shared_discovery_consumption_and_workflow(self):
         import tempfile

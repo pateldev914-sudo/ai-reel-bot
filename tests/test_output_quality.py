@@ -64,12 +64,15 @@ class OutputQualityTests(unittest.TestCase):
         self.assertIn("'-ac', '2'", source)
         self.assertIn("'-af', 'aresample=async=1:first_pts=0'", source)
 
-    def test_workflow_is_dispatch_only_with_no_native_schedule(self):
+    def test_workflow_has_multi_window_ist_schedule_and_manual_dispatch(self):
         workflow = (ROOT / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
         triggers = workflow.split("permissions:", 1)[0]
         self.assertIn("workflow_dispatch:", triggers)
-        self.assertNotRegex(triggers, r"(?m)^\s*schedule:")
-        self.assertNotRegex(workflow, r"github\.event_name\s*==\s*'schedule'")
+        self.assertRegex(triggers, r"(?m)^\s*schedule:")
+        for cron in ("40 2 * * *", "40 5 * * *", "40 14 * * *", "10 16 * * *"):
+            self.assertIn(f'cron: "{cron}"', triggers)
+        self.assertRegex(workflow, r"github\.event_name\s*==\s*'schedule'")
+        self.assertIn("DAILY_IST_SLOT", workflow)
 
     def test_face_detection_and_one_euro_temporal_filtering_are_enabled(self):
         source = (ROOT / "server.py").read_text(encoding="utf-8")

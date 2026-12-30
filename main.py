@@ -824,6 +824,9 @@ def run_queue_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     """Publish one pre-rendered, rights-cleared MP4 from the ready-queue release."""
     _validate_instagram_token_at_start(c)
     history = load_history(history_path)
+    existing_today = _daily_ist_already_published(history, _claim_account_id())
+    if existing_today is not None:
+        return str(existing_today.get("instagram_media_id") or "")
     track_instagram_token_age(history, c.ig_access_token)
     save_history(history, history_path)
 
@@ -1207,6 +1210,128 @@ def _resolve_permalink_or_empty(permalink: str) -> str:
     return ""
 
 
+INSTAGRAM_WEB_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+    "Accept": ("text/html,application/xhtml+xml,application/xml;q=0.9,"
+               "image/avif,image/webp,*/*;q=0.8"),
+    "Accept-Language": "en-US,en;q=0.9",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Upgrade-Insecure-Requests": "1",
+}
+INSTAGRAM_WEB_APP_ID = "936619743392459"
+HTML_RESOLVER_ATTEMPTS = 2
+
+
+def _is_public_https_video_url(value: Any) -> bool:
+    candidate = str(value or "").replace("\\/", "/").strip()
+    parsed = urlparse(candidate)
+    return (parsed.scheme == "https" and bool(parsed.hostname)
+            and not parsed.username and not parsed.password
+            and not parsed.path.lower().endswith((".m3u8", ".mpd")))
+
+
+def _video_urls_from_instagram_html(html: str) -> list[str]:
+    """Extract direct HTTPS MP4 URLs embedded in a public Instagram Reel page."""
+    found: list[str] = []
+    text = str(html or "")
+    decoder = json.JSONDecoder()
+    for marker in ('"video_versions":', '"video_versions" :'):
+        start = 0
+        while True:
+            index = text.find(marker, start)
+            if index < 0:
+                break
+            start = index + len(marker)
+            array_start = text.find("[", start)
+            if array_start < 0:
+                break
+            try:
+                versions, _ = decoder.raw_decode(text, array_start)
+            except ValueError:
+                continue
+            if not isinstance(versions, list):
+                continue
+            for version in versions:
+                if not isinstance(version, dict):
+                    continue
+                candidate = str(version.get("url") or "").replace("\\/", "/").strip()
+                if _is_public_https_video_url(candidate):
+                    found.append(candidate)
+    for pattern in (r'"video_url":"(https:[^"]+)"', r'"contentUrl":"(https:[^"]+\.mp4[^"]*)"'):
+        for match in re.finditer(pattern, text):
+            candidate = match.group(1).replace("\\/", "/").strip()
+            if _is_public_https_video_url(candidate):
+                found.append(candidate)
+    return list(dict.fromkeys(found))
+
+
+def _resolve_permalink_video_html(permalink: str,
+                                  session: requests.Session | None = None) -> str:
+    """Backup resolver: read the public Reel web page with a browser-like session.
+
+    Meta Business Discovery omits ``media_url`` for Reels, and yt-dlp's
+    Instagram extractor can be refused or rate-limited from CI IPs. A public
+    Reel page still embeds ``video_versions`` for anonymous browser sessions,
+    so this uses a fresh homepage visit plus the Reel permalink as a fallback
+    source of the direct MP4 URL.
+    """
+    shortcode = _instagram_shortcode_from_permalink(permalink)
+    if not shortcode:
+        raise PipelineError("Reel permalink is not a public Instagram URL.")
+    owned = session is None
+    client = session or requests.Session()
+    try:
+        client.headers.update(INSTAGRAM_WEB_HEADERS)
+        try:
+            client.get("https://www.instagram.com/", timeout=HTTP_TIMEOUT)
+        except requests.RequestException:
+            pass
+        csrf = client.cookies.get("csrftoken", "") if client.cookies is not None else ""
+        headers = {
+            "x-ig-app-id": INSTAGRAM_WEB_APP_ID,
+            "x-asbd-id": "129477",
+            "x-ig-www-claim": "0",
+            "Referer": "https://www.instagram.com/",
+        }
+        if csrf:
+            headers["x-csrftoken"] = csrf
+        client.headers.update(headers)
+        for target in (f"https://www.instagram.com/reel/{shortcode}/",
+                       f"https://www.instagram.com/p/{shortcode}/"):
+            try:
+                response = client.get(target, timeout=HTTP_TIMEOUT)
+            except requests.RequestException:
+                continue
+            if response.status_code != 200:
+                continue
+            urls = _video_urls_from_instagram_html(response.text or "")
+            if urls:
+                return urls[0]
+    finally:
+        if owned:
+            client.close()
+    raise PipelineError("Instagram public Reel page did not expose a direct video URL.")
+
+
+def _resolve_permalink_html_or_empty(permalink: str) -> str:
+    if not _instagram_shortcode_from_permalink(permalink):
+        return ""
+    last_error = "no direct video URL returned"
+    for attempt in range(HTML_RESOLVER_ATTEMPTS):
+        try:
+            return _resolve_permalink_video_html(permalink)
+        except PipelineError as exc:
+            last_error = str(exc)
+            if attempt < HTML_RESOLVER_ATTEMPTS - 1:
+                time.sleep(1.5)
+    log.warning("Backup HTML resolver could not resolve a public Reel after %d attempts: %s",
+                HTML_RESOLVER_ATTEMPTS, last_error)
+    return ""
+
+
 def _normalize_business_media(media: dict[str, Any], username: str) -> dict[str, Any] | None:
     if not isinstance(media, dict) or not (
         str(media.get("media_type", "")).upper() == "VIDEO" or
@@ -1373,16 +1498,33 @@ def _fetch_business_discovery(c: Config, rotation_index: int = 0,
                     for item, url in zip(batch, resolved_urls):
                         if url:
                             item["videoUrl"] = url
-                            ytdlp_state["consecutive_failures"] = 0
+                            if not ytdlp_state["disabled"]:
+                                ytdlp_state["consecutive_failures"] = 0
                         else:
-                            ytdlp_state["consecutive_failures"] += 1
-                            if (ytdlp_state["consecutive_failures"] >= YTDLP_FAILURE_LIMIT
-                                    and not ytdlp_state["disabled"]):
-                                ytdlp_state["disabled"] = True
-                                log.warning("yt-dlp failed %d consecutive Reels; skipping remaining "
-                                            "permalink resolutions for this discovery pass.", YTDLP_FAILURE_LIMIT)
-                                break
+                            if not ytdlp_state["disabled"]:
+                                ytdlp_state["consecutive_failures"] += 1
+                                if ytdlp_state["consecutive_failures"] >= YTDLP_FAILURE_LIMIT:
+                                    ytdlp_state["disabled"] = True
+                                    log.warning("yt-dlp failed %d consecutive Reels; switching remaining "
+                                                "permalinks to the backup HTML resolver for this discovery pass.",
+                                                YTDLP_FAILURE_LIMIT)
             if missing_video:
+                unresolved_video = [item for item in missing_video if not item.get("videoUrl")]
+                if unresolved_video:
+                    log.warning("yt-dlp resolved %d of %d permalink-only Reels; trying the backup public "
+                                "HTML resolver for %d remaining Reels.",
+                                len(missing_video) - len(unresolved_video), len(missing_video),
+                                len(unresolved_video))
+                    for start_index in range(0, len(unresolved_video), 3):
+                        batch = unresolved_video[start_index:start_index + 3]
+                        with ThreadPoolExecutor(max_workers=3) as executor:
+                            backup_urls = list(executor.map(
+                                _resolve_permalink_html_or_empty,
+                                (item.get("permalink") or item.get("url") or "" for item in batch),
+                            ))
+                        for item, url in zip(batch, backup_urls):
+                            if url:
+                                item["videoUrl"] = url
                 for item in missing_video:
                     if not item.get("videoUrl"):
                         log.warning("Business Discovery could not resolve Reel %s from its permalink; continuing.",
@@ -1517,17 +1659,19 @@ def fetch_trending_reels(c: Config, rotation_index: int = 0,
                          posted_ids: set[str] | None = None, *,
                          supplement: bool = False,
                          min_candidates: int = MAX_SWAP_CANDIDATES) -> list[dict[str, Any]]:
-    """Discover allowlisted creator Reels through Meta Business Discovery + yt-dlp only.
+    """Discover allowlisted creator Reels through Meta Business Discovery.
 
-    ``supplement`` and ``min_candidates`` are accepted for call-site compatibility;
-    there is no secondary scraper fallback.
+    Meta supplies the allowlisted creator media records. Permalink-only Reels
+    are resolved with yt-dlp first, then with a backup public-page HTML
+    resolver when yt-dlp is blocked or rate-limited. There is no hashtag or
+    third-party scraper source; the eight-creator allowlist is always enforced.
     """
     items = _fetch_business_discovery(c, rotation_index, posted_ids)
     if not items:
         log.info("Business Discovery returned no eligible videos for this creator window.")
     elif supplement and len(items) < max(1, int(min_candidates)):
-        log.info("Business Discovery supplied %d eligible videos; no secondary fallback is configured.",
-                 len(items))
+        log.info("Business Discovery supplied %d eligible videos (%d requested for this window).",
+                 len(items), max(1, int(min_candidates)))
     return items
 
 
@@ -2235,6 +2379,26 @@ def _all_history_source_ids(history: dict[str, Any], directory: Path = BASE_DIR)
 
 def _claim_account_id() -> str:
     return os.getenv("ACCOUNT_ID", "account_1").strip() or "account_1"
+
+
+def _daily_ist_already_published(history: dict[str, Any], account_id: str) -> dict[str, Any] | None:
+    """Skip a scheduled catch-up window when this account already posted in it.
+
+    The window comes from ``DAILY_IST_SLOT`` (``morning`` or ``evening``), set
+    only by scheduled workflow runs. Manual workflow_dispatch runs leave it
+    empty and keep their explicit publish behavior.
+    """
+    slot = os.getenv("DAILY_IST_SLOT", "").strip().lower()
+    if slot not in account_config.IST_SLOTS:
+        return None
+    now = datetime.now(timezone.utc)
+    existing = account_config.posted_row_in_ist_slot(history, slot, now)
+    if existing is not None:
+        log.info("IST %s window already published for %s on %s at %s (media id %s); "
+                 "skipping this scheduled window to avoid a double post.",
+                 slot, account_id, account_config.ist_date_for_datetime(now),
+                 existing.get("posted_at"), existing.get("instagram_media_id"))
+    return existing
 
 
 def _claims_local_path() -> Path | None:
@@ -3086,6 +3250,9 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     _validate_instagram_token_at_start(c)
 
     history = load_history(history_path)
+    existing_today = _daily_ist_already_published(history, _claim_account_id())
+    if existing_today is not None:
+        return str(existing_today.get("instagram_media_id") or "")
     track_instagram_token_age(history, c.ig_access_token)
     save_history(history, history_path)
     configured_hf_tokens = hf_pipeline.parse_hf_tokens(os.getenv("HF_TOKEN", ""))

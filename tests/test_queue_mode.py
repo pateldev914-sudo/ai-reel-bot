@@ -235,6 +235,31 @@ class QueueModeTests(unittest.TestCase):
         from_env.assert_not_called()
         run_pipeline.assert_not_called()
 
+    def test_scheduled_window_guard_runs_before_queue_selection(self):
+        from datetime import datetime, timedelta, timezone
+        ist = timezone(timedelta(hours=5, minutes=30))
+        today = datetime.now(timezone.utc).astimezone(ist).date()
+        posted_at = datetime(today.year, today.month, today.day, 8, 30, tzinfo=ist).isoformat()
+        with tempfile.TemporaryDirectory() as temp:
+            history_path = Path(temp) / "history.json"
+            history_path.write_text(json.dumps({
+                "posted": [{"source_id": "morning", "instagram_media_id": "media-9",
+                            "posted_at": posted_at}],
+                "skipped": [],
+            }), encoding="utf-8")
+            original = history_path.read_text(encoding="utf-8")
+            with patch.dict(os.environ, {"DAILY_IST_SLOT": "morning", "ACCOUNT_ID": "account_1"}), \
+                 patch.object(main, "_validate_instagram_token_at_start"), \
+                 patch.object(main, "_ready_queue_assets") as ready, \
+                 patch.object(main, "run_pipeline") as pipeline, \
+                 self.assertLogs(main.log, level="INFO") as logs:
+                result = main.run_queue_pipeline(queue_config(), history_path)
+            self.assertEqual(result, "media-9")
+            ready.assert_not_called()
+            pipeline.assert_not_called()
+            self.assertEqual(history_path.read_text(encoding="utf-8"), original)
+            self.assertTrue(any("skipping this scheduled window" in line for line in logs.output))
+
     def test_colab_notebook_is_valid_nbformat_json(self):
         notebook = json.loads((main.BASE_DIR / "colab_batch_generator.ipynb").read_text(encoding="utf-8"))
         self.assertEqual(notebook["nbformat"], 4)
@@ -250,8 +275,9 @@ class QueueModeTests(unittest.TestCase):
         workflow = (main.BASE_DIR / ".github/workflows/auto_reels.yml").read_text(encoding="utf-8")
         trigger_block = workflow.split("permissions:", 1)[0]
         self.assertIn("workflow_dispatch:", trigger_block)
-        self.assertNotIn("schedule:", trigger_block)
-        self.assertNotIn("- cron:", trigger_block)
+        self.assertIn("schedule:", trigger_block)
+        self.assertIn('cron: "40 2 * * *"', trigger_block)
+        self.assertIn('cron: "40 14 * * *"', trigger_block)
 
 
 if __name__ == "__main__":

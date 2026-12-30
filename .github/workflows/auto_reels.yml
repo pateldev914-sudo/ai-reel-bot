@@ -1,6 +1,16 @@
 name: Auto Instagram Reels
 
 on:
+  schedule:
+    # GitHub cron is UTC only; IST is UTC+05:30 with no daylight saving.
+    # 08:10 IST — morning primary window
+    - cron: "40 2 * * *"
+    # 11:10 IST — morning catch-up window (only accounts not yet posted in morning IST)
+    - cron: "40 5 * * *"
+    # 20:10 IST — evening primary window
+    - cron: "40 14 * * *"
+    # 21:40 IST — evening catch-up window (only accounts not yet posted in evening IST)
+    - cron: "10 16 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -34,30 +44,47 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: auto-instagram-reels
-  cancel-in-progress: false
-
+# No workflow-level concurrency group: a shared group would cancel pending runs
+# (GitHub keeps only one pending run per group). Per-account serialization is
+# applied on the publish-reel job so accounts and scheduled windows never
+# cancel each other.
 jobs:
   resolve-accounts:
     runs-on: ubuntu-latest
     outputs:
       account_matrix: ${{ steps.resolve.outputs.account_matrix }}
       account_count: ${{ steps.resolve.outputs.account_count }}
+      ist_slot: ${{ steps.slot.outputs.ist_slot }}
     steps:
       - name: Check out account configuration
         uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Resolve IST catch-up window
+        id: slot
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          slot=""
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            case "$EVENT_SCHEDULE" in
+              "40 2 * * *"|"40 5 * * *") slot="morning" ;;
+              "40 14 * * *"|"10 16 * * *") slot="evening" ;;
+              *) echo "Unrecognized schedule expression: $EVENT_SCHEDULE" >&2; exit 1 ;;
+            esac
+          fi
+          echo "ist_slot=$slot" >> "$GITHUB_OUTPUT"
       - name: Resolve enabled account matrix
         id: resolve
         env:
           ACCOUNT_SELECTOR: ${{ inputs.account_id || 'all' }}
-        run: python account_config.py --resolve "$ACCOUNT_SELECTOR" >> "$GITHUB_OUTPUT"
+          IST_SLOT: ${{ steps.slot.outputs.ist_slot }}
+        run: python account_config.py --resolve "$ACCOUNT_SELECTOR" --ist-slot "$IST_SLOT" >> "$GITHUB_OUTPUT"
 
   discover-reels:
     needs: resolve-accounts
-    if: inputs.dry_run == false && inputs.selection_only == false && needs.resolve-accounts.outputs.account_count != '0'
+    if: needs.resolve-accounts.outputs.account_count != '0' && (github.event_name == 'schedule' || (inputs.dry_run == false && inputs.selection_only == false))
     runs-on: ubuntu-latest
     env:
       IG_USER_ID: ${{ secrets.IG_USER_ID }}
@@ -91,6 +118,11 @@ jobs:
     if: always() && needs.resolve-accounts.result == 'success' && needs.resolve-accounts.outputs.account_count != '0' && (needs.discover-reels.result == 'success' || needs.discover-reels.result == 'skipped' || needs.discover-reels.result == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    concurrency:
+      # Serialize only the same account across overlapping windows/runs; other
+      # accounts keep publishing in parallel. Never cancel an in-flight account.
+      group: auto-instagram-reels-${{ matrix.account_id }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       # Two accounts may render at once. Each account keeps its own history file
@@ -140,6 +172,7 @@ jobs:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       DISCOVERED_REELS_PATH: reel-discovery/discovered_reels.json
       SHARED_DISCOVERY_FAILED: ${{ needs.discover-reels.result == 'failure' }}
+      DAILY_IST_SLOT: ${{ needs.resolve-accounts.outputs.ist_slot }}
       QUEUE_MODE: "true"
       HF_SKIP_HEAVY_STAGES: "true"
     steps:
@@ -169,22 +202,22 @@ jobs:
         run: python -m pip install -r requirements.txt
 
       - name: Install FFmpeg for audio and video verification
-        if: inputs.dry_run == false || inputs.selection_only
+        if: inputs.dry_run == false || inputs.selection_only || github.event_name == 'schedule'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
       - name: Stagger multi-account publishing
-        if: inputs.account_id == 'all'
+        if: inputs.account_id == 'all' || github.event_name == 'schedule'
         run: |
           delay="$(python -c 'import json,os; print(json.load(open("accounts.json", encoding="utf-8"))[os.environ["ACCOUNT_ID"]]["stagger_seconds"])')"
           echo "Account $ACCOUNT_ID stagger: ${delay}s"
           sleep "$delay"
 
       - name: Pre-flight Instagram token validation & auto-refresh
-        if: inputs.dry_run == false && inputs.selection_only == false
+        if: github.event_name == 'schedule' || (inputs.dry_run == false && inputs.selection_only == false)
         run: python main.py --refresh-instagram-token --account-id "$ACCOUNT_ID"
 
       - name: Validate live-pipeline secrets before spending runner time
-        if: inputs.dry_run == false && inputs.selection_only == false
+        if: github.event_name == 'schedule' || (inputs.dry_run == false && inputs.selection_only == false)
         run: |
           python - <<'PY'
           import main, os, shutil, sys
@@ -222,26 +255,26 @@ jobs:
           PY
 
       - name: Manual dry-run
-        if: inputs.dry_run && inputs.selection_only == false
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run && inputs.selection_only == false
         run: python main.py --dry-run --account-id "$ACCOUNT_ID"
 
       - name: Manual selection-only (Meta discovery, no publishing)
-        if: inputs.selection_only
+        if: github.event_name == 'workflow_dispatch' && inputs.selection_only
         run: python main.py --selection-only --account-id "$ACCOUNT_ID"
 
       - name: Install open-source CPU face-swap dependencies
-        if: inputs.dry_run == false && inputs.selection_only == false
+        if: github.event_name == 'schedule' || (inputs.dry_run == false && inputs.selection_only == false)
         run: python -m pip install -r requirements-swap.txt
 
       - name: Restore face-swap model cache
-        if: inputs.dry_run == false && inputs.selection_only == false
+        if: github.event_name == 'schedule' || (inputs.dry_run == false && inputs.selection_only == false)
         uses: actions/cache@v4
         with:
           path: models
           key: insightface-gfpgan-models-v2
 
       - name: Start protected local swap server
-        if: inputs.dry_run == false && inputs.selection_only == false
+        if: github.event_name == 'schedule' || (inputs.dry_run == false && inputs.selection_only == false)
         shell: bash
         run: |
           key="$(python -c 'import secrets; print(secrets.token_urlsafe(36))')"
@@ -261,7 +294,7 @@ jobs:
           exit 1
 
       - name: Publish queued Reel or automatically generate one
-        if: inputs.dry_run == false && inputs.selection_only == false
+        if: github.event_name == 'schedule' || (inputs.dry_run == false && inputs.selection_only == false)
         run: python main.py --account-id "$ACCOUNT_ID"
 
       - name: Show local service logs on failure
@@ -271,7 +304,7 @@ jobs:
           if [ -f "$RUNNER_TEMP/reel-api.log" ]; then tail -n 80 "$RUNNER_TEMP/reel-api.log"; fi
 
       - name: Stop services and remove generated video
-        if: always() && inputs.dry_run == false && inputs.selection_only == false
+        if: always() && (github.event_name == 'schedule' || (inputs.dry_run == false && inputs.selection_only == false))
         shell: bash
         run: |
           if [ -f "$RUNNER_TEMP/reel-api.pid" ]; then kill "$(cat "$RUNNER_TEMP/reel-api.pid")" 2>/dev/null || true; fi

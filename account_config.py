@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,72 @@ ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "accounts.json"
 ACCOUNT_IDS = tuple(f"account_{number}" for number in range(1, 11))
 ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
+# India has a single fixed UTC+05:30 offset with no daylight saving.
+IST = timezone(timedelta(hours=5, minutes=30))
+IST_SLOTS = ("morning", "evening")
+# Posts before 16:00 IST belong to the morning window; posts from 16:00 IST
+# onward belong to the evening window. This matches the two daily publishing
+# windows (around 08:30 IST and 20:30 IST) without sharing a slot ledger.
+IST_EVENING_CUTOFF_HOUR = 16
+
+
+def _parse_ist_datetime(value: Any) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(IST)
+
+
+def ist_date_for_datetime(value: datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(IST).date().isoformat()
+
+
+def ist_slot_for_datetime(value: datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return "evening" if value.astimezone(IST).hour >= IST_EVENING_CUTOFF_HOUR else "morning"
+
+
+def posted_row_in_ist_slot(history: dict[str, Any], slot: str,
+                           now: datetime | None = None) -> dict[str, Any] | None:
+    """Return today's IST-window post from a history ledger, if one exists."""
+    slot = (slot or "").strip().lower()
+    if slot not in IST_SLOTS or not isinstance(history, dict):
+        return None
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    today = now.astimezone(IST).date()
+    posted_rows = history.get("posted", [])
+    if not isinstance(posted_rows, list):
+        return None
+    for row in reversed(posted_rows):
+        if not isinstance(row, dict):
+            continue
+        posted_at = _parse_ist_datetime(row.get("posted_at"))
+        if posted_at is None or posted_at.date() != today:
+            continue
+        if ist_slot_for_datetime(posted_at) == slot:
+            return row
+    return None
+
+
+def history_posted_in_ist_slot(path: Path, slot: str, now: datetime | None = None) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        history = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return posted_row_in_ist_slot(history, slot, now) is not None
 
 
 def load_accounts(path: Path = CONFIG_PATH) -> dict[str, dict[str, Any]]:
@@ -56,20 +123,37 @@ def resolve_account(account_id: str | None = None, accounts: dict[str, dict[str,
     return account_id, accounts[account_id]
 
 
-def resolve_target_accounts(selector: str, accounts: dict[str, dict[str, Any]] | None = None) -> list[str]:
+def resolve_target_accounts(selector: str, accounts: dict[str, dict[str, Any]] | None = None, *,
+                            ist_slot: str = "", now: datetime | None = None,
+                            root: Path = ROOT) -> list[str]:
     accounts = accounts or load_accounts()
     selector = (selector or "account_1").strip()
     if selector == "all":
-        return [account_id for account_id in ACCOUNT_IDS if accounts[account_id]["enabled"]]
-    account_id, config = resolve_account(selector, accounts)
-    return [account_id] if config["enabled"] else []
+        targets = [account_id for account_id in ACCOUNT_IDS if accounts[account_id]["enabled"]]
+    else:
+        account_id, config = resolve_account(selector, accounts)
+        targets = [account_id] if config["enabled"] else []
+    slot = (ist_slot or "").strip().lower()
+    if not slot:
+        return targets
+    if slot not in IST_SLOTS:
+        raise ValueError(f"Unknown IST window: {ist_slot}")
+    # Scheduled catch-up windows only target accounts that have not published
+    # in this IST window today. Accounts already posted stay out of the matrix,
+    # so a late/retried window can never double-post them.
+    return [
+        account_id for account_id in targets
+        if not history_posted_in_ist_slot(root / accounts[account_id]["history_file"], slot, now)
+    ]
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Resolve enabled account IDs for an Actions matrix.")
     parser.add_argument("--resolve", metavar="ACCOUNT_ID", required=True)
+    parser.add_argument("--ist-slot", default="", choices=("",) + IST_SLOTS,
+                        help="Only include accounts without a post in this IST window today.")
     args = parser.parse_args()
-    targets = resolve_target_accounts(args.resolve)
+    targets = resolve_target_accounts(args.resolve, ist_slot=args.ist_slot)
     print("account_matrix=" + json.dumps({"account_id": targets}, separators=(",", ":")))
     print("account_count=" + str(len(targets)))
     return 0
