@@ -130,16 +130,6 @@
       "owner": "account_8",
       "reel_id": "DfwM_viTba_"
     },
-    "18110130746345998": {
-      "aliases": [
-        "dgptlhiz4iq",
-        "18110130746345998"
-      ],
-      "claimed_at": "2026-12-29T14:44:13.659022+00:00",
-      "expires_at": "2026-12-31T14:44:13.659022+00:00",
-      "owner": "account_1",
-      "reel_id": "DgPTLHIz4iq"
-    },
     "18110642594062613": {
       "aliases": [
         "deye1dhygxo",
@@ -260,6 +250,16 @@
       "owner": "account_7",
       "reel_id": "DeXZKy-yKGn"
     },
+    "18412583674095533": {
+      "aliases": [
+        "dfzuejbzk4o",
+        "18412583674095533"
+      ],
+      "claimed_at": "2026-12-31T14:44:16.224537+00:00",
+      "expires_at": "2027-01-02T14:44:16.224537+00:00",
+      "owner": "account_2",
+      "reel_id": "DfZuEJBzK4o"
+    },
     "de_labzaoem": {
       "aliases": [
         "de_labzaoem",
@@ -370,6 +370,16 @@
       "owner": "account_8",
       "reel_id": "DfwM_viTba_"
     },
+    "dfzuejbzk4o": {
+      "aliases": [
+        "dfzuejbzk4o",
+        "18412583674095533"
+      ],
+      "claimed_at": "2026-12-31T14:44:16.224537+00:00",
+      "expires_at": "2027-01-02T14:44:16.224537+00:00",
+      "owner": "account_2",
+      "reel_id": "DfZuEJBzK4o"
+    },
     "dg-b37arpfb": {
       "aliases": [
         "dg-b37arpfb",
@@ -419,16 +429,6 @@
       "expires_at": "2027-01-02T03:42:34.436913+00:00",
       "owner": "account_4",
       "reel_id": "DgnExYYumCx"
-    },
-    "dgptlhiz4iq": {
-      "aliases": [
-        "dgptlhiz4iq",
-        "18110130746345998"
-      ],
-      "claimed_at": "2026-12-29T14:44:13.659022+00:00",
-      "expires_at": "2026-12-31T14:44:13.659022+00:00",
-      "owner": "account_1",
-      "reel_id": "DgPTLHIz4iq"
     },
     "dgrkqgui5h_": {
       "aliases": [
