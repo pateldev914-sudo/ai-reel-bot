@@ -133,13 +133,62 @@ def ensure_models():
         finally:
             tmp.unlink(missing_ok=True)
 
+class _FeatheredFaceSwapper:
+    """Paste an aligned InsightFace swap back through a smooth face matte.
+
+    InsightFace's built-in ``paste_back=True`` warps the whole aligned 128x128
+    square into the frame, replacing hair/background inside that square.  This
+    wrapper requests the aligned fake face plus affine matrix and performs an
+    inverse warp with a feathered elliptical matte clipped to [0, 1] before a
+    rounded, clipped float composite.
+    """
+
+    def __init__(self, model):
+        self.model = model
+
+    def get(self, frame, target_face, source_face, paste_back=True):
+        if not paste_back:
+            return self.model.get(frame, target_face, source_face, paste_back=False)
+        try:
+            result = self.model.get(frame, target_face, source_face, paste_back=False)
+        except Exception:
+            return self.model.get(frame, target_face, source_face, paste_back=True)
+        if not (isinstance(result, tuple) and len(result) == 2):
+            return result
+        fake, matrix = result
+        fake = np.asarray(fake)
+        if fake.ndim != 3 or fake.shape[2] != 3 or matrix is None:
+            return self.model.get(frame, target_face, source_face, paste_back=True)
+        height, width = frame.shape[:2]
+        size = int(fake.shape[0])
+        inverse = cv2.invertAffineTransform(np.asarray(matrix, dtype=np.float64))
+        yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+        nx = (xx - (size - 1) * 0.5) / max(size * 0.43, 1.0)
+        ny = (yy - (size - 1) * 0.52) / max(size * 0.48, 1.0)
+        radius = np.sqrt(nx * nx + ny * ny)
+        matte = np.clip((1.04 - radius) / 0.18, 0.0, 1.0)
+        matte = (matte * matte * (3.0 - 2.0 * matte)).astype(np.float32)
+        warped_fake = cv2.warpAffine(fake, inverse, (width, height),
+                                     flags=cv2.INTER_LINEAR,
+                                     borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        warped_matte = cv2.warpAffine(matte, inverse, (width, height),
+                                      flags=cv2.INTER_LINEAR,
+                                      borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        warped_matte = np.clip(warped_matte, 0.0, 1.0)[:, :, None]
+        blended = (warped_fake.astype(np.float32) * warped_matte
+                   + frame.astype(np.float32) * (1.0 - warped_matte))
+        return np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+
+
 def load_models():
     global face_app, swapper, restorer
     if face_app is None:
         ensure_models()
         face_app = FaceAnalysis(name='buffalo_l', root=str(BASE), providers=['CPUExecutionProvider'])
         face_app.prepare(ctx_id=-1, det_size=(640, 640))
-        swapper = insightface.model_zoo.get_model(str(SWAPPER_FILE), providers=['CPUExecutionProvider'])
+        raw_swapper = insightface.model_zoo.get_model(
+            str(SWAPPER_FILE), providers=['CPUExecutionProvider'])
+        swapper = _FeatheredFaceSwapper(raw_swapper)
         import onnxruntime as ort
         options = ort.SessionOptions()
         options.intra_op_num_threads = max(1, min(4, os.cpu_count() or 1))
@@ -407,8 +456,12 @@ def _match_face_skin_tone(target_frame, swapped_frame, face, strength=0.7):
     corrected = np.clip(swap_ycc * (1.0-strength) + corrected * strength, 0, 255).astype(np.uint8)
     corrected_bgr = cv2.cvtColor(corrected, cv2.COLOR_YCrCb2BGR)
     result = swapped_frame.copy()
-    mask = cv2.GaussianBlur(ellipse.astype(np.uint8)*255, (0, 0), max(1.0, min(rw, rh)*0.035)).astype(np.float32)[:, :, None] / 255.0
-    result[y1:y2, x1:x2] = (corrected_bgr.astype(np.float32)*mask + swap_roi.astype(np.float32)*(1-mask)).astype(np.uint8)
+    mask = np.clip(cv2.GaussianBlur(ellipse.astype(np.uint8)*255, (0, 0),
+                                    max(1.0, min(rw, rh)*0.035)).astype(np.float32) / 255.0,
+                   0.0, 1.0)[:, :, None]
+    blended = (corrected_bgr.astype(np.float32)*mask
+               + swap_roi.astype(np.float32)*(1.0 - mask))
+    result[y1:y2, x1:x2] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
     return result
 
 # FFHQ five-point alignment template, in normalized crop coordinates.
@@ -635,7 +688,9 @@ def _restore_face(frame, face, session):
     patch = cv2.warpAffine(restored, inverse, size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     alpha = cv2.warpAffine(mask, inverse, size, flags=cv2.INTER_LINEAR) * 0.75
     alpha = np.clip(alpha, 0.0, 1.0)[:, :, None]
-    return np.clip(frame.astype(np.float32) * (1-alpha) + patch.astype(np.float32) * alpha, 0, 255).astype(np.uint8)
+    blended = (frame.astype(np.float32) * (1.0 - alpha)
+               + patch.astype(np.float32) * alpha)
+    return np.clip(np.rint(blended), 0, 255).astype(np.uint8)
 
 FACE_UPPER_CONTOUR_SCALE = 1.0
 FACE_LOWER_CONTOUR_SCALE = 0.93
@@ -759,28 +814,29 @@ def _feature_lock_mask(face, shape):
             cv2.fillConvexPoly(mask, pts, 255, lineType=cv2.LINE_AA)
         left_brow, right_brow = points[43:52], points[97:106]
         if len(left_brow) >= 3 and len(right_brow) >= 3:
-            # Lock the complete eyebrow band plus the glabella as one solid
-            # region so the original eyebrow never ghosts through the swap.
-            brow_band = np.concatenate([left_brow, right_brow], axis=0)
-            hull = cv2.convexHull(brow_band.astype(np.float32)).reshape(-1, 2)
-            pts = np.rint(hull).astype(np.int32)
-            pts[:, 0] = np.clip(pts[:, 0], 0, width - 1)
-            pts[:, 1] = np.clip(pts[:, 1], 0, height - 1)
-            cv2.fillConvexPoly(mask, pts, 255, lineType=cv2.LINE_AA)
-            # Bindi/forehead-glint lock: ellipse above the glabella between
-            # the inner brows covers a small bindi or forehead detail.
-            x_min, x_max = float(brow_band[:, 0].min()), float(brow_band[:, 0].max())
-            y_top, y_bottom = float(brow_band[:, 1].min()), float(brow_band[:, 1].max())
-            brow_span = max(x_max - x_min, 4.0)
+            # Small bindi/forehead-glint lock between the inner brow ends.
+            # Do NOT convex-hull both brows into one band: that locked the
+            # whole forehead/hair-fringe area and cut angular holes in bangs.
+            left_inner = float(left_brow[:, 0].max())
+            right_inner = float(right_brow[:, 0].min())
+            if right_inner < left_inner:
+                left_inner, right_inner = right_inner, left_inner
+            gap = max(right_inner - left_inner, 4.0)
+            y_top = float(min(left_brow[:, 1].min(), right_brow[:, 1].min()))
+            y_bottom = float(max(left_brow[:, 1].max(), right_brow[:, 1].max()))
             brow_height = max(y_bottom - y_top, 3.0)
-            center = (int(round((x_min + x_max) * 0.5)), int(round(y_top)))
-            axes = (max(3, int(round(brow_span * 0.18))),
+            center = (int(round((left_inner + right_inner) * 0.5)), int(round(y_top)))
+            axes = (max(3, int(round(gap * 0.62))),
                     max(4, int(round(brow_height * 1.8 + 3.0))))
             cv2.ellipse(mask, center, axes, 0, 0, 360, 255, -1, cv2.LINE_AA)
         if FEATURE_LOCK_DILATE_PX > 0:
             size = FEATURE_LOCK_DILATE_PX * 2 + 1
             mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))
-        return mask > 0
+        # Locks may only force swapped alpha inside the face contour.  Letting
+        # the brow band or bindi ellipse protrude past the contour pasted face
+        # pixels over hair/forehead outside the swappable face region.
+        face_contour = _face_contour_mask(face, shape) > 0
+        return np.asarray(mask > 0, dtype=bool) & face_contour
     kps = np.asarray(getattr(face, 'kps', []), dtype=np.float32)
     if kps.shape != (5, 2) or not np.isfinite(kps).all():
         return mask > 0
@@ -805,7 +861,8 @@ def _feature_lock_mask(face, shape):
     cv2.ellipse(mask, (int(round(float(mouth_center[0]))), int(round(float(mouth_center[1])))),
                 (max(2, int(round(mouth_half * 1.15))), max(2, int(round(mouth_half * 0.55)))),
                 0, 0, 360, 255, -1, cv2.LINE_AA)
-    return mask > 0
+    face_contour = _face_contour_mask(face, shape) > 0
+    return np.asarray(mask > 0, dtype=bool) & face_contour
 
 
 def _robust_lab_reference(values):
@@ -883,15 +940,60 @@ def _foreground_occluder_mask(frame, face, feature_mask=None, reference=None):
         ref_std = np.asarray(reference[1], dtype=np.float32)
         if ref_mean.shape != (3,) or ref_std.shape != (3,) or not np.isfinite(ref_mean).all():
             ref_mean, ref_std = _robust_lab_reference(lab[region_roi])
+    result = np.zeros((height, width), dtype=np.float32)
+    # Soft foreground hair matte: dark original hair/bangs inside the face
+    # contour stay in front of the swap and blend into the surrounding hair,
+    # instead of letting the contour slice a straight seam across the fringe.
+    ref_luma = float(ref_mean[0])
+    hair_hi = max(30.0, 0.62 * ref_luma)
+    hair_lo = max(10.0, 0.36 * ref_luma)
+    darkness = np.clip((hair_hi - lab[:, :, 0]) / max(hair_hi - hair_lo, 1.0), 0.0, 1.0)
+    darkness = (darkness * darkness * (3.0 - 2.0 * darkness)).astype(np.float32)
+    neutral_chroma = np.sqrt((lab[:, :, 1] - 128.0) ** 2 + (lab[:, :, 2] - 128.0) ** 2)
+    ref_chroma = max(float(np.hypot(ref_mean[1] - 128.0, ref_mean[2] - 128.0)), 12.0)
+    chroma_limit = min(28.0, ref_chroma * 0.68)
+    chroma_gate = np.clip((chroma_limit - neutral_chroma)
+                          / max(chroma_limit * 0.35, 5.0), 0.0, 1.0)
+    chroma_gate = (chroma_gate * chroma_gate * (3.0 - 2.0 * chroma_gate)).astype(np.float32)
+    darkness *= chroma_gate
+    lock_radius = max(2, int(round(face_width * 0.025)))
+    locked_roi = locked[top:bottom, left:right].astype(np.uint8)
+    if lock_radius > 0:
+        locked_roi = cv2.dilate(
+            locked_roi,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                      (lock_radius * 2 + 1, lock_radius * 2 + 1)))
+    hair_gate = face_roi & (locked_roi == 0)
+    hair = darkness * hair_gate.astype(np.float32)
+    hair = cv2.GaussianBlur(hair, (0, 0), max(1.0, min(2.5, face_width * 0.008)))
+    result[top:bottom, left:right] = np.clip(hair, 0.0, 1.0)
     luma_delta = np.abs(lab[:, :, 0] - ref_mean[0])
     chroma_delta = np.sqrt((lab[:, :, 1] - ref_mean[1]) ** 2 + (lab[:, :, 2] - ref_mean[2]) ** 2)
     luma_threshold = min(60.0, max(OCCLUSION_LUMA_THRESHOLD_MIN,
                                    OCCLUSION_LUMA_THRESHOLD_RATIO * float(ref_std[0])))
     chroma_threshold = min(32.0, max(OCCLUSION_CHROMA_THRESHOLD_MIN,
                                      OCCLUSION_CHROMA_THRESHOLD_RATIO * float(np.hypot(ref_std[1], ref_std[2]))))
-    diverged = face_roi & ((luma_delta > luma_threshold) | (chroma_delta > chroma_threshold))
+    # A real foreground object (hand/arm/phone) must have non-skin colour and
+    # must not be dark hair/brow shadow.  Warm, skin-like original facial
+    # details (brow tails, eyeliner, lips, shaded cheek edges) diverge from the
+    # cheek reference numerically but are NOT occluders; treating them as such
+    # pasted parts of the old face over the swap and created double eyebrows.
+    roi_bgr = frame[top:bottom, left:right]
+    roi_hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
+    roi_ycc = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2YCrCb)
+    h_ch, s_ch, v_ch = roi_hsv[:, :, 0], roi_hsv[:, :, 1], roi_hsv[:, :, 2]
+    y_ch, cr_ch, cb_ch = roi_ycc[:, :, 0], roi_ycc[:, :, 1], roi_ycc[:, :, 2]
+    skin_like = ((v_ch >= 45) & (s_ch >= 18) & (s_ch <= 190)
+                 & ((h_ch <= 25) | (h_ch >= 160))
+                 & (y_ch >= 35) & (cr_ch >= 133) & (cr_ch <= 173)
+                 & (cb_ch >= 77) & (cb_ch <= 127))
+    dark_hair = ((v_ch < 80)
+                 & ((lab[:, :, 0] * (100.0 / 255.0)) < 38.0))
+    occluder_colour = (~skin_like) & (~dark_hair) & (v_ch >= 50)
+    diverged = (face_roi & occluder_colour
+                & ((luma_delta > luma_threshold) | (chroma_delta > chroma_threshold)))
     if int(np.count_nonzero(diverged)) < 12:
-        return np.zeros((height, width), dtype=np.float32)
+        return result
     candidate = (diverged.astype(np.uint8) * 255)
     close_size = max(5, int(round(face_width * 0.06)) | 1)
     candidate = cv2.morphologyEx(candidate, cv2.MORPH_CLOSE,
@@ -904,7 +1006,7 @@ def _foreground_occluder_mask(frame, face, feature_mask=None, reference=None):
         if int(stats[label, cv2.CC_STAT_AREA]) >= min_area:
             kept[labels == label] = 255
     if not kept.any():
-        return np.zeros((height, width), dtype=np.float32)
+        return result
     binary = kept.astype(np.float32) / 255.0
     blurred = cv2.GaussianBlur(binary, (0, 0), sigmaX=sigma, sigmaY=sigma)
     # Edge-aware feathering: the wide Gaussian softens the occluder boundary,
@@ -922,8 +1024,7 @@ def _foreground_occluder_mask(frame, face, feature_mask=None, reference=None):
     # fingers whose width is comparable to the feather sigma.
     interior = cv2.distanceTransform((kept > 0).astype(np.uint8), cv2.DIST_L2, 5) >= 2.5
     feathered = np.where(interior, 1.0, feathered).astype(np.float32)
-    result = np.zeros((height, width), dtype=np.float32)
-    result[top:bottom, left:right] = feathered
+    result[top:bottom, left:right] = np.maximum(result[top:bottom, left:right], feathered)
     return result
 
 
@@ -961,7 +1062,7 @@ def _match_face_lab(target, patch, sample_mask, strength=LAB_MATCH_STRENGTH,
     scale = np.clip(target_std / patch_std, 0.5, 2.0)
     matched = (patch_lab - patch_mean) * scale + target_mean
     matched = patch_lab * (1.0 - strength) + matched * strength
-    matched = np.clip(matched, 0.0, 255.0).astype(np.uint8)
+    matched = np.clip(np.rint(matched), 0.0, 255.0).astype(np.uint8)
     result = cv2.cvtColor(matched, cv2.COLOR_LAB2BGR)
     return (result, stats) if return_stats else result
 
@@ -997,11 +1098,15 @@ def _dual_zone_face_alpha(contour, dist, feature_lock, edge_band, sigma,
     alpha = alpha_upper * (1.0 - lower_weight) + alpha_lower * lower_weight
     core = dist >= edge_band
     alpha = np.where(core, 1.0, alpha)
+    # Feature locks are hard only inside the facial contour; outside it the
+    # normal feathered contour falloff must remain in charge.
+    inside = (contour > 0.5) & (dist > 0.0)
+    feature_lock = np.asarray(feature_lock, dtype=bool) & inside
     alpha = np.where(feature_lock, 1.0, alpha)
     return np.clip(alpha, 0.0, 1.0).astype(np.float32)
 
 
-def _protect_face_blend(original, swapped, face, previous_stats=None, return_stats=False):
+def _protect_face_blend(original, swapped, face, previous_stats=None, return_stats=False, debug=None):
     """Blend the face contour with asymmetric upper-tight / lower-soft feathering."""
     mask = _face_contour_mask(face, original.shape)
     x, y, w, h = cv2.boundingRect(mask)
@@ -1047,9 +1152,19 @@ def _protect_face_blend(original, swapped, face, previous_stats=None, return_sta
     alpha = np.where(feature_lock, 1.0, alpha * (1.0 - foreground))
     # Smoothly attenuate the entire swapped face (including locked features)
     # on extreme side-profile turns so no mismatched cheek/jaw seam shows.
-    alpha = np.clip(alpha * yaw_multiplier, 0.0, 1.0)[:, :, None]
-    blended = np.clip(target.astype(np.float32) * (1.0 - alpha) + matched.astype(np.float32) * alpha,
-                      0, 255).astype(np.uint8)
+    alpha = np.clip(alpha * yaw_multiplier, 0.0, 1.0)
+    if debug is not None:
+        full_alpha = np.zeros(original.shape[:2], dtype=np.float32)
+        full_alpha[top:bottom, left:right] = alpha
+        debug['face_alpha'] = full_alpha
+        debug['face_contour_mask'] = mask.copy()
+        debug['feature_lock_mask'] = locked_full.copy()
+        debug['foreground_alpha'] = np.zeros(original.shape[:2], dtype=np.float32)
+        debug['foreground_alpha'][top:bottom, left:right] = foreground
+    alpha = alpha[:, :, None]
+    blended = np.clip(np.rint(target.astype(np.float32) * (1.0 - alpha)
+                              + matched.astype(np.float32) * alpha),
+                      0.0, 255.0).astype(np.uint8)
     result = original.copy()
     result[top:bottom, left:right] = blended
     if isinstance(stats, dict):
@@ -1182,11 +1297,13 @@ def build_visual_identity(seed='', account_id=''):
 
 
 def _skin_protection_mask(frame, tracks=None):
-    """Feathered protection alpha (1 = natural skin/face, never recoloured).
+    """Feathered matte (1 = skin/face, excluded from outfit hue shifting).
 
     Combines a YCrCb + HSV human-skin detector (hands, arms, any visible skin)
     with tracked face contours and neck/upper-chest polygons so the face and
-    neck keep their original tone even where lighting defeats the detector.
+    neck keep their natural tone through the outfit recolour pass.  The global
+    grade is applied uniformly afterwards, so this mask no longer creates an
+    ungraded/pasted boundary around hair or background.
     """
     height, width = frame.shape[:2]
     ycrcb = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
@@ -1229,9 +1346,9 @@ def _skin_protection_mask(frame, tracks=None):
         size = int(VISUAL_SKIN_DILATE_PX) * 2 + 1
         binary = cv2.dilate(binary, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))
     alpha = cv2.GaussianBlur(binary.astype(np.float32) / 255.0, (0, 0), VISUAL_SKIN_FEATHER_SIGMA)
-    # Blur only feathers outward beyond the dilated skin boundary; every pixel
-    # inside the detected skin/face region stays at full protection (zero shift).
-    alpha = np.maximum(alpha, (binary > 0).astype(np.float32))
+    # Keep the whole protection matte smooth (no hard max() step at the binary
+    # boundary); this mask is only used to exclude skin from outfit colour
+    # shifting, never to paste ungraded pixels back over the global grade.
     return np.clip(alpha, 0.0, 1.0).astype(np.float32)
 
 
@@ -1299,7 +1416,7 @@ def _head_region_mask(shape, tracks=None):
     if limit < height:
         mask[limit:, :] = 0
     soft = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (0, 0), 3.0)
-    return np.clip(np.maximum(soft, (mask > 0).astype(np.float32)), 0.0, 1.0).astype(np.float32)
+    return np.clip(soft, 0.0, 1.0).astype(np.float32)
 
 
 def _selfie_segmentation_mask(frame):
@@ -1367,22 +1484,57 @@ def _torso_cloth_mask(frame, protected, tracks=None, head_mask=None):
                                   VISUAL_OUTFIT_FEATHER_SIGMA)
     person = _selfie_segmentation_mask(frame)
     if person is not None:
-        person_binary = (person > 0.5).astype(np.uint8) * 255
-        person_binary = cv2.morphologyEx(person_binary, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-        person_binary = cv2.morphologyEx(person_binary, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
-        person_soft = cv2.GaussianBlur(person_binary.astype(np.float32) / 255.0, (0, 0),
-                                       VISUAL_OUTFIT_FEATHER_SIGMA)
+        person_soft = np.asarray(person, dtype=np.float32)
+        if person_soft.shape[:2] != (height, width):
+            person_soft = cv2.resize(person_soft, (width, height), interpolation=cv2.INTER_LINEAR)
+        person_soft = np.clip(person_soft, 0.0, 1.0)
+        person_soft = cv2.GaussianBlur(person_soft, (0, 0), max(1.0, VISUAL_OUTFIT_FEATHER_SIGMA * 0.5))
         torso_soft = np.minimum(torso_soft, person_soft)
     if head_mask is None:
         head_mask = _head_region_mask(frame.shape, tracks)
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
-    value = hsv[:, :, 2].astype(np.float32)
-    lstar = lab[:, :, 0].astype(np.float32) * (100.0 / 255.0)
-    dark = (value < VISUAL_OUTFIT_DARK_V_MIN) | (lstar < VISUAL_OUTFIT_DARK_L_MAX)
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV).astype(np.float32)
+    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB).astype(np.float32)
+    value = hsv[:, :, 2]
+    lstar = lab[:, :, 0] * (100.0 / 255.0)
+    # Soft shadow gate: exactly zero at/below the dark thresholds, then a
+    # smoothstep ramp over a small band.  A binary dark cutoff sliced gradient
+    # fabric into a blocky patch.
+    dark_gate = np.clip((value - float(VISUAL_OUTFIT_DARK_V_MIN)) / 32.0, 0.0, 1.0)
+    dark_gate *= np.clip((lstar - float(VISUAL_OUTFIT_DARK_L_MAX)) / 8.0, 0.0, 1.0)
+    dark_gate = dark_gate * dark_gate * (3.0 - 2.0 * dark_gate)
     gate = 1.0 - np.clip(np.asarray(protected, dtype=np.float32), 0.0, 1.0)
     gate *= 1.0 - np.clip(np.asarray(head_mask, dtype=np.float32), 0.0, 1.0)
-    gate *= (~dark).astype(np.float32)
+    gate *= dark_gate
+    # Background exclusion from a border colour model in LAB.  This keeps
+    # walls/floors inside the loose torso prior from receiving cloth hue shift
+    # without introducing a rectangular subject mask or requiring MediaPipe.
+    # The distance field is evaluated on a small LAB copy and resized smoothly.
+    small_w = max(8, width // 4)
+    small_h = max(8, height // 4)
+    small_lab = cv2.resize(lab, (small_w, small_h), interpolation=cv2.INTER_AREA)
+    edge_y = max(2, small_h // 24)
+    edge_x = max(2, small_w // 24)
+    top_border = small_lab[:max(edge_y * 2, 3), :, :].reshape(-1, 3)
+    side_border = np.concatenate([
+        small_lab[:, :edge_x, :].reshape(-1, 3),
+        small_lab[:, -edge_x:, :].reshape(-1, 3),
+    ], axis=0)
+    border_samples = np.concatenate([top_border, side_border], axis=0)
+    quant = (border_samples // 16.0) * 16.0 + 8.0
+    bins, counts = np.unique(quant, axis=0, return_counts=True)
+    top_bins = bins[np.argsort(counts)[::-1][:24]].astype(np.float32)
+    flat = small_lab.reshape(-1, 3).astype(np.float32)
+    if top_bins.size:
+        best = np.full(flat.shape[0], 1e9, dtype=np.float32)
+        for centre in top_bins:
+            delta = flat - centre
+            np.minimum(best, np.sum(delta * delta, axis=1), out=best)
+        distance = np.sqrt(best).reshape(small_h, small_w)
+        bg_gate = np.clip((distance - 12.0) / 14.0, 0.0, 1.0)
+        bg_gate = bg_gate * bg_gate * (3.0 - 2.0 * bg_gate)
+        bg_gate = cv2.resize(bg_gate.astype(np.float32), (width, height),
+                             interpolation=cv2.INTER_LINEAR)
+        gate *= np.clip(bg_gate, 0.0, 1.0)
     return np.clip(torso_soft * gate, 0.0, 1.0).astype(np.float32)
 
 
@@ -1395,8 +1547,10 @@ def _shift_outfit_colors(frame, outfit_alpha, identity, head_mask=None):
         return frame
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV).astype(np.float32)
     lstar = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)[:, :, 0].astype(np.float32) * (100.0 / 255.0)
-    dark = (hsv[:, :, 2] < VISUAL_OUTFIT_DARK_V_MIN) | (lstar < VISUAL_OUTFIT_DARK_L_MAX)
-    alpha = alpha * (~dark).astype(np.float32)
+    dark_gate = np.clip((hsv[:, :, 2] - float(VISUAL_OUTFIT_DARK_V_MIN)) / 32.0, 0.0, 1.0)
+    dark_gate *= np.clip((lstar - float(VISUAL_OUTFIT_DARK_L_MAX)) / 8.0, 0.0, 1.0)
+    dark_gate = dark_gate * dark_gate * (3.0 - 2.0 * dark_gate)
+    alpha = alpha * dark_gate
     if head_mask is not None:
         alpha = alpha * (1.0 - np.clip(np.asarray(head_mask, dtype=np.float32), 0.0, 1.0))
     if float(alpha.max()) <= 1e-4:
@@ -1411,7 +1565,7 @@ def _shift_outfit_colors(frame, outfit_alpha, identity, head_mask=None):
                            cv2.COLOR_HSV2BGR).astype(np.float32)
     weight = alpha[:, :, None]
     blended = frame.astype(np.float32) * (1.0 - weight) + shifted * weight
-    return np.clip(blended, 0.0, 255.0).astype(np.uint8)
+    return np.clip(np.rint(blended), 0.0, 255.0).astype(np.uint8)
 
 
 def _grade_background(frame, background_alpha=None, identity=None):
@@ -1481,13 +1635,13 @@ def _restore_track_coordinates(tracks, shape):
     return adjusted
 
 
-def _apply_visual_identity(frame, identity=None, tracks=None):
-    """Shift torso clothing and apply a mask-free global grade; protect skin/face.
+def _apply_visual_identity(frame, identity=None, tracks=None, debug=None):
+    """Shift torso clothing and apply one consistent global grade.
 
-    The frame itself is never blurred or resized. No bounding-box subject mask
-    is built: the background grade is a smooth global LUT + vignette, outfit
-    hue rotation is torso-only and excludes dark/hair pixels and the head
-    region, and protected skin/face pixels are restored bit-for-bit unchanged.
+    The frame itself is never blurred or resized. ``protected`` skin/face is
+    excluded only from the outfit hue shift; the global cinematic LUT and
+    vignette are applied uniformly to every pixel afterwards, so there is no
+    ungraded skin/background step at hair, skin, or clothing boundaries.
     """
     if identity is None:
         identity = build_visual_identity()
@@ -1495,19 +1649,23 @@ def _apply_visual_identity(frame, identity=None, tracks=None):
     protected = _skin_protection_mask(frame, tracks)
     head = _head_region_mask(frame.shape, tracks)
     outfit_alpha = _torso_cloth_mask(frame, protected, tracks, head)
+    if debug is not None:
+        debug['outfit_alpha'] = outfit_alpha.copy()
+        debug['protected_alpha'] = protected.copy()
+        debug['head_mask'] = head.copy()
     result = _shift_outfit_colors(frame, outfit_alpha, identity, head_mask=head)
-    graded = _grade_background(result, None, identity)
-    restore = protected[:, :, None]
-    final = graded.astype(np.float32) * (1.0 - restore) + frame.astype(np.float32) * restore
-    return np.clip(final, 0.0, 255.0).astype(np.uint8)
+    return _grade_background(result, None, identity)
 
 
 def _swap_frame(frame, timestamp, width, previous_tracks, analysis, model,
-                source_face, restorer):
+                source_face, restorer, debug=None):
     """Detect, track/hold, swap, restore and blend one frame."""
     # Capture the target output height before upright rotation expands/transposes
     # the working frame; restoration must crop back to the original dimensions.
     height = int(frame.shape[0])
+    if debug is not None:
+        debug['original_frame'] = frame.copy()
+        debug['upright_angle'] = 0.0
     frame_swapped = False
     next_tracks = []
     used_tracks = set()
@@ -1521,6 +1679,8 @@ def _swap_frame(frame, timestamp, width, previous_tracks, analysis, model,
         upright_faces = analysis.get(upright_frame) or []
         if upright_faces or not faces:
             frame, faces, upright_angle = upright_frame, upright_faces, rotation
+    if debug is not None:
+        debug['upright_angle'] = float(upright_angle)
     targets = []
     for target_face in faces:
         track = _smooth_face_keypoints(
@@ -1548,22 +1708,144 @@ def _swap_frame(frame, timestamp, width, previous_tracks, analysis, model,
     for target_face, track in targets:
         swapped_frame = model.get(frame, target_face, source_face, paste_back=True)
         if swapped_frame is not None:
+            if debug is not None and 'raw_face_swap' not in debug:
+                debug['raw_face_swap'] = swapped_frame.copy()
             restored_frame = _restore_face(swapped_frame, target_face, restorer)
             matched = _match_face_skin_tone(frame, restored_frame, target_face)
-            frame, track['lab_stats'] = _protect_face_blend(
-                frame, matched, target_face,
-                previous_stats=track.get('lab_stats'), return_stats=True)
+            blend_debug = debug if (debug is not None and 'face_alpha' not in debug) else None
+            if blend_debug is None:
+                frame, track['lab_stats'] = _protect_face_blend(
+                    frame, matched, target_face,
+                    previous_stats=track.get('lab_stats'), return_stats=True)
+            else:
+                frame, track['lab_stats'] = _protect_face_blend(
+                    frame, matched, target_face,
+                    previous_stats=track.get('lab_stats'), return_stats=True, debug=blend_debug)
             frame_swapped = True
         next_tracks.append(track)
     if upright_angle:
+        if debug is not None and 'face_alpha' in debug:
+            restored_alpha = _restore_upright_frame(debug['face_alpha'], upright_angle, (width, height))
+            debug['face_alpha'] = np.clip(restored_alpha, 0.0, 1.0).astype(np.float32)
+        if debug is not None and 'raw_face_swap' in debug:
+            debug['raw_face_swap'] = _restore_upright_frame(
+                debug['raw_face_swap'], upright_angle, (width, height))
         frame = _restore_upright_frame(frame, upright_angle, (width, height))
     return frame, next_tracks, frame_swapped
+
+
+def _debug_render_enabled():
+    return os.environ.get('DEBUG_RENDER_FRAMES', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _debug_output_dir():
+    raw = os.environ.get('DEBUG_RENDER_DIR', '').strip()
+    directory = Path(raw).expanduser() if raw else WORK / 'debug_frames'
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def _debug_uint8(image):
+    array = np.asarray(image)
+    if array.dtype == np.uint8:
+        return array
+    if np.issubdtype(array.dtype, np.floating):
+        array = np.nan_to_num(array, nan=0.0, posinf=255.0, neginf=0.0)
+        peak = float(array.max()) if array.size else 0.0
+        floor = float(array.min()) if array.size else 0.0
+        if floor >= 0.0 and peak <= 1.0:
+            array = array * 255.0
+    return np.clip(np.rint(array), 0, 255).astype(np.uint8)
+
+
+def _debug_save_png(directory, name, image):
+    if image is None:
+        return False
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    return bool(cv2.imwrite(str(directory / name), _debug_uint8(image)))
+
+
+def _debug_extract_encoded_frame(video_path, frame_index):
+    """Decode the exact output frame index from the final H.264 MP4."""
+    target = max(int(frame_index), 0)
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return None
+    try:
+        decoded = None
+        for index in range(target + 1):
+            ok, current = cap.read()
+            if not ok:
+                break
+            if index == target:
+                decoded = current
+        if decoded is not None:
+            return decoded
+        cap.set(cv2.CAP_PROP_POS_FRAMES, target)
+        ok, current = cap.read()
+        return current if ok else None
+    finally:
+        cap.release()
+
+
+def _write_debug_stage_frames(directory, captured, final_path):
+    """Save the 01-07 stage PNGs plus shape/dtype/range metadata."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    trace = captured.get('swap_trace') or {}
+    identity = captured.get('identity_trace') or {}
+    raw_swap = trace.get('raw_face_swap')
+    if raw_swap is None:
+        raw_swap = trace.get('original_frame')
+    face_alpha = trace.get('face_alpha')
+    clothing_mask = identity.get('outfit_alpha')
+    composited = captured.get('composited_frame')
+    if composited is None:
+        composited = trace.get('original_frame')
+    after_identity = captured.get('after_identity')
+    if after_identity is None:
+        after_identity = captured.get('after_polish')
+    final_frame = _debug_extract_encoded_frame(final_path, captured.get('frame_index', 0))
+    stages = {
+        '01_original_frame.png': trace.get('original_frame'),
+        '02_raw_face_swap.png': raw_swap,
+        '03_face_alpha_matte.png': face_alpha,
+        '04_face_composited.png': composited,
+        '05_clothing_hair_mask.png': clothing_mask,
+        '06_after_identity_grading.png': after_identity,
+        '07_final_encoded_frame.png': final_frame,
+    }
+    saved = {name: _debug_save_png(directory, name, image) for name, image in stages.items()}
+    meta = {
+        'frame_index': int(captured.get('frame_index', 0)),
+        'timestamp': float(captured.get('timestamp', 0.0)),
+        'fps': float(captured.get('fps', 0.0)),
+        'upright_angle': float(trace.get('upright_angle', 0.0) or 0.0),
+        'swapped': bool(captured.get('frame_swapped', False)),
+        'saved': saved,
+        'shapes': {name: list(np.asarray(image).shape) for name, image in stages.items() if image is not None},
+        'dtypes': {name: str(np.asarray(image).dtype) for name, image in stages.items() if image is not None},
+    }
+    if face_alpha is not None:
+        alpha_values = np.asarray(face_alpha, dtype=np.float32)
+        meta['face_alpha_range'] = [float(alpha_values.min()), float(alpha_values.max())]
+    if clothing_mask is not None:
+        mask_values = np.asarray(clothing_mask, dtype=np.float32)
+        meta['clothing_mask_range'] = [float(mask_values.min()), float(mask_values.max())]
+    (directory / 'debug_meta.json').write_text(json.dumps(meta, indent=2), encoding='utf-8')
+    return saved
 
 
 def swap_video(source, image_file, silent, final, audio_source=None, seed='', account_id=''):
     audio_source = audio_source or source
     _require_audible_audio(audio_source)
     visual_identity = build_visual_identity(seed=seed, account_id=account_id)
+    debug_enabled = _debug_render_enabled()
+    debug_dir = _debug_output_dir() if debug_enabled else None
+    raw_debug_frame = os.environ.get('DEBUG_RENDER_FRAME', '').strip()
+    debug_frame_index = int(raw_debug_frame) if raw_debug_frame.isdigit() else None
+    debug_captured = None
     final.unlink(missing_ok=True)
     image = cv2.imread(str(image_file))
     if image is None: raise ValueError('Character image could not be decoded.')
@@ -1598,12 +1880,34 @@ def swap_video(source, image_file, silent, final, audio_source=None, seed='', ac
             if total_frames/fps >= MAX_SECONDS: raise ValueError('Source exceeds 90 seconds; no trimming was performed.')
             if frame.shape[1] != width or frame.shape[0] != height:
                 frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
+            trace_frame = (
+                debug_enabled and debug_captured is None
+                and (debug_frame_index is None or total_frames == debug_frame_index))
+            swap_trace = {} if trace_frame else None
             frame, previous_tracks, frame_swapped = _swap_frame(
                 frame, total_frames / fps, width, previous_tracks,
-                analysis, model, source_face, restorer)
+                analysis, model, source_face, restorer, debug=swap_trace)
             if frame_swapped: swapped_frames += 1
-            frame = _apply_visual_identity(frame, visual_identity, previous_tracks)
+            identity_trace = {} if trace_frame else None
+            composited = frame.copy() if trace_frame else None
+            frame = _apply_visual_identity(
+                frame, visual_identity, previous_tracks,
+                debug=identity_trace if trace_frame else None)
+            if trace_frame and debug_captured is None and (
+                    debug_frame_index is not None or frame_swapped):
+                debug_captured = {
+                    'frame_index': total_frames,
+                    'timestamp': total_frames / fps,
+                    'fps': fps,
+                    'frame_swapped': bool(frame_swapped),
+                    'swap_trace': swap_trace,
+                    'identity_trace': identity_trace,
+                    'composited_frame': composited,
+                    'after_identity': frame.copy(),
+                }
             frame = _polish_frame(frame)
+            if debug_captured is not None and debug_captured.get('frame_index') == total_frames:
+                debug_captured['after_polish'] = frame.copy()
             writer.write(frame); total_frames += 1
     finally:
         cap.release(); writer.release()
@@ -1627,6 +1931,11 @@ def swap_video(source, image_file, silent, final, audio_source=None, seed='', ac
     except RuntimeError:
         final.unlink(missing_ok=True)
         raise
+    if debug_enabled and debug_captured is not None:
+        try:
+            _write_debug_stage_frames(debug_dir, debug_captured, final)
+        except Exception as exc:
+            print(f'Debug frame dump failed: {exc}', flush=True)
     return duration, total_frames, swapped_frames, True
 
 app = FastAPI(title='Local Reel Face Swap', version='1.0')

@@ -296,6 +296,22 @@ class OutputQualityTests(unittest.TestCase):
         exec(compile(ast.Module(body=assigns + nodes, type_ignores=[]), "server.py", "exec"), namespace)
         return namespace
 
+    def swapper_helpers(self):
+        tree = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
+        nodes = [n for n in tree.body
+                 if isinstance(n, ast.ClassDef) and n.name == "_FeatheredFaceSwapper"]
+        namespace = {"np": np, "cv2": cv2}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "server.py", "exec"), namespace)
+        return namespace
+
+    def debug_helpers(self):
+        tree = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
+        names = {"_debug_render_enabled", "_debug_uint8", "_debug_save_png"}
+        nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+        namespace = {"np": np, "cv2": cv2, "os": __import__("os"), "Path": Path}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "server.py", "exec"), namespace)
+        return namespace
+
     @staticmethod
     def visual_fixture():
         """Upright synthetic Reel frame: gradient background, outfit torso, face/neck/arm skin."""
@@ -1161,16 +1177,19 @@ class OutputQualityTests(unittest.TestCase):
         frame, track, (cx, cy) = self.visual_fixture()
         identity = helpers["build_visual_identity"](seed="reel-abc", account_id="account_1")
         result = helpers["_apply_visual_identity"](frame, identity, [track])
+        graded_only = helpers["_grade_background"](frame, None, identity)
         self.assertEqual(result.shape, frame.shape)
         self.assertEqual(result.dtype, np.uint8)
         # Face contour (including non-skin eye makeup), neck and bare arm/hand
-        # keep their exact original pixels: zero colour shift on skin/face.
+        # receive zero outfit hue shift.  They still receive the same uniform
+        # global grade as every other pixel, so there is no ungraded patch or
+        # hard skin/hair/background colour step.
         self.assertTrue(np.array_equal(result[cy - 8:cy + 9, cx - 14:cx + 15],
-                                       frame[cy - 8:cy + 9, cx - 14:cx + 15]))
+                                       graded_only[cy - 8:cy + 9, cx - 14:cx + 15]))
         self.assertTrue(np.array_equal(result[cy - 30:cy + 30, cx - 30:cx + 30],
-                                       frame[cy - 30:cy + 30, cx - 30:cx + 30]))
-        self.assertTrue(np.array_equal(result[155:175, 100:141], frame[155:175, 100:141]))
-        self.assertTrue(np.array_equal(result[180:321, 200:226], frame[180:321, 200:226]))
+                                       graded_only[cy - 30:cy + 30, cx - 30:cx + 30]))
+        self.assertTrue(np.array_equal(result[155:175, 100:141], graded_only[155:175, 100:141]))
+        self.assertTrue(np.array_equal(result[180:321, 200:226], graded_only[180:321, 200:226]))
         # Non-skin outfit and the outer background get the account-specific look.
         outfit_pixels = np.any(result[230:350, 70:180] != frame[230:350, 70:180], axis=2)
         background_pixels = np.any(result[5:70, 5:235] != frame[5:70, 5:235], axis=2)
@@ -1187,12 +1206,14 @@ class OutputQualityTests(unittest.TestCase):
         # Without tracker metadata the YCrCb + HSV skin detector still protects
         # any visible skin (e.g. arms/hands on a detection dropout frame).
         untracked = helpers["_apply_visual_identity"](frame, identity, [])
-        self.assertTrue(np.array_equal(untracked[180:321, 200:226], frame[180:321, 200:226]))
+        untracked_graded = helpers["_grade_background"](frame, None, identity)
+        self.assertTrue(np.array_equal(untracked[180:321, 200:226],
+                                       untracked_graded[180:321, 200:226]))
         self.assertTrue(np.array_equal(untracked[cy - 30:cy + 30, cx - 30:cx - 20],
-                                       frame[cy - 30:cy + 30, cx - 30:cx - 20]))
+                                       untracked_graded[cy - 30:cy + 30, cx - 30:cx - 20]))
         self.assertFalse(np.array_equal(untracked[230:350, 70:180], frame[230:350, 70:180]))
         self.assertFalse(np.array_equal(untracked[5:70, 5:235], frame[5:70, 5:235]))
-        # Never blur or resize the frame: skin regions stay bit-exact, not softened.
+        # Never blur or resize the frame: protected skin stays crisp, not softened.
         source = (ROOT / "server.py").read_text(encoding="utf-8")
         visual_body = source[source.index("def _apply_visual_identity("):
                              source.index("\ndef _swap_frame(")]
@@ -1302,20 +1323,229 @@ class OutputQualityTests(unittest.TestCase):
             upright, angle, (original.shape[1], original.shape[0]))
         self.assertTrue(np.array_equal(restored, original))
         identity = helpers["build_visual_identity"](seed="reel-abc", account_id="account_1")
+        graded_only = helpers["_grade_background"](restored, None, identity)
+        protected = helpers["_skin_protection_mask"](restored, [upright_track])
+        # The rotated-space track protects the face (including non-skin makeup)
+        # at its true restored position, so that area receives zero outfit shift.
+        self.assertGreater(float(protected[cy - 8:cy + 9, cx - 14:cx + 15].mean()), 0.95)
         result = helpers["_apply_visual_identity"](restored, identity, [upright_track])
-        # The rotated-space track protects the face at its true restored position.
         self.assertTrue(np.array_equal(result[cy - 30:cy + 30, cx - 30:cx + 30],
-                                       original[cy - 30:cy + 30, cx - 30:cx + 30]))
-        self.assertTrue(np.array_equal(result[180:321, 200:226], original[180:321, 200:226]))
-        self.assertFalse(np.array_equal(result[230:350, 70:180], original[230:350, 70:180]))
-        self.assertFalse(np.array_equal(result[5:70, 5:235], original[5:70, 5:235]))
+                                       graded_only[cy - 30:cy + 30, cx - 30:cx + 30]))
+        self.assertTrue(np.array_equal(result[180:321, 200:226],
+                                       graded_only[180:321, 200:226]))
+        self.assertFalse(np.array_equal(result[230:350, 70:180], restored[230:350, 70:180]))
+        self.assertFalse(np.array_equal(result[5:70, 5:235], restored[5:70, 5:235]))
+
+    def test_face_alpha_and_feature_locks_stay_inside_contour_without_old_brow_ghosting(self):
+        helpers = self.blend_helpers()
+        face = self.semantic_face(cx=80, cy=80, rx=52, ry=58)
+        # Pull the outline up so the old unclipped brow/bindi locks protruded
+        # above the real facial contour into the hairline.
+        angles = np.linspace(0, 2 * np.pi, 33, endpoint=False)
+        face.landmark_2d_106[0:33] = np.stack(
+            [80 + 45 * np.cos(angles), 90 + 38 * np.sin(angles)], axis=1)
+        original = np.full((180, 180, 3), (100, 140, 180), dtype=np.uint8)
+        original[20:56, 45:115] = (25, 20, 30)  # dark bangs/brow band
+        swapped = np.full_like(original, (150, 120, 200))
+        contour = helpers["_face_contour_mask"](face, original.shape)
+        inside = contour > 0
+        lock = helpers["_feature_lock_mask"](face, original.shape)
+        self.assertEqual(lock.shape, inside.shape)
+        self.assertEqual(lock.dtype, np.bool_)
+        self.assertFalse(np.any(lock & ~inside))
+        top = int(np.flatnonzero(inside.any(axis=1))[0])
+        self.assertFalse(lock[:top].any())
+        self.assertGreater(int(lock.sum()), 20)
+        x, y, w, h = cv2.boundingRect(contour)
+        dist = cv2.distanceTransform(inside.astype(np.uint8), cv2.DIST_L2, 5)
+        edge_band = max(2.0, min(w, h) * helpers["BLEND_EDGE_BAND_RATIO"])
+        alpha = helpers["_dual_zone_face_alpha"](
+            inside.astype(np.float32), dist, lock, edge_band, 6.0)
+        self.assertEqual(alpha.shape, inside.shape)
+        self.assertEqual(alpha.dtype, np.float32)
+        self.assertTrue(np.isfinite(alpha).all())
+        self.assertGreaterEqual(float(alpha.min()), 0.0)
+        self.assertLessEqual(float(alpha.max()), 1.0)
+        self.assertTrue(np.all(alpha[lock] == 1.0))
+        result = helpers["_protect_face_blend"](original, swapped, face)
+        self.assertEqual(result.shape, original.shape)
+        self.assertEqual(result.dtype, np.uint8)
+        # Locked brow/eye pixels show the swapped face, not the old dark brow.
+        locked_points = np.argwhere(lock)
+        for row, col in locked_points[::max(1, len(locked_points) // 8)][:8]:
+            self.assertFalse(np.array_equal(result[row, col], original[row, col]))
+        # Hair above the contour is untouched: no square/angular face paste.
+        self.assertTrue(np.array_equal(result[:max(1, top - 12), 50:110],
+                                       original[:max(1, top - 12), 50:110]))
+
+    def test_foreground_occluder_rejects_old_brow_patch_but_keeps_hand(self):
+        helpers = self.blend_helpers()
+        face = self.semantic_face(cx=80, cy=80, rx=52, ry=58)
+        original = np.full((160, 160, 3), (100, 140, 180), dtype=np.uint8)
+        lock = helpers["_feature_lock_mask"](face, original.shape)
+        # Large warm dark makeup/brow patch inside the face but outside locks:
+        # old code classed this as a foreground occluder and pasted it back.
+        original[86:116, 50:78] = (45, 28, 58)
+        # A genuinely non-skin red foreground hand crossing the other cheek.
+        original[70:100, 100:122] = (30, 30, 160)
+        foreground = helpers["_foreground_occluder_mask"](
+            original, face, feature_mask=lock, reference=None)
+        self.assertEqual(foreground.shape, original.shape[:2])
+        self.assertEqual(foreground.dtype, np.float32)
+        self.assertTrue(np.isfinite(foreground).all())
+        self.assertGreaterEqual(float(foreground.min()), 0.0)
+        self.assertLessEqual(float(foreground.max()), 1.0)
+        self.assertLess(float(foreground[90:112, 54:74].mean()), 0.25)
+        self.assertGreater(float(foreground[78:92, 106:116].mean()), 0.95)
+
+    def test_outfit_alpha_is_smooth_and_never_produces_rectangular_patch_or_uint8_wrap(self):
+        helpers = self.visual_helpers()
+        frame, track, _ = self.visual_fixture()
+        # Natural blue fabric gradient crossing both dark-clothing thresholds.
+        for row in range(150, 360):
+            value = 60 + int(150 * (row - 150) / 210)
+            frame[row, 55:186] = (value, int(value * 0.55), int(value * 0.35))
+        protected = helpers["_skin_protection_mask"](frame, [track])
+        head = helpers["_head_region_mask"](frame.shape, [track])
+        outfit = helpers["_torso_cloth_mask"](frame, protected, [track], head)
+        self.assertEqual(outfit.shape, frame.shape[:2])
+        self.assertEqual(outfit.dtype, np.float32)
+        self.assertTrue(np.isfinite(outfit).all())
+        self.assertGreaterEqual(float(outfit.min()), 0.0)
+        self.assertLessEqual(float(outfit.max()), 1.0)
+        # The old binary dark/head cut made a blocky torso patch.  The soft
+        # matte must change gradually across the same fabric gradient.
+        row_means = outfit[190:345, 90:155].mean(axis=1)
+        self.assertLess(float(np.abs(np.diff(row_means)).max()), 0.12)
+        interior = outfit[200:350, 70:172]
+        self.assertLess(float(np.abs(np.diff(interior, axis=0)).max()), 0.12)
+        self.assertLess(float(np.abs(np.diff(interior, axis=1)).max()), 0.12)
+        self.assertGreater(float(outfit[290:350, 80:170].mean()), 0.60)
+        identity = helpers["build_visual_identity"](seed="reel-abc", account_id="account_1")
+        shifted = helpers["_shift_outfit_colors"](frame, outfit, identity, head_mask=head)
+        self.assertEqual(shifted.shape, frame.shape)
+        self.assertEqual(shifted.dtype, np.uint8)
+        zero = outfit == 0.0
+        self.assertTrue(zero.any())
+        self.assertTrue(np.array_equal(shifted[zero], frame[zero]))
+        # Bright saturated pixels must clip to 255, never wrap around in uint8.
+        bright = np.full((48, 48, 3), 250, dtype=np.uint8)
+        ones = np.ones((48, 48), dtype=np.float32)
+        shifted_bright = helpers["_shift_outfit_colors"](bright, ones, identity)
+        self.assertGreaterEqual(int(shifted_bright.min()), 150)
+        graded_bright = helpers["_grade_background"](bright, None, identity)
+        self.assertGreaterEqual(int(graded_bright.min()), 120)
+
+    def test_consecutive_frames_keep_face_and_outfit_masks_temporally_stable(self):
+        blend = self.blend_helpers()
+        visual = self.visual_helpers()
+        face1 = self.semantic_face(cx=80, cy=80, rx=52, ry=58)
+        face2 = self.semantic_face(cx=81, cy=80, rx=52, ry=58)  # 1 px head motion
+        frame1 = np.full((180, 180, 3), (100, 140, 180), dtype=np.uint8)
+        frame2 = frame1.copy()
+        frame1[50:110, 50:110] = (120, 150, 190)
+        frame2[50:110, 51:111] = (120, 150, 190)
+        swapped1 = np.full_like(frame1, (150, 120, 200))
+        swapped2 = np.full_like(frame2, (151, 121, 201))
+        debug1, debug2 = {}, {}
+        _, stats1 = blend["_protect_face_blend"](
+            frame1, swapped1, face1, return_stats=True, debug=debug1)
+        _, stats2 = blend["_protect_face_blend"](
+            frame2, swapped2, face2, previous_stats=stats1,
+            return_stats=True, debug=debug2)
+        alpha1, alpha2 = debug1["face_alpha"], debug2["face_alpha"]
+        self.assertEqual(alpha1.shape, alpha2.shape)
+        self.assertTrue(np.isfinite(alpha1).all() and np.isfinite(alpha2).all())
+        self.assertGreaterEqual(min(float(alpha1.min()), float(alpha2.min())), 0.0)
+        self.assertLessEqual(max(float(alpha1.max()), float(alpha2.max())), 1.0)
+        self.assertLess(float(np.abs(alpha1 - alpha2).mean()), 0.02)
+
+        fixture, track, _ = self.visual_fixture()
+        moved = dict(track)
+        moved["bbox"] = track["bbox"] + np.array([1.0, 0.0, 1.0, 0.0], dtype=np.float32)
+        moved["kps"] = track["kps"] + np.array([1.0, 0.0], dtype=np.float32)
+        moved["landmark_2d_106"] = (track["landmark_2d_106"]
+                                    + np.array([1.0, 0.0], dtype=np.float32))
+        identity = visual["build_visual_identity"](seed="reel-abc", account_id="account_1")
+        first_debug, second_debug = {}, {}
+        first = visual["_apply_visual_identity"](
+            fixture, identity, [track], debug=first_debug)
+        shifted_fixture = np.roll(fixture, 1, axis=1)
+        second = visual["_apply_visual_identity"](
+            shifted_fixture, identity, [moved], debug=second_debug)
+        expected = np.roll(first, 1, axis=1)
+        for key in ("protected_alpha", "head_mask", "outfit_alpha"):
+            a, b = first_debug[key], second_debug[key]
+            self.assertEqual(a.shape, b.shape)
+            self.assertTrue(np.isfinite(a).all() and np.isfinite(b).all())
+            self.assertGreaterEqual(min(float(a.min()), float(b.min())), 0.0)
+            self.assertLessEqual(max(float(a.max()), float(b.max())), 1.0)
+            self.assertLess(float(np.abs(a - b).mean()), 0.02, key)
+        self.assertLess(float(np.abs(second.astype(np.int16)
+                                     - expected.astype(np.int16)).mean()), 4.0)
+
+    def test_feathered_swapper_pastes_inside_ellipse_not_square_roi_with_uint8_safe_blend(self):
+        swapper = self.swapper_helpers()["_FeatheredFaceSwapper"]
+
+        class Inner:
+            def __init__(self):
+                self.calls = []
+
+            def get(self, frame, target_face, source_face, paste_back=True):
+                self.calls.append(paste_back)
+                if paste_back:
+                    raise AssertionError("wrapper must request the aligned swap only")
+                fake = np.full((128, 128, 3), (240, 250, 255), dtype=np.uint8)
+                # Real InsightFace matrices map frame -> aligned crop; its
+                # inverse (crop -> frame) places the 128 crop at 0.75 scale,
+                # offset (48, 28), i.e. frame square x=48..144, y=28..124.
+                matrix = np.array([[1.0 / 0.75, 0.0, -64.0],
+                                   [0.0, 1.0 / 0.75, -28.0 / 0.75]], dtype=np.float64)
+                return fake, matrix
+
+        inner = Inner()
+        wrapper = swapper(inner)
+        frame = np.full((160, 160, 3), (30, 60, 90), dtype=np.uint8)
+        result = wrapper.get(frame, None, None, paste_back=True)
+        self.assertEqual(inner.calls, [False])
+        self.assertEqual(result.shape, frame.shape)
+        self.assertEqual(result.dtype, np.uint8)
+        # Center receives the aligned fake face; square-bbox corners outside
+        # the elliptical matte keep the original hair/background pixels.
+        self.assertGreaterEqual(int(result[78, 96].min()), 240)
+        for row, col in ((30, 52), (30, 138), (120, 52), (120, 138)):
+            self.assertTrue(np.array_equal(result[row, col], frame[row, col]), (row, col))
+        self.assertTrue(np.array_equal(result[:20], frame[:20]))
+        fake, _ = wrapper.get(frame, None, None, paste_back=False)
+        self.assertTrue(np.array_equal(fake, np.full((128, 128, 3), (240, 250, 255),
+                                                     dtype=np.uint8)))
+
+    def test_debug_render_helpers_are_env_gated_and_clip_float_inputs(self):
+        helpers = self.debug_helpers()
+        import os
+        previous = os.environ.pop("DEBUG_RENDER_FRAMES", None)
+        try:
+            self.assertFalse(helpers["_debug_render_enabled"]())
+            os.environ["DEBUG_RENDER_FRAMES"] = "1"
+            self.assertTrue(helpers["_debug_render_enabled"]())
+        finally:
+            if previous is None:
+                os.environ.pop("DEBUG_RENDER_FRAMES", None)
+            else:
+                os.environ["DEBUG_RENDER_FRAMES"] = previous
+        clipped = helpers["_debug_uint8"](
+            np.array([[[-20.0, 127.5, 300.0]]], dtype=np.float32))
+        self.assertEqual(clipped.dtype, np.uint8)
+        self.assertEqual(clipped.tolist(), [[[0, 128, 255]]])
+        mask = helpers["_debug_uint8"](np.array([[[0.25, 0.5, 1.0]]], dtype=np.float32))
+        self.assertEqual(mask.tolist(), [[[64, 128, 255]]])
 
     def test_visual_identity_is_wired_into_swap_video_and_worker_routes(self):
         source = (ROOT / "server.py").read_text(encoding="utf-8")
         swap_body = source[source.index("def swap_video("):source.index("\napp = FastAPI", 0)]
         self.assertIn("build_visual_identity(seed=seed, account_id=account_id)", swap_body)
-        self.assertIn("_apply_visual_identity(frame, visual_identity, previous_tracks)", swap_body)
-        self.assertLess(swap_body.index("_apply_visual_identity(frame"),
+        self.assertIn("_apply_visual_identity(", swap_body)
+        self.assertLess(swap_body.index("_apply_visual_identity("),
                         swap_body.index("_polish_frame(frame)"))
         self.assertIn("account_id: str = Form(default='')", source)
         self.assertIn("reel_id: str = Form(default='')", source)
