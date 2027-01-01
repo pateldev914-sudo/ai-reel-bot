@@ -77,12 +77,19 @@
       "instagram_media_id": "18401441824225240",
       "posted_at": "2027-01-01T00:39:55.663797+00:00",
       "content_mode": "viral_aesthetic"
+    },
+    {
+      "source_id": "DgsARclT3Rq",
+      "source_reel_url": "https://www.instagram.com/reel/DgsARclT3Rq/",
+      "instagram_media_id": "18423837208091968",
+      "posted_at": "2027-01-01T04:46:51.106191+00:00",
+      "content_mode": "viral_aesthetic"
     }
   ],
   "skipped": [],
-  "creator_rotation_index": 3,
+  "creator_rotation_index": 4,
   "hf_token_index": 0,
   "token_fingerprint": "258d4b467e49ce9d",
   "token_first_seen_at": "2026-12-26T03:56:45.374268+00:00",
-  "published_count": 11
+  "published_count": 12
 }
