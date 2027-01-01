@@ -1,0 +1,27 @@
+name: Temporary Fetch Face1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download account 1 identity image
+        env:
+          FACE_IMAGE_URL: ${{ secrets.FACE_IMAGE_URL }}
+        run: |
+          set -euo pipefail
+          test -n "$FACE_IMAGE_URL"
+          curl -fsSL --retry 3 "$FACE_IMAGE_URL" -o face_1.png
+          file face_1.png
+          stat -c '%s bytes' face_1.png
+      - name: Upload identity image
+        uses: actions/upload-artifact@v4
+        with:
+          name: face-1
+          path: face_1.png
+          retention-days: 1
