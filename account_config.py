@@ -92,11 +92,20 @@ def load_accounts(path: Path = CONFIG_PATH) -> dict[str, dict[str, Any]]:
         "enabled", "ig_user_id_env", "ig_access_token_env", "face_image_url_env",
         "history_file", "queue_tag", "stagger_seconds", "creators",
     }
+    optional = {'face_image_url_default', 'face_reference_dir', 'face_reference_urls'}
     for account_id, config in data.items():
-        if not isinstance(config, dict) or not required <= set(config) or set(config) - required - {'face_image_url_default'}:
+        if not isinstance(config, dict) or not required <= set(config) or set(config) - required - optional:
             raise ValueError(f"{account_id} has an invalid configuration schema.")
         if 'face_image_url_default' in config and not str(config['face_image_url_default']).startswith('https://'):
             raise ValueError(f"{account_id}.face_image_url_default must be HTTPS.")
+        if 'face_reference_dir' in config:
+            reference_dir = config['face_reference_dir']
+            if not isinstance(reference_dir, str) or not reference_dir.strip() or Path(reference_dir).is_absolute() or '..' in Path(reference_dir).parts:
+                raise ValueError(f"{account_id}.face_reference_dir must be a relative folder path.")
+        if 'face_reference_urls' in config:
+            reference_urls = config['face_reference_urls']
+            if not isinstance(reference_urls, list) or not all(isinstance(url, str) and url.startswith('https://') for url in reference_urls):
+                raise ValueError(f"{account_id}.face_reference_urls must be a list of HTTPS URLs.")
         if not isinstance(config["enabled"], bool):
             raise ValueError(f"{account_id}.enabled must be boolean.")
         if not isinstance(config["stagger_seconds"], int) or config["stagger_seconds"] < 0:

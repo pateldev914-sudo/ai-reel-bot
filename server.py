@@ -24,7 +24,11 @@ RESTORE_FILE = MODELS / 'GFPGANv1.4.onnx'
 RESTORE_URL = 'https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/gfpgan_1.4.onnx'
 RESTORE_SHA = 'accc4757b26bdb89b32b4d3500d4f79c9dff97c1dd7c7104bf9dcb95e3311385'
 RESTORE_MIN_BYTES, RESTORE_MAX_BYTES = 300*1024**2, 400*1024**2
-GFPGAN_FACE_WEIGHT = 0.72
+GFPGAN_FACE_WEIGHT = 0.60
+# Natural detail-preserving restoration: 60% GFPGAN restored crop blended with
+# 40% of the pre-GFPGAN aligned swapped crop so pores, lips and lighting survive.
+GFPGAN_RESTORED_BLEND = 0.60
+GFPGAN_PRE_DETAIL_BLEND = 0.40
 RESTORE_UNSHARP_AMOUNT = 0.22
 RESTORE_UNSHARP_RADIUS = 1.0
 RESTORE_DETAIL_SIGMA = 1.2
@@ -195,6 +199,109 @@ def load_models():
         restorer = ort.InferenceSession(str(RESTORE_FILE), sess_options=options, providers=['CPUExecutionProvider'])
     return face_app, swapper
 
+REFERENCE_EMBEDDING_MIN_NORM = 1e-4
+MAX_REFERENCE_IMAGES = 8
+
+
+def _normalized_reference_embedding(face):
+    """Return the unit-length InsightFace embedding for one reference face."""
+    embedding = getattr(face, 'normed_embedding', None)
+    if embedding is None:
+        return None
+    vector = np.asarray(embedding, dtype=np.float32).reshape(-1)
+    if vector.size == 0 or not np.isfinite(vector).all():
+        return None
+    norm = float(np.linalg.norm(vector))
+    if not math.isfinite(norm) or norm < REFERENCE_EMBEDDING_MIN_NORM:
+        return None
+    return (vector / norm).astype(np.float32)
+
+
+def _average_reference_embedding(faces):
+    """L2-normalize each valid reference embedding, average and re-normalize.
+
+    Averaging multiple angles of the same character yields a pose-stable
+    identity vector for InsightFace's inswapper latch.
+    """
+    vectors = []
+    for face in faces or ():
+        vector = _normalized_reference_embedding(face)
+        if vector is not None:
+            vectors.append(vector)
+    if not vectors:
+        return None
+    dimension = vectors[0].shape
+    vectors = [vector for vector in vectors if vector.shape == dimension]
+    if not vectors:
+        return None
+    mean = np.mean(np.stack(vectors, axis=0), axis=0)
+    norm = float(np.linalg.norm(mean))
+    if not math.isfinite(norm) or norm < REFERENCE_EMBEDDING_MIN_NORM:
+        return None
+    return (mean / norm).astype(np.float32)
+
+
+def _largest_face(faces):
+    if not faces:
+        return None
+    return max(faces, key=lambda f: float(
+        max(0.0, f.bbox[2] - f.bbox[0]) * max(0.0, f.bbox[3] - f.bbox[1])))
+
+
+def _decode_reference_image(image):
+    """Decode one reference (array, path or encoded bytes); return None if unreadable."""
+    if image is None:
+        return None
+    if isinstance(image, np.ndarray):
+        return image if image.size else None
+    try:
+        if isinstance(image, (bytes, bytearray)):
+            buffer = np.frombuffer(bytes(image), dtype=np.uint8)
+            return cv2.imdecode(buffer, cv2.IMREAD_COLOR)
+        decoded = cv2.imread(str(image))
+        return decoded if decoded is not None and decoded.size else None
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _build_source_face(analysis, primary_image, reference_images=None):
+    """Build the averaged identity source face from primary + extra references.
+
+    ``reference_images`` may contain decoded arrays, file paths or encoded
+    image bytes. Unreadable images and images without a detected face are
+    skipped; the primary face is always required.
+    """
+    primary_refs = analysis.get(primary_image) or []
+    if not primary_refs:
+        raise ValueError('No face found in the character image.')
+    primary_face = _largest_face(primary_refs)
+    reference_faces = [primary_face]
+    extra_sources = list(reference_images or ())[:MAX_REFERENCE_IMAGES]
+    for extra in extra_sources:
+        decoded = _decode_reference_image(extra)
+        if decoded is None:
+            continue
+        try:
+            extra_refs = analysis.get(decoded) or []
+        except Exception:
+            extra_refs = []
+        extra_face = _largest_face(extra_refs)
+        if extra_face is not None:
+            reference_faces.append(extra_face)
+    averaged = _average_reference_embedding(reference_faces)
+    fallback = _normalized_reference_embedding(primary_face)
+    embedding = averaged if averaged is not None else fallback
+    if embedding is None:
+        raise ValueError('No valid face embedding found in the character image.')
+    # InsightFace inswapper consumes only source_face.normed_embedding.
+    return SimpleNamespace(
+        bbox=np.asarray(getattr(primary_face, 'bbox', np.zeros(4, dtype=np.float32)), dtype=np.float32),
+        kps=getattr(primary_face, 'kps', None),
+        normed_embedding=embedding,
+        det_score=float(getattr(primary_face, 'det_score', 0.0) or 0.0),
+        reference_count=len(reference_faces),
+    )
+
 NO_AUDIBLE_AUDIO_MESSAGE = 'Candidate Reel has no audible audio track'
 AUDIO_MEAN_VOLUME_MIN_DB = -65.0
 
@@ -274,6 +381,7 @@ ONE_EURO_D_CUTOFF = 1.0
 SCENE_CUT_JUMP_RATIO = 0.35
 TRACK_HOLD_MAX_FRAMES = 6
 TRACK_HOLD_DECAY = 0.992
+TEMPORAL_EMA_ALPHA = 0.75
 
 
 def _one_euro_alpha(cutoff, dt):
@@ -281,6 +389,18 @@ def _one_euro_alpha(cutoff, dt):
     cutoff = np.maximum(np.asarray(cutoff, dtype=np.float32), 1e-6)
     tau = 1.0 / (2.0 * np.pi * cutoff)
     return 1.0 / (1.0 + tau / max(float(dt), 1e-9))
+
+
+def _ema_smooth(current, previous, alpha=TEMPORAL_EMA_ALPHA):
+    """Exponential moving average: alpha * current + (1 - alpha) * previous."""
+    current = np.asarray(current, dtype=np.float32)
+    if previous is None:
+        return current.copy()
+    previous = np.asarray(previous, dtype=np.float32)
+    if previous.shape != current.shape or not np.isfinite(previous).all():
+        return current.copy()
+    alpha = float(np.clip(alpha, 0.0, 1.0))
+    return (alpha * current + (1.0 - alpha) * previous).astype(np.float32)
 
 
 class OneEuroFilter2D:
@@ -349,10 +469,10 @@ def _smooth_face_keypoints(face, previous_tracks, used_tracks=None, frame_width=
     diagonal = max(float(np.linalg.norm(bbox[2:] - bbox[:2])), 1.0)
     width_px = max(float(frame_width), 1.0) if frame_width is not None else None
     candidates = []
-    for index, previous in enumerate(previous_tracks):
+    for index, previous_track in enumerate(previous_tracks):
         if index in used_tracks:
             continue
-        old_box = np.asarray(previous['bbox'], dtype=np.float32)
+        old_box = np.asarray(previous_track.get('raw_bbox', previous_track['bbox']), dtype=np.float32)
         old_center = (old_box[:2] + old_box[2:]) / 2.0
         jump_px = float(np.linalg.norm(center - old_center))
         center_distance = jump_px / diagonal
@@ -364,7 +484,7 @@ def _smooth_face_keypoints(face, previous_tracks, used_tracks=None, frame_width=
         # moderate jumps never discard the adaptive filter state. Larger jumps
         # still pair with the previous track, but are flagged as scene cuts.
         if 0.5 <= area_ratio <= 2.0 and (width_px is not None or overlap >= 0.15 or center_distance <= 0.20):
-            candidates.append((overlap - center_distance * 0.1, index, previous, jump_px))
+            candidates.append((overlap - center_distance * 0.1, index, previous_track, jump_px))
     previous = None
     jump_px = 0.0
     if candidates:
@@ -382,17 +502,31 @@ def _smooth_face_keypoints(face, previous_tracks, used_tracks=None, frame_width=
     filtered_kps = kps_filter.filter(keypoints, timestamp)
     face.kps = np.asarray(filtered_kps, dtype=np.float32)
     filtered_landmarks = None
+    landmark_shape_ema = None
     if landmarks is not None:
         filtered_landmarks = landmark_filter.filter(landmarks, timestamp)
+        # EMA-alpha 0.75 smooths the landmark geometry (shape relative to its
+        # centroid) across frames, while the adaptive OneEuro filter carries
+        # the centroid so fast head turns stay lag-free.
+        landmark_shape = landmarks - landmarks.mean(axis=0)
+        previous_shape = None if scene_cut or previous is None else previous.get('landmark_shape_ema')
+        landmark_shape_ema = _ema_smooth(landmark_shape, previous_shape, TEMPORAL_EMA_ALPHA)
+        filtered_landmarks = landmark_shape_ema + np.asarray(filtered_landmarks, dtype=np.float32).mean(axis=0)
         face.landmark_2d_106 = np.asarray(filtered_landmarks, dtype=np.float32)
+    previous_bbox = None if scene_cut or previous is None else previous.get('bbox')
+    smoothed_bbox = _ema_smooth(bbox, previous_bbox, TEMPORAL_EMA_ALPHA)
+    face.bbox = np.asarray(smoothed_bbox, dtype=np.float32)
     return {
-        'bbox': bbox.copy(),
+        'bbox': smoothed_bbox,
+        'raw_bbox': bbox.copy(),
         'kps': np.asarray(face.kps, dtype=np.float32).copy(),
-        'center': center.copy(),
+        'center': (smoothed_bbox[:2] + smoothed_bbox[2:]) / 2.0,
         'landmark_2d_106': None if filtered_landmarks is None else np.asarray(filtered_landmarks, dtype=np.float32).copy(),
+        'landmark_shape_ema': None if landmark_shape_ema is None else np.asarray(landmark_shape_ema, dtype=np.float32).copy(),
         'kps_filter': kps_filter,
         'landmark_filter': landmark_filter,
         'lab_stats': None if scene_cut or previous is None else previous.get('lab_stats'),
+        'skin_stats': None if scene_cut or previous is None else previous.get('skin_stats'),
         'timestamp': float(timestamp),
         'scene_cut': bool(scene_cut),
         'upright_angle': float(previous.get('upright_angle', 0.0)) if previous is not None else 0.0,
@@ -683,10 +817,17 @@ def _restore_face(frame, face, session):
     yy, xx = np.ogrid[:512, :512]
     texture_mask = ((((xx - 256) / 165) ** 2 + ((yy - 307) / 199) ** 2) <= 1)
     restored = _match_camera_texture(restored, target_crop, sample_mask=texture_mask)
+    # Detail-preserving blend: keep 40% of the pre-GFPGAN aligned swapped crop
+    # so natural skin pores and scene lighting survive restoration.
+    restored = np.clip(
+        GFPGAN_RESTORED_BLEND * restored.astype(np.float32)
+        + GFPGAN_PRE_DETAIL_BLEND * target_crop.astype(np.float32),
+        0.0, 255.0).astype(np.uint8)
     mask = cv2.GaussianBlur(texture_mask.astype(np.float32), (0, 0), 12)
     inverse = cv2.invertAffineTransform(matrix)
-    patch = cv2.warpAffine(restored, inverse, size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-    alpha = cv2.warpAffine(mask, inverse, size, flags=cv2.INTER_LINEAR) * 0.75
+    patch = cv2.warpAffine(restored, inverse, size, flags=cv2.INTER_LANCZOS4,
+                           borderMode=cv2.BORDER_REPLICATE)
+    alpha = cv2.warpAffine(mask, inverse, size, flags=cv2.INTER_LANCZOS4) * 0.75
     alpha = np.clip(alpha, 0.0, 1.0)[:, :, None]
     blended = (frame.astype(np.float32) * (1.0 - alpha)
                + patch.astype(np.float32) * alpha)
@@ -786,6 +927,57 @@ def _yaw_blend_multiplier(yaw_ratio):
         return 0.0
     t = ((ratio - YAW_PROFILE_FADE_START) /
          (YAW_PROFILE_FADE_END - YAW_PROFILE_FADE_START))
+    smoothstep = t * t * (3.0 - 2.0 * t)
+    return float(1.0 - smoothstep)
+
+
+HEAD_POSE_TAPER_START_DEG = 55.0
+HEAD_POSE_TAPER_END_DEG = 80.0
+
+
+def _estimate_head_pose_degrees(face):
+    """Return unsigned (yaw_degrees, pitch_degrees) for the target face.
+
+    InsightFace ``face.pose`` is ordered (pitch, yaw, roll) in degrees when
+    available. Without pose metadata, yaw comes from the five-point asymmetry
+    ratio mapped onto 0..90 degrees and pitch from the vertical nose placement
+    between the eye line and mouth.
+    """
+    pose = getattr(face, 'pose', None)
+    if pose is not None:
+        pose_arr = np.asarray(pose, dtype=np.float32)
+        if pose_arr.shape == (3,) and np.isfinite(pose_arr).all():
+            return float(abs(float(pose_arr[1]))), float(abs(float(pose_arr[0])))
+    yaw_ratio = _estimate_face_yaw_ratio(face)
+    yaw_degrees = float(np.clip(yaw_ratio * YAW_POSE_MAX_DEGREES, 0.0, YAW_POSE_MAX_DEGREES))
+    pitch_degrees = 0.0
+    kps = np.asarray(getattr(face, 'kps', []), dtype=np.float32)
+    if kps.shape == (5, 2) and np.isfinite(kps).all():
+        eye_mid = 0.5 * (kps[0] + kps[1])
+        mouth_mid = 0.5 * (kps[3] + kps[4])
+        eye_to_mouth = mouth_mid - eye_mid
+        span = float(np.linalg.norm(eye_to_mouth))
+        if span > 1e-3:
+            nose_vertical = float(kps[2][1] - eye_mid[1])
+            # Frontal faces place the nose slightly above the eye-mouth midpoint.
+            deviation = abs(nose_vertical / max(float(eye_to_mouth[1]), 1.0) - 0.46)
+            pitch_degrees = float(np.clip(deviation / 0.30 * 75.0, 0.0, 90.0))
+    return yaw_degrees, pitch_degrees
+
+
+def _head_pose_blend_multiplier(yaw_degrees, pitch_degrees):
+    """Smooth 1 -> 0 opacity taper when |yaw| or |pitch| exceeds 55 deg."""
+    yaw = abs(float(yaw_degrees))
+    pitch = abs(float(pitch_degrees))
+    if not math.isfinite(yaw) or not math.isfinite(pitch):
+        return 1.0
+    angle = max(yaw, pitch)
+    if angle <= HEAD_POSE_TAPER_START_DEG:
+        return 1.0
+    if angle >= HEAD_POSE_TAPER_END_DEG:
+        return 0.0
+    t = ((angle - HEAD_POSE_TAPER_START_DEG) /
+         (HEAD_POSE_TAPER_END_DEG - HEAD_POSE_TAPER_START_DEG))
     smoothstep = t * t * (3.0 - 2.0 * t)
     return float(1.0 - smoothstep)
 
@@ -1066,6 +1258,120 @@ def _match_face_lab(target, patch, sample_mask, strength=LAB_MATCH_STRENGTH,
     result = cv2.cvtColor(matched, cv2.COLOR_LAB2BGR)
     return (result, stats) if return_stats else result
 
+
+SKIN_TONE_TRANSFER_STRENGTH = 0.65
+SKIN_TONE_MAX_L_SHIFT = 16.0
+SKIN_TONE_MAX_AB_SHIFT = 9.0
+SKIN_TONE_L_SCALE_MIN = 0.88
+SKIN_TONE_L_SCALE_MAX = 1.12
+SKIN_TONE_STATS_EMA_ALPHA = TEMPORAL_EMA_ALPHA
+SKIN_TONE_FEATHER_MIN_SIGMA = 2.0
+
+
+def _inner_skin_transfer_mask(face, target, shape, exclude_mask=None):
+    """Boolean inner-cheek/forehead skin mask, excluding brows/eyes/lips/hair."""
+    height, width = shape[:2]
+    contour = _face_contour_mask(face, shape) > 0
+    if not contour.any():
+        return np.zeros((height, width), dtype=bool)
+    ys, xs = np.nonzero(contour)
+    top, bottom = int(ys.min()), int(ys.max())
+    left, right = int(xs.min()), int(xs.max())
+    box_w = max(right - left + 1, 1)
+    box_h = max(bottom - top + 1, 1)
+    center_x = 0.5 * (left + right)
+    yy, xx = np.ogrid[:height, :width]
+
+    def ellipse(center_y, half_x, half_y):
+        return (((xx - center_x) / max(half_x, 1.0)) ** 2
+                + ((yy - center_y) / max(half_y, 1.0)) ** 2) <= 1.0
+
+    forehead = ellipse(top + 0.16 * box_h, 0.28 * box_w, 0.11 * box_h)
+    left_cheek = ellipse(top + 0.54 * box_h, 0.16 * box_w, 0.14 * box_h) & (xx < center_x)
+    right_cheek = ellipse(top + 0.54 * box_h, 0.16 * box_w, 0.14 * box_h) & (xx > center_x)
+    region = (forehead | left_cheek | right_cheek) & contour
+    locked = _feature_lock_mask(face, shape)
+    lab_luma = cv2.cvtColor(target, cv2.COLOR_BGR2LAB).astype(np.float32)[:, :, 0]
+    contour_luma = lab_luma[contour]
+    median_luma = float(np.median(contour_luma)) if contour_luma.size else 128.0
+    hair = lab_luma < max(20.0, 0.42 * median_luma)
+    mask = region & ~locked & ~hair
+    if exclude_mask is not None:
+        exclude = np.asarray(exclude_mask, dtype=bool)
+        if exclude.shape == mask.shape:
+            mask &= ~exclude
+    if int(np.count_nonzero(mask)) < 12:
+        dist = cv2.distanceTransform(contour.astype(np.uint8), cv2.DIST_L2, 5)
+        core = dist >= max(1.0, 0.08 * min(box_w, box_h))
+        mask = contour & core & ~locked & ~hair
+        if exclude_mask is not None:
+            exclude = np.asarray(exclude_mask, dtype=bool)
+            if exclude.shape == mask.shape:
+                mask &= ~exclude
+    return np.asarray(mask, dtype=bool)
+
+
+def _transfer_skin_tone_lab(target, patch, face, strength=SKIN_TONE_TRANSFER_STRENGTH,
+                            previous_stats=None, return_stats=False):
+    """Softly transfer inner-skin LAB L*/a*/b* from target frame onto swapped face.
+
+    Shifts are bounded per channel (lighting + tint) with a bounded L contrast
+    scale and an EMA alpha of 0.75 over consecutive-frame transfer statistics,
+    then feathered through the inner cheek/forehead skin mask.
+    """
+    skin_mask = _inner_skin_transfer_mask(face, target, target.shape)
+    if int(np.count_nonzero(skin_mask)) < 12:
+        return (patch, previous_stats) if return_stats else patch
+    x, y, w, h = cv2.boundingRect(skin_mask.astype(np.uint8))
+    if w < 4 or h < 4:
+        return (patch, previous_stats) if return_stats else patch
+    sigma = max(SKIN_TONE_FEATHER_MIN_SIGMA, 0.04 * min(w, h))
+    pad = int(math.ceil(2.5 * sigma)) + 2
+    height, width = target.shape[:2]
+    left, top = max(0, x - pad), max(0, y - pad)
+    right, bottom = min(width, x + w + pad), min(height, y + h + pad)
+    roi_mask = skin_mask[top:bottom, left:right]
+    target_lab = cv2.cvtColor(target[top:bottom, left:right], cv2.COLOR_BGR2LAB).astype(np.float32)
+    patch_lab = cv2.cvtColor(patch[top:bottom, left:right], cv2.COLOR_BGR2LAB).astype(np.float32)
+    target_values = target_lab[roi_mask]
+    patch_values = patch_lab[roi_mask]
+    current = {
+        'skin_target_mean': target_values.mean(axis=0),
+        'skin_target_std': np.maximum(target_values.std(axis=0), 1.0),
+        'skin_patch_mean': patch_values.mean(axis=0),
+        'skin_patch_std': np.maximum(patch_values.std(axis=0), 1.0),
+    }
+    stats = {}
+    for name, value in current.items():
+        previous = None if previous_stats is None else previous_stats.get(name)
+        stats[name] = _ema_smooth(value, previous, SKIN_TONE_STATS_EMA_ALPHA)
+    target_mean, target_std = stats['skin_target_mean'], stats['skin_target_std']
+    patch_mean, patch_std = stats['skin_patch_mean'], stats['skin_patch_std']
+    delta = target_mean - patch_mean
+    delta[0] = float(np.clip(delta[0], -SKIN_TONE_MAX_L_SHIFT, SKIN_TONE_MAX_L_SHIFT))
+    delta[1] = float(np.clip(delta[1], -SKIN_TONE_MAX_AB_SHIFT, SKIN_TONE_MAX_AB_SHIFT))
+    delta[2] = float(np.clip(delta[2], -SKIN_TONE_MAX_AB_SHIFT, SKIN_TONE_MAX_AB_SHIFT))
+    l_scale = float(np.clip(target_std[0] / max(float(patch_std[0]), 1e-3),
+                            SKIN_TONE_L_SCALE_MIN, SKIN_TONE_L_SCALE_MAX))
+    transferred = patch_lab.copy()
+    transferred[:, :, 0] += float(strength) * (
+        delta[0] + (l_scale - 1.0) * (patch_lab[:, :, 0] - patch_mean[0]))
+    transferred[:, :, 1] += float(strength) * delta[1]
+    transferred[:, :, 2] += float(strength) * delta[2]
+    transferred = np.clip(transferred, 0.0, 255.0)
+    transferred_bgr = cv2.cvtColor(
+        np.rint(transferred).astype(np.uint8), cv2.COLOR_LAB2BGR).astype(np.float32)
+    feather = cv2.GaussianBlur(roi_mask.astype(np.float32), (0, 0), sigmaX=sigma, sigmaY=sigma)
+    feather = np.clip(feather, 0.0, 1.0)[:, :, None]
+    patch_roi = patch[top:bottom, left:right].astype(np.float32)
+    blended = transferred_bgr * feather + patch_roi * (1.0 - feather)
+    result = patch.copy()
+    result[top:bottom, left:right] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+    stats['skin_delta'] = delta.astype(np.float32)
+    stats['skin_l_scale'] = np.float32(l_scale)
+    return (result, stats) if return_stats else result
+
+
 def _dual_zone_face_alpha(contour, dist, feature_lock, edge_band, sigma,
                           upper_sigma=FACE_UPPER_FEATHER_SIGMA):
     """Asymmetric dual-zone face blend: tight upper face, soft jaw/chin.
@@ -1114,6 +1420,9 @@ def _protect_face_blend(original, swapped, face, previous_stats=None, return_sta
         return (original, previous_stats) if return_stats else original
     yaw_ratio = _estimate_face_yaw_ratio(face)
     yaw_multiplier = _yaw_blend_multiplier(yaw_ratio)
+    pose_yaw_degrees, pose_pitch_degrees = _estimate_head_pose_degrees(face)
+    pose_multiplier = _head_pose_blend_multiplier(pose_yaw_degrees, pose_pitch_degrees)
+    blend_multiplier = float(np.clip(yaw_multiplier * pose_multiplier, 0.0, 1.0))
     # Wide feather only along the lower jawline/chin; the upper brow/forehead
     # side of _dual_zone_face_alpha uses its tight 2.5 sigma instead.
     sigma = float(FACE_LOWER_FEATHER_SIGMA)
@@ -1151,8 +1460,9 @@ def _protect_face_blend(original, swapped, face, previous_stats=None, return_sta
     foreground = np.where(feature_lock, 0.0, foreground[top:bottom, left:right])
     alpha = np.where(feature_lock, 1.0, alpha * (1.0 - foreground))
     # Smoothly attenuate the entire swapped face (including locked features)
-    # on extreme side-profile turns so no mismatched cheek/jaw seam shows.
-    alpha = np.clip(alpha * yaw_multiplier, 0.0, 1.0)
+    # on extreme yaw/pitch turns (>55 deg) so side profiles blend naturally
+    # without stretched cheek/jaw seams.
+    alpha = np.clip(alpha * blend_multiplier, 0.0, 1.0)
     if debug is not None:
         full_alpha = np.zeros(original.shape[:2], dtype=np.float32)
         full_alpha[top:bottom, left:right] = alpha
@@ -1170,6 +1480,10 @@ def _protect_face_blend(original, swapped, face, previous_stats=None, return_sta
     if isinstance(stats, dict):
         stats['yaw_ratio'] = yaw_ratio
         stats['yaw_blend'] = yaw_multiplier
+        stats['pose_yaw_degrees'] = pose_yaw_degrees
+        stats['pose_pitch_degrees'] = pose_pitch_degrees
+        stats['pose_blend'] = pose_multiplier
+        stats['blend_multiplier'] = blend_multiplier
     return (result, stats) if return_stats else result
 
 def _leading_black_trim_frames(cap, fps, max_seconds=0.2, threshold=8.0):
@@ -1712,6 +2026,10 @@ def _swap_frame(frame, timestamp, width, previous_tracks, analysis, model,
                 debug['raw_face_swap'] = swapped_frame.copy()
             restored_frame = _restore_face(swapped_frame, target_face, restorer)
             matched = _match_face_skin_tone(frame, restored_frame, target_face)
+            matched, skin_stats = _transfer_skin_tone_lab(
+                frame, matched, target_face,
+                previous_stats=track.get('skin_stats'), return_stats=True)
+            track['skin_stats'] = skin_stats
             blend_debug = debug if (debug is not None and 'face_alpha' not in debug) else None
             if blend_debug is None:
                 frame, track['lab_stats'] = _protect_face_blend(
@@ -1837,7 +2155,8 @@ def _write_debug_stage_frames(directory, captured, final_path):
     return saved
 
 
-def swap_video(source, image_file, silent, final, audio_source=None, seed='', account_id=''):
+def swap_video(source, image_file, silent, final, audio_source=None, seed='', account_id='',
+               reference_files=None):
     audio_source = audio_source or source
     _require_audible_audio(audio_source)
     visual_identity = build_visual_identity(seed=seed, account_id=account_id)
@@ -1850,9 +2169,7 @@ def swap_video(source, image_file, silent, final, audio_source=None, seed='', ac
     image = cv2.imread(str(image_file))
     if image is None: raise ValueError('Character image could not be decoded.')
     analysis, model = load_models()
-    refs = analysis.get(image)
-    if not refs: raise ValueError('No face found in the character image.')
-    source_face = max(refs, key=lambda f: (f.bbox[2]-f.bbox[0])*(f.bbox[3]-f.bbox[1]))
+    source_face = _build_source_face(analysis, image, reference_files)
     cap = cv2.VideoCapture(str(source))
     if not cap.isOpened(): raise ValueError('Source video could not be decoded.')
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
@@ -1983,12 +2300,14 @@ def _save_upload(upload: UploadFile, destination: Path, max_bytes: int, label: s
 
 def _run_swap_files(video: Path, image: Path, temp: Path,
                     caption: str, audio_source: Path | None = None,
-                    account_id: str = '', reel_id: str = ''):
+                    account_id: str = '', reel_id: str = '',
+                    reference_files: list[Path] | None = None):
     output = STATIC/'output.mp4'
     output.unlink(missing_ok=True)
     duration, frames, swapped_frames, has_audio = swap_video(
         video, image, temp/'swapped_silent.mp4', output, audio_source=audio_source or video,
         seed=reel_id, account_id=account_id,
+        reference_files=reference_files,
     )
     # This worker runs beside the pipeline in GitHub Actions. The caller uploads
     # this file to a GitHub Release; no public tunnel or URL is needed here.
@@ -2000,6 +2319,7 @@ def _run_swap_files(video: Path, image: Path, temp: Path,
 @app.post('/swap-files')
 def swap_files(video_file: UploadFile = File(...), image_file: UploadFile = File(...),
                original_audio_file: UploadFile | None = File(default=None),
+               reference_files: list[UploadFile] | None = File(default=None),
                caption: str = Form(default=''),
                account_id: str = Form(default=''),
                reel_id: str = Form(default=''),
@@ -2015,8 +2335,17 @@ def swap_files(video_file: UploadFile = File(...), image_file: UploadFile = File
         if original_audio_file is not None:
             audio_source = temp/'original-audio-video'
             _save_upload(original_audio_file, audio_source, MAX_VIDEO_BYTES, 'Original audio source')
+        reference_paths = []
+        for index, upload in enumerate(reference_files or ()):
+            suffix = Path(getattr(upload, 'filename', '') or '').suffix.lower()
+            if suffix not in {'.png', '.jpg', '.jpeg', '.webp', '.bmp'}:
+                suffix = '.png'
+            destination = temp / f'reference-{index}{suffix}'
+            _save_upload(upload, destination, MAX_IMAGE_BYTES, 'Reference image')
+            reference_paths.append(destination)
         return _run_swap_files(video, image, temp, caption, audio_source,
-                               account_id=account_id, reel_id=reel_id)
+                               account_id=account_id, reel_id=reel_id,
+                               reference_files=reference_paths)
     except HTTPException: raise
     except Exception as exc: raise HTTPException(status_code=500, detail=f'Swap failed: {exc}') from exc
     finally:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 import argparse, base64, hashlib, json, logging, math, mimetypes, os, re, shutil, struct, subprocess, sys, tempfile, time, zlib
+from contextlib import ExitStack
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -20,6 +21,9 @@ GITHUB_REPO_NAME = "ai-reel-bot"
 
 BASE_DIR = Path(__file__).resolve().parent
 HISTORY_PATH = BASE_DIR / "history.json"
+REFERENCE_FACES_DIR = BASE_DIR / "assets" / "reference_faces"
+REFERENCE_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
+MAX_REFERENCE_IMAGES = 4
 MAX_REEL_SECONDS = 90
 DOWNLOAD_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
@@ -80,6 +84,10 @@ def activate_account_environment(account_id: str | None = None) -> tuple[str, di
         if base_name == "FACE_IMAGE_URL" and not value:
             value = account.get("face_image_url_default", "")
         os.environ[base_name] = value
+    if account.get("face_reference_urls"):
+        os.environ["FACE_REFERENCE_URLS"] = ",".join(account["face_reference_urls"])
+    if account.get("face_reference_dir"):
+        os.environ["FACE_REFERENCE_DIR"] = str(account["face_reference_dir"])
     os.environ["REEL_USERNAMES"] = ",".join(account["creators"])
     os.environ["ACCOUNT_HISTORY_FILE"] = account["history_file"]
     os.environ["ACCOUNT_QUEUE_TAG"] = account["queue_tag"]
@@ -2835,6 +2843,126 @@ def _prepare_identity_image(face_image_url: str, work_dir: Path,
         ) from exc
 
 
+def _account_reference_dir(account_id: str = "", assets_dir: Path | None = None) -> Path:
+    assets = assets_dir or (BASE_DIR / "assets")
+    folder = assets / "reference_faces"
+    safe_account = re.sub(r"[^A-Za-z0-9_-]", "", str(account_id or ""))
+    return folder / safe_account if safe_account else folder
+
+
+def _discover_local_reference_images(primary_path: Path | None = None, account_id: str = "",
+                                     assets_dir: Path | None = None) -> list[Path]:
+    """List local multi-angle reference images for the account reference folder."""
+    directories: list[Path] = []
+    configured_dir = os.getenv("FACE_REFERENCE_DIR", "").strip()
+    if configured_dir:
+        candidate = Path(configured_dir).expanduser()
+        if not candidate.is_absolute():
+            candidate = BASE_DIR / candidate
+        if candidate.is_dir():
+            directories.append(candidate)
+    account_dir = _account_reference_dir(account_id, assets_dir)
+    if account_dir.is_dir() and account_dir not in directories:
+        directories.append(account_dir)
+    primary_resolved = None
+    if primary_path is not None:
+        try:
+            primary_resolved = Path(primary_path).resolve()
+        except OSError:
+            primary_resolved = None
+    references: list[Path] = []
+    seen: set[Path] = set()
+    for directory in directories:
+        try:
+            entries = sorted(directory.iterdir(), key=lambda path: path.name.casefold())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_file() or entry.suffix.lower() not in REFERENCE_IMAGE_SUFFIXES:
+                continue
+            try:
+                resolved = entry.resolve()
+            except OSError:
+                continue
+            if primary_resolved is not None and resolved == primary_resolved:
+                continue
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            references.append(entry)
+            if len(references) >= MAX_REFERENCE_IMAGES:
+                return references
+    return references
+
+
+def _parse_reference_urls(raw: str | None = None) -> list[str]:
+    """Parse comma/newline separated extra reference image URLs."""
+    text = os.getenv("FACE_REFERENCE_URLS", "") if raw is None else raw
+    urls: list[str] = []
+    for value in re.split(r"[\s,;]+", str(text or "")):
+        value = value.strip()
+        if not value:
+            continue
+        try:
+            validate_https(value, "FACE_REFERENCE_URLS")
+        except PipelineError:
+            log.warning("Ignoring non-HTTPS reference image URL: %s", value)
+            continue
+        if value not in urls:
+            urls.append(value)
+    return urls
+
+
+def _prepare_reference_images(primary_path: Path | None, work_dir: Path, account_id: str = "",
+                              assets_dir: Path | None = None,
+                              reference_urls: list[str] | str | None = None) -> list[Path]:
+    """Collect account-folder and URL-list extra references, skipping bad ones.
+
+    Primary identity image is handled separately; extra angles only enrich the
+    averaged InsightFace embedding and never fail the render.
+    """
+    references = _discover_local_reference_images(primary_path, account_id, assets_dir)
+    raw_urls = ",".join(reference_urls) if isinstance(reference_urls, (list, tuple)) else reference_urls
+    urls = _parse_reference_urls(raw_urls)
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    primary_resolved = None
+    if primary_path is not None and Path(primary_path).is_file():
+        try:
+            primary_resolved = Path(primary_path).resolve()
+        except OSError:
+            primary_resolved = None
+    seen = set()
+    for reference in references:
+        try:
+            seen.add(reference.resolve())
+        except OSError:
+            seen.add(reference)
+    for index, url in enumerate(urls):
+        if len(references) >= MAX_REFERENCE_IMAGES:
+            break
+        suffix = Path(urlparse(url).path).suffix.lower()
+        if suffix not in REFERENCE_IMAGE_SUFFIXES:
+            suffix = ".png"
+        destination = work_dir / f"identity-reference-{index}{suffix}"
+        try:
+            downloaded = _download_hf_input(url, destination, 30 * 1024**2, "Reference image")
+        except Exception as exc:
+            log.warning("Skipping reference image %s: %s", url, exc)
+            continue
+        try:
+            resolved = Path(downloaded).resolve()
+        except OSError:
+            resolved = Path(downloaded)
+        if primary_resolved is not None and resolved == primary_resolved:
+            continue
+        if resolved in seen or not Path(downloaded).is_file():
+            continue
+        seen.add(resolved)
+        references.append(Path(downloaded))
+    return references[:MAX_REFERENCE_IMAGES]
+
+
 def _local_worker_api_base(c: Config) -> str:
     endpoint = urlparse(c.swap_api_url)
     if (endpoint.scheme, endpoint.hostname, endpoint.port, endpoint.path) != ("http", "127.0.0.1", 8000, "/swap"):
@@ -2845,7 +2973,8 @@ def _local_worker_api_base(c: Config) -> str:
 def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
               caption: str = "", identity_image_path: Path | None = None,
               hf_token_index: int = 0, hf_token_index_callback: Any = None,
-              account_id: str = "", reel_id: str = "") -> str:
+              account_id: str = "", reel_id: str = "",
+              reference_image_paths: list[Path] | None = None) -> str:
     """Run full-body generation, motion transfer, then face lock/fallback."""
     c = c or Config.from_env(live=True)
     validate_https(video_url, "source video URL")
@@ -2867,18 +2996,48 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
         source_video = _download_hf_input(video_url, work_dir / "source.mp4", 400 * 1024**2, "Source Reel")
         _require_audible_audio(source_video, "Source Reel")
         identity_image = identity_image_path or _prepare_identity_image(face_image_url, work_dir)
+        if reference_image_paths is None:
+            reference_images = _prepare_reference_images(identity_image, work_dir, account_id=account_id)
+        else:
+            reference_images = []
+            seen_reference_paths = set()
+            for candidate in reference_image_paths:
+                path = Path(candidate)
+                if not path.is_file() or not path.stat().st_size:
+                    continue
+                try:
+                    key = path.resolve()
+                except OSError:
+                    key = path
+                if key in seen_reference_paths:
+                    continue
+                seen_reference_paths.add(key)
+                reference_images.append(path)
+                if len(reference_images) >= MAX_REFERENCE_IMAGES:
+                    break
 
         def local_cpu_fallback(motion_path: Path, face_path: Path) -> Path:
-            with motion_path.open("rb") as video_file, face_path.open("rb") as image_file, source_video.open("rb") as audio_file:
+            with ExitStack() as stack:
+                video_file = stack.enter_context(motion_path.open("rb"))
+                image_file = stack.enter_context(face_path.open("rb"))
+                audio_file = stack.enter_context(source_video.open("rb"))
+                files_payload = [
+                    ("video_file", (motion_path.name, video_file, "video/mp4")),
+                    ("image_file", (face_path.name, image_file,
+                                    mimetypes.guess_type(face_path.name)[0] or "application/octet-stream")),
+                    ("original_audio_file", (source_video.name, audio_file, "video/mp4")),
+                ]
+                for reference_path in reference_images:
+                    reference_file = stack.enter_context(reference_path.open("rb"))
+                    files_payload.append((
+                        "reference_files",
+                        (reference_path.name, reference_file,
+                         mimetypes.guess_type(reference_path.name)[0] or "application/octet-stream"),
+                    ))
                 response = requests.post(
                     f"{api_base}/swap-files",
                     headers={"Authorization": f"Bearer {c.swap_api_key}"},
-                    files={
-                        "video_file": (motion_path.name, video_file, "video/mp4"),
-                        "image_file": (face_path.name, image_file,
-                                       mimetypes.guess_type(face_path.name)[0] or "application/octet-stream"),
-                        "original_audio_file": (source_video.name, audio_file, "video/mp4"),
-                    },
+                    files=files_payload,
                     data={"caption": caption, "account_id": account_id, "reel_id": reel_id},
                     timeout=(30, LOCAL_WORKER_TIMEOUT_SECONDS),
                 )
@@ -3287,6 +3446,11 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
     work_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="identity-cache-", dir=work_root) as identity_dir:
         identity_image = _prepare_identity_image(c.face_image_url, Path(identity_dir))
+        reference_images = _prepare_reference_images(
+            identity_image, Path(identity_dir), account_id=account_id)
+        if reference_images:
+            log.info("Using %d extra identity reference image(s) for embedding averaging.",
+                     len(reference_images))
         log.info("Identity image is cached for this run and will be reused across Reel candidates.")
         while candidates and selected is None and quota_error is None:
             for reel in candidates:
@@ -3314,6 +3478,7 @@ def run_pipeline(c: Config, history_path: Path = HISTORY_PATH) -> str:
                         hf_token_index=hf_token_index,
                         hf_token_index_callback=persist_hf_token_index,
                         account_id=account_id, reel_id=str(reel["id"]),
+                        reference_image_paths=reference_images,
                     )
                 except (PipelineError, ValueError, RuntimeError, requests.RequestException) as exc:
                     if isinstance(exc, hf_pipeline.HFSpaceQuotaError):

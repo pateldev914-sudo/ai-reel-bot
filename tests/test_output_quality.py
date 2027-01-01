@@ -124,8 +124,8 @@ class OutputQualityTests(unittest.TestCase):
 
     def filter_helpers(self):
         tree = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
-        names = {"_face_iou", "_one_euro_alpha", "OneEuroFilter2D", "_smooth_face_keypoints"}
-        constants = {"ONE_EURO_MIN_CUTOFF", "ONE_EURO_BETA", "ONE_EURO_D_CUTOFF", "SCENE_CUT_JUMP_RATIO"}
+        names = {"_face_iou", "_one_euro_alpha", "_ema_smooth", "OneEuroFilter2D", "_smooth_face_keypoints"}
+        constants = {"ONE_EURO_MIN_CUTOFF", "ONE_EURO_BETA", "ONE_EURO_D_CUTOFF", "SCENE_CUT_JUMP_RATIO", "TEMPORAL_EMA_ALPHA"}
         nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in names]
         assigns = [n for n in tree.body if isinstance(n, ast.Assign) and any(
             isinstance(t, ast.Name) and t.id in constants for t in n.targets)]
@@ -211,14 +211,22 @@ class OutputQualityTests(unittest.TestCase):
 
     def frame_helpers(self):
         tree = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
-        names = {"_face_iou", "_one_euro_alpha", "OneEuroFilter2D", "_smooth_face_keypoints",
+        names = {"_face_iou", "_one_euro_alpha", "_ema_smooth", "OneEuroFilter2D", "_smooth_face_keypoints",
                  "_held_face_from_track", "_eye_roll_degrees", "_dominant_face_roll",
                  "_upright_rotation_for_roll", "_is_quarter_turn", "_rotation_canvas_size",
                  "_expanded_rotation_matrix", "_rotate_frame_upright", "_restore_upright_frame",
-                 "_swap_frame"}
+                 "_face_contour_mask", "_feature_lock_mask", "_inner_skin_transfer_mask",
+                 "_transfer_skin_tone_lab", "_swap_frame"}
         constants = {"ONE_EURO_MIN_CUTOFF", "ONE_EURO_BETA", "ONE_EURO_D_CUTOFF",
                      "SCENE_CUT_JUMP_RATIO", "TRACK_HOLD_MAX_FRAMES", "TRACK_HOLD_DECAY",
-                     "FRAME_UPRIGHT_ROLL_DEG"}
+                     "FRAME_UPRIGHT_ROLL_DEG", "TEMPORAL_EMA_ALPHA", "FFHQ_512",
+                     "FACE_UPPER_CONTOUR_SCALE", "FACE_LOWER_CONTOUR_SCALE",
+                     "FACE_UPPER_CONTOUR_RIDGE_RATIO", "FEATURE_LOCK_DILATE_PX",
+                     "FEATURE_LOCK_LANDMARK_RANGES",
+                     "SKIN_TONE_TRANSFER_STRENGTH", "SKIN_TONE_MAX_L_SHIFT",
+                     "SKIN_TONE_MAX_AB_SHIFT", "SKIN_TONE_L_SCALE_MIN",
+                     "SKIN_TONE_L_SCALE_MAX", "SKIN_TONE_STATS_EMA_ALPHA",
+                     "SKIN_TONE_FEATHER_MIN_SIGMA"}
         nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in names]
         assigns = [n for n in tree.body if isinstance(n, ast.Assign) and any(
             isinstance(t, ast.Name) and t.id in constants for t in n.targets)]
@@ -236,8 +244,10 @@ class OutputQualityTests(unittest.TestCase):
                  "_face_contour_mask", "_feature_lock_mask", "_robust_lab_reference",
                  "_tracked_cheek_reference", "_foreground_occluder_mask",
                  "_match_face_lab", "_dual_zone_face_alpha", "_protect_face_blend",
-                 "_estimate_face_yaw_ratio", "_yaw_blend_multiplier"}
-        constants = {"FFHQ_512", "LAB_MATCH_STRENGTH", "LAB_STATS_CURRENT_WEIGHT", "BLEND_EDGE_BAND_RATIO",
+                 "_estimate_face_yaw_ratio", "_yaw_blend_multiplier",
+                 "_estimate_head_pose_degrees", "_head_pose_blend_multiplier"}
+        constants = {"FFHQ_512", "GFPGAN_RESTORED_BLEND", "GFPGAN_PRE_DETAIL_BLEND",
+                     "HEAD_POSE_TAPER_START_DEG", "HEAD_POSE_TAPER_END_DEG", "LAB_MATCH_STRENGTH", "LAB_STATS_CURRENT_WEIGHT", "BLEND_EDGE_BAND_RATIO",
                      "FACE_UPPER_CONTOUR_SCALE", "FACE_LOWER_CONTOUR_SCALE",
                      "FACE_UPPER_CONTOUR_RIDGE_RATIO", "FEATURE_LOCK_DILATE_PX",
                      "FACE_UPPER_FEATHER_SIGMA", "FACE_LOWER_FEATHER_SIGMA",
@@ -390,7 +400,9 @@ class OutputQualityTests(unittest.TestCase):
         self.assertEqual(helpers["LAB_MATCH_STRENGTH"], 0.78)
         self.assertEqual(helpers["LAB_STATS_CURRENT_WEIGHT"], 0.8)
         self.assertEqual(helpers["RESTORE_TEXTURE_BLEND_AMOUNT"], 0.14)
-        self.assertEqual(helpers["GFPGAN_FACE_WEIGHT"], 0.72)
+        self.assertEqual(helpers["GFPGAN_FACE_WEIGHT"], 0.60)
+        self.assertEqual(helpers["GFPGAN_RESTORED_BLEND"], 0.60)
+        self.assertEqual(helpers["GFPGAN_PRE_DETAIL_BLEND"], 0.40)
         rng = np.random.default_rng(11)
         size = 256
         base = np.full((size, size, 3), (120, 150, 190), dtype=np.float32)
@@ -540,7 +552,7 @@ class OutputQualityTests(unittest.TestCase):
 
         restorer = FlatRestorer()
         restored = helpers["_restore_face"](frame, face, restorer)
-        self.assertAlmostEqual(float(restorer.weight[0]), 0.72, places=5)
+        self.assertAlmostEqual(float(restorer.weight[0]), 0.60, places=5)
         self.assertEqual(restored.shape, frame.shape)
         self.assertTrue(np.isfinite(restored).all())
         # The flat synthetic GFPGAN crop must pick up the target's camera noise
@@ -773,7 +785,7 @@ class OutputQualityTests(unittest.TestCase):
             restored_upright = helpers["_restore_face"](upright_again, face, session)
             self.assertIsNotNone(session.tensor)
             self.assertEqual(session.tensor.shape, (1, 3, 512, 512))
-            self.assertAlmostEqual(float(session.weight[0]), 0.72, places=5)
+            self.assertAlmostEqual(float(session.weight[0]), 0.60, places=5)
             rgb = session.tensor[0]
             red = (rgb[0] > 0.5) & (rgb[1] < -0.25) & (rgb[2] < -0.25)
             green = (rgb[1] > 0.5) & (rgb[0] < -0.25) & (rgb[2] < -0.25)
@@ -837,7 +849,10 @@ class OutputQualityTests(unittest.TestCase):
         source = (ROOT / "server.py").read_text(encoding="utf-8")
         restore_face = source[source.index("def _restore_face("):source.index("def _face_contour_mask(")]
         match_texture = source[source.index("def _match_camera_texture("):source.index("def _restore_face(")]
-        self.assertIn("GFPGAN_FACE_WEIGHT = 0.72", source)
+        self.assertIn("GFPGAN_FACE_WEIGHT = 0.60", source)
+        self.assertIn("GFPGAN_RESTORED_BLEND = 0.60", source)
+        self.assertIn("GFPGAN_PRE_DETAIL_BLEND = 0.40", source)
+        self.assertIn("cv2.INTER_LANCZOS4", restore_face)
         self.assertIn("RESTORE_UNSHARP_AMOUNT = 0.22", source)
         self.assertIn("RESTORE_UNSHARP_RADIUS = 1.0", source)
         self.assertIn("RESTORE_TEXTURE_BLEND_AMOUNT = 0.14", source)
