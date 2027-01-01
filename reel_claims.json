@@ -180,6 +180,16 @@
       "owner": "account_2",
       "reel_id": "Dd6Xev8TJmW"
     },
+    "18115390952132663": {
+      "aliases": [
+        "dgnsz9nzekh",
+        "18115390952132663"
+      ],
+      "claimed_at": "2027-01-01T00:13:42.696939+00:00",
+      "expires_at": "2027-01-03T00:13:42.696939+00:00",
+      "owner": "account_9",
+      "reel_id": "DgNSz9nzEKh"
+    },
     "18116144741627528": {
       "aliases": [
         "dgj1jadcjop",
@@ -619,6 +629,16 @@
       "expires_at": "2027-01-02T03:42:34.436913+00:00",
       "owner": "account_4",
       "reel_id": "DgnExYYumCx"
+    },
+    "dgnsz9nzekh": {
+      "aliases": [
+        "dgnsz9nzekh",
+        "18115390952132663"
+      ],
+      "claimed_at": "2027-01-01T00:13:42.696939+00:00",
+      "expires_at": "2027-01-03T00:13:42.696939+00:00",
+      "owner": "account_9",
+      "reel_id": "DgNSz9nzEKh"
     },
     "dgpnaoiifn0": {
       "aliases": [
