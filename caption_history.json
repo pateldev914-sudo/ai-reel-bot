@@ -610,6 +610,22 @@
       "post_number": 9,
       "reel_id": "Dfn2zoAMr9v"
     },
+    "c41bd4b4302da6612942006b4f9684801610100d0cb5098404d14bba0eaa37d3": {
+      "account_id": "account_10",
+      "caption": "Diwali ethnic look with a saree twist and subtle sparkle Save this reel for later inspiration!\n#OOTDIndia #ExplorePage #SareeStyle #EthnicWear",
+      "caption_key": "c41bd4b4302da6612942006b4f9684801610100d0cb5098404d14bba0eaa37d3",
+      "created_at": "2027-01-01T01:43:54.304613+00:00",
+      "hashtag_key": "#ethnicwear|#explorepage|#ootdindia|#sareestyle",
+      "hashtags": [
+        "#OOTDIndia",
+        "#ExplorePage",
+        "#SareeStyle",
+        "#EthnicWear"
+      ],
+      "persona": "ethnic",
+      "post_number": 9,
+      "reel_id": "De6wDUsz5jj"
+    },
     "cb663a608b1cf4123816407a95843319b93acc07142d8d8bae8a7e341a805b28": {
       "account_id": "account_2",
       "caption": "Groove check: trending dance moves for your next reel Tag someone who needs this look!\n#OOTDIndia #TrendingReels #FashionReels #StyleInspo",
@@ -1387,6 +1403,22 @@
       "persona": "dance",
       "post_number": 11,
       "reel_id": "DgFZBbLTWWX"
+    },
+    {
+      "account_id": "account_10",
+      "caption": "Diwali ethnic look with a saree twist and subtle sparkle Save this reel for later inspiration!\n#OOTDIndia #ExplorePage #SareeStyle #EthnicWear",
+      "caption_key": "c41bd4b4302da6612942006b4f9684801610100d0cb5098404d14bba0eaa37d3",
+      "created_at": "2027-01-01T01:43:54.304613+00:00",
+      "hashtag_key": "#ethnicwear|#explorepage|#ootdindia|#sareestyle",
+      "hashtags": [
+        "#OOTDIndia",
+        "#ExplorePage",
+        "#SareeStyle",
+        "#EthnicWear"
+      ],
+      "persona": "ethnic",
+      "post_number": 9,
+      "reel_id": "De6wDUsz5jj"
     }
   ],
   "hashtag_sets": {
@@ -1770,6 +1802,22 @@
       "persona": "dance",
       "post_number": 40,
       "reel_id": "Ddy4RPWz7QO"
+    },
+    "#ethnicwear|#explorepage|#ootdindia|#sareestyle": {
+      "account_id": "account_10",
+      "caption": "Diwali ethnic look with a saree twist and subtle sparkle Save this reel for later inspiration!\n#OOTDIndia #ExplorePage #SareeStyle #EthnicWear",
+      "caption_key": "c41bd4b4302da6612942006b4f9684801610100d0cb5098404d14bba0eaa37d3",
+      "created_at": "2027-01-01T01:43:54.304613+00:00",
+      "hashtag_key": "#ethnicwear|#explorepage|#ootdindia|#sareestyle",
+      "hashtags": [
+        "#OOTDIndia",
+        "#ExplorePage",
+        "#SareeStyle",
+        "#EthnicWear"
+      ],
+      "persona": "ethnic",
+      "post_number": 9,
+      "reel_id": "De6wDUsz5jj"
     },
     "#eveningglam|#glamreel|#indianbeauty|#ootdindia": {
       "account_id": "account_9",
