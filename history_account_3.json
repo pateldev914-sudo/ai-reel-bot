@@ -154,12 +154,19 @@
       "instagram_media_id": "18143969293630603",
       "posted_at": "2027-01-01T23:08:18.621083+00:00",
       "content_mode": "viral_aesthetic"
+    },
+    {
+      "source_id": "DaAoNInTagy",
+      "source_reel_url": "https://www.instagram.com/reel/DaAoNInTagy/",
+      "instagram_media_id": "17975724954226904",
+      "posted_at": "2027-01-02T03:48:38.617149+00:00",
+      "content_mode": "viral_aesthetic"
     }
   ],
   "skipped": [],
-  "creator_rotation_index": 1,
+  "creator_rotation_index": 2,
   "hf_token_index": 0,
   "token_fingerprint": "258d4b467e49ce9d",
   "token_first_seen_at": "2026-12-26T03:16:40.148231+00:00",
-  "published_count": 22
+  "published_count": 23
 }
