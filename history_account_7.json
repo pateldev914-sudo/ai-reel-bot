@@ -105,12 +105,19 @@
       "instagram_media_id": "17983313861932601",
       "posted_at": "2027-01-02T00:57:55.362007+00:00",
       "content_mode": "brand_collab"
+    },
+    {
+      "source_id": "DaNiGKVTTLm",
+      "source_reel_url": "https://www.instagram.com/reel/DaNiGKVTTLm/",
+      "instagram_media_id": "18139178494772113",
+      "posted_at": "2027-01-02T05:14:36.313217+00:00",
+      "content_mode": "viral_aesthetic"
     }
   ],
   "skipped": [],
-  "creator_rotation_index": 7,
+  "creator_rotation_index": 0,
   "hf_token_index": 0,
   "token_fingerprint": "258d4b467e49ce9d",
   "token_first_seen_at": "2026-12-26T03:56:45.374268+00:00",
-  "published_count": 15
+  "published_count": 16
 }
