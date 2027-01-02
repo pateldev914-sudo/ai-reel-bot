@@ -105,7 +105,13 @@ class OutputQualityTests(unittest.TestCase):
         self.assertNotIn("FACE_FEATHER_MIN_SIGMA", source)
         self.assertNotIn("FACE_FEATHER_WIDTH_RATIO", source)
         self.assertIn("def _dual_zone_face_alpha(", source)
-        self.assertIn("RESTORE_TEXTURE_BLEND_AMOUNT = 0.14", source)
+        self.assertIn("RESTORE_TEXTURE_BLEND_AMOUNT = 0.18", source)
+        self.assertIn("LAPLACIAN_PYRAMID_LEVELS = 4", source)
+        self.assertIn("TIGHT_MATTE_ERODE_RATIO = 0.035", source)
+        self.assertIn("TARGET_MICRO_DETAIL_BLEND = 0.18", source)
+        self.assertIn("def _laplacian_pyramid_blend(", source)
+        self.assertIn("def _tight_inner_face_matte(", source)
+        self.assertIn("def _blend_target_micro_detail(", source)
         self.assertIn("def _feature_lock_mask(", source)
         self.assertIn("def _foreground_occluder_mask(", source)
         self.assertNotIn("OCCLUSION_PERIMETER_RATIO", source)
@@ -239,14 +245,19 @@ class OutputQualityTests(unittest.TestCase):
         names = {"_eye_roll_degrees", "_dominant_face_roll", "_upright_rotation_for_roll",
                  "_is_quarter_turn", "_rotation_canvas_size", "_expanded_rotation_matrix",
                  "_rotate_frame_upright", "_restore_upright_frame", "_hf_luma",
-                 "_camera_texture_stats", "_blend_target_microtexture", "_match_camera_texture",
-                 "_restore_face",
+                 "_camera_texture_stats", "_blend_target_microtexture", "_laplacian_sharpness",
+                 "_match_camera_texture", "_restore_face",
                  "_face_contour_mask", "_feature_lock_mask", "_robust_lab_reference",
                  "_tracked_cheek_reference", "_foreground_occluder_mask",
-                 "_match_face_lab", "_dual_zone_face_alpha", "_protect_face_blend",
+                 "_match_face_lab", "_dual_zone_face_alpha",
+                 "_laplacian_pyramid_blend", "_tight_inner_face_matte",
+                 "_blend_target_micro_detail", "_protect_face_blend",
                  "_estimate_face_yaw_ratio", "_yaw_blend_multiplier",
                  "_estimate_head_pose_degrees", "_head_pose_blend_multiplier"}
         constants = {"FFHQ_512", "GFPGAN_RESTORED_BLEND", "GFPGAN_PRE_DETAIL_BLEND",
+                     "LAPLACIAN_PYRAMID_LEVELS", "TIGHT_MATTE_ERODE_RATIO",
+                     "TIGHT_MATTE_MIN_ERODE_PX", "TARGET_MICRO_DETAIL_BLEND",
+                     "TARGET_MICRO_DETAIL_SIGMA",
                      "HEAD_POSE_TAPER_START_DEG", "HEAD_POSE_TAPER_END_DEG", "LAB_MATCH_STRENGTH", "LAB_STATS_CURRENT_WEIGHT", "BLEND_EDGE_BAND_RATIO",
                      "FACE_UPPER_CONTOUR_SCALE", "FACE_LOWER_CONTOUR_SCALE",
                      "FACE_UPPER_CONTOUR_RIDGE_RATIO", "FEATURE_LOCK_DILATE_PX",
@@ -399,10 +410,10 @@ class OutputQualityTests(unittest.TestCase):
         helpers = self.blend_helpers()
         self.assertEqual(helpers["LAB_MATCH_STRENGTH"], 0.78)
         self.assertEqual(helpers["LAB_STATS_CURRENT_WEIGHT"], 0.8)
-        self.assertEqual(helpers["RESTORE_TEXTURE_BLEND_AMOUNT"], 0.14)
-        self.assertEqual(helpers["GFPGAN_FACE_WEIGHT"], 0.60)
-        self.assertEqual(helpers["GFPGAN_RESTORED_BLEND"], 0.60)
-        self.assertEqual(helpers["GFPGAN_PRE_DETAIL_BLEND"], 0.40)
+        self.assertEqual(helpers["RESTORE_TEXTURE_BLEND_AMOUNT"], 0.18)
+        self.assertEqual(helpers["GFPGAN_FACE_WEIGHT"], 0.28)
+        self.assertEqual(helpers["GFPGAN_RESTORED_BLEND"], 0.28)
+        self.assertEqual(helpers["GFPGAN_PRE_DETAIL_BLEND"], 0.72)
         rng = np.random.default_rng(11)
         size = 256
         base = np.full((size, size, 3), (120, 150, 190), dtype=np.float32)
@@ -501,7 +512,7 @@ class OutputQualityTests(unittest.TestCase):
 
     def test_restore_face_blends_subtle_target_high_frequency_microtexture(self):
         helpers = self.blend_helpers()
-        self.assertEqual(helpers["RESTORE_TEXTURE_BLEND_AMOUNT"], 0.14)
+        self.assertEqual(helpers["RESTORE_TEXTURE_BLEND_AMOUNT"], 0.18)
         rng = np.random.default_rng(31)
         size = 192
         flat_target = np.full((size, size, 3), 128, dtype=np.uint8)
@@ -510,10 +521,10 @@ class OutputQualityTests(unittest.TestCase):
         textured_target = np.clip(128.0 + grain[..., None] * np.ones((1, 1, 3)),
                                   0, 255).astype(np.uint8)
         flat_restored = np.full((size, size, 3), 128, dtype=np.uint8)
-        # Helper itself adds exactly 14% of the target HF luminance residual.
+        # Helper itself adds exactly 18% of the target HF luminance residual.
         blended = helpers["_blend_target_microtexture"](
             np.full((size, size, 3), 120.0, dtype=np.float32), textured_target)
-        expected = 120.0 + 0.14 * helpers["_hf_luma"](textured_target)
+        expected = 120.0 + 0.18 * helpers["_hf_luma"](textured_target)
         np.testing.assert_allclose(blended[..., 0], expected, atol=1e-4)
         np.testing.assert_allclose(blended[..., 1], expected, atol=1e-4)
         np.testing.assert_allclose(blended[..., 2], expected, atol=1e-4)
@@ -552,7 +563,7 @@ class OutputQualityTests(unittest.TestCase):
 
         restorer = FlatRestorer()
         restored = helpers["_restore_face"](frame, face, restorer)
-        self.assertAlmostEqual(float(restorer.weight[0]), 0.60, places=5)
+        self.assertAlmostEqual(float(restorer.weight[0]), 0.28, places=5)
         self.assertEqual(restored.shape, frame.shape)
         self.assertTrue(np.isfinite(restored).all())
         # The flat synthetic GFPGAN crop must pick up the target's camera noise
@@ -605,7 +616,7 @@ class OutputQualityTests(unittest.TestCase):
         self.assertTrue(reset["scene_cut"])
         self.assertIsNone(reset["lab_stats"])
 
-    def test_protect_face_blend_uses_lab_matching_and_feathered_alpha_without_seamless_clone(self):
+    def test_protect_face_blend_uses_tight_matte_and_four_level_laplacian_pyramid(self):
         source = (ROOT / "server.py").read_text(encoding="utf-8")
         self.assertNotIn("seamlessClone", source)
         self.assertNotIn("NORMAL_CLONE", source)
@@ -615,7 +626,10 @@ class OutputQualityTests(unittest.TestCase):
         self.assertIn("LAB_STATS_CURRENT_WEIGHT = 0.8", source)
         self.assertIn("LAB_MATCH_STRENGTH = 0.78", source)
         self.assertIn("sigma = float(FACE_LOWER_FEATHER_SIGMA)", source)
-        self.assertIn("alpha = _dual_zone_face_alpha(contour, dist, feature_lock, edge_band, sigma)", source)
+        self.assertIn("matte = _tight_inner_face_matte(contour, feature_lock)", source)
+        self.assertIn("pyramid = _laplacian_pyramid_blend(target, detailed, matte,", source)
+        self.assertIn("LAPLACIAN_PYRAMID_LEVELS = 4", source)
+        self.assertIn("TARGET_MICRO_DETAIL_BLEND = 0.18", source)
         self.assertIn("sigmaX=max(1.0, sigma * FACE_LOWER_FEATHER_SECONDARY_RATIO)", source)
         self.assertIn("FACE_UPPER_FEATHER_SIGMA = 2.5", source)
         self.assertIn("FACE_LOWER_FEATHER_SIGMA = 6.0", source)
@@ -629,31 +643,46 @@ class OutputQualityTests(unittest.TestCase):
         matched = helpers["_match_face_lab"](original, swapped, sample_mask)
         result = helpers["_protect_face_blend"](original, swapped, face)
 
-        # The broad Gaussian has a tiny soft tail outside the contracted contour;
-        # distant background remains unchanged and the edge stays gradual.
+        # Pixels well outside the tight matte keep the untouched target frame.
         far_background = np.zeros(mask.shape, dtype=bool)
         far_background[:4, :] = True
         far_background[-4:, :] = True
         far_background[:, :4] = True
         far_background[:, -4:] = True
-        spill = np.abs(result[far_background].astype(np.int16) - original[far_background]).mean()
-        self.assertLess(float(spill), 8.0)
-        # Solid inner core = alpha 1.0 on the LAB-matched patch.
+        self.assertTrue(np.array_equal(
+            result[far_background], original[far_background]))
+        # The uniform target has zero micro-detail, so the solid inner core
+        # equals the LAB-matched patch exactly.
         self.assertTrue(np.array_equal(result[48, 48], matched[48, 48]))
         full_delta = float(matched[48, 48, 0]) - 100.0
         self.assertGreater(abs(full_delta), 4.0)
         alpha = (result[..., 0].astype(np.float32) - 100.0) / full_delta
         self.assertAlmostEqual(float(alpha[48, 48]), 1.0, places=2)
-        # Outer 12% edge feathers smoothly from the solid core to the boundary.
+        # The eroded tight matte feathers smoothly from the inner core out to
+        # zero before the landmark contour rim.
         row = np.flatnonzero(mask[48] > 0)
         right_edge = int(row.max())
         start = right_edge - int(math.ceil(edge_band)) - 1
         edge_profile = [float(alpha[48, x]) for x in range(start, right_edge + 1)]
-        self.assertGreater(edge_profile[0], 0.75)
-        self.assertLess(edge_profile[-1], 0.65)
+        self.assertGreater(edge_profile[0], 0.90)
+        self.assertLess(edge_profile[-1], 0.45)
         self.assertTrue(all(edge_profile[i] >= edge_profile[i + 1] - 1e-2
                             for i in range(len(edge_profile) - 1)))
         self.assertGreaterEqual(sum(1 for value in edge_profile if 0.1 < value < 0.9), 2)
+        # Pyramid helper degenerates cleanly to each input at mask 0 and 1.
+        target_patch = np.full((32, 32, 3), 90, dtype=np.uint8)
+        swap_patch = np.full((32, 32, 3), 140, dtype=np.uint8)
+        zeros = np.zeros((32, 32), dtype=np.float32)
+        ones = np.ones((32, 32), dtype=np.float32)
+        np.testing.assert_allclose(
+            helpers["_laplacian_pyramid_blend"](target_patch, swap_patch, zeros), 90, atol=1e-3)
+        np.testing.assert_allclose(
+            helpers["_laplacian_pyramid_blend"](target_patch, swap_patch, ones), 140, atol=1e-3)
+        # The tight matte is 0 on the contour rim and 1 in the eroded inner core.
+        contour = (mask > 0).astype(np.float32)
+        eroded = helpers["_tight_inner_face_matte"](contour)
+        self.assertLess(float(eroded[48, int(row.max())]), 0.25)
+        self.assertEqual(float(eroded[48, 48]), 1.0)
 
     def test_eye_and_bindi_details_stay_solid_under_feature_lock(self):
         helpers = self.blend_helpers()
@@ -785,7 +814,7 @@ class OutputQualityTests(unittest.TestCase):
             restored_upright = helpers["_restore_face"](upright_again, face, session)
             self.assertIsNotNone(session.tensor)
             self.assertEqual(session.tensor.shape, (1, 3, 512, 512))
-            self.assertAlmostEqual(float(session.weight[0]), 0.60, places=5)
+            self.assertAlmostEqual(float(session.weight[0]), 0.28, places=5)
             rgb = session.tensor[0]
             red = (rgb[0] > 0.5) & (rgb[1] < -0.25) & (rgb[2] < -0.25)
             green = (rgb[1] > 0.5) & (rgb[0] < -0.25) & (rgb[2] < -0.25)
@@ -849,15 +878,17 @@ class OutputQualityTests(unittest.TestCase):
         source = (ROOT / "server.py").read_text(encoding="utf-8")
         restore_face = source[source.index("def _restore_face("):source.index("def _face_contour_mask(")]
         match_texture = source[source.index("def _match_camera_texture("):source.index("def _restore_face(")]
-        self.assertIn("GFPGAN_FACE_WEIGHT = 0.60", source)
-        self.assertIn("GFPGAN_RESTORED_BLEND = 0.60", source)
-        self.assertIn("GFPGAN_PRE_DETAIL_BLEND = 0.40", source)
+        self.assertIn("GFPGAN_FACE_WEIGHT = 0.28", source)
+        self.assertIn("GFPGAN_RESTORED_BLEND = 0.28", source)
+        self.assertIn("GFPGAN_PRE_DETAIL_BLEND = 0.72", source)
         self.assertIn("cv2.INTER_LANCZOS4", restore_face)
         self.assertIn("RESTORE_UNSHARP_AMOUNT = 0.22", source)
         self.assertIn("RESTORE_UNSHARP_RADIUS = 1.0", source)
-        self.assertIn("RESTORE_TEXTURE_BLEND_AMOUNT = 0.14", source)
+        self.assertIn("RESTORE_TEXTURE_BLEND_AMOUNT = 0.18", source)
         self.assertIn("np.array([GFPGAN_FACE_WEIGHT], dtype=dtype)", restore_face)
         self.assertIn("_blend_target_microtexture(matched, target)", match_texture)
+        self.assertIn("_laplacian_sharpness", match_texture)
+        self.assertIn("def _laplacian_sharpness(image, sample_mask=None):", source)
         self.assertIn("cv2.GaussianBlur(restored, (0, 0), RESTORE_UNSHARP_RADIUS)", match_texture)
         self.assertIn("cv2.addWeighted(restored.astype(np.float32), 1.0 + RESTORE_UNSHARP_AMOUNT,", match_texture)
         self.assertIn("softened.astype(np.float32), -RESTORE_UNSHARP_AMOUNT, 0)", match_texture)
@@ -1187,55 +1218,39 @@ class OutputQualityTests(unittest.TestCase):
         random.seed(1234)
         self.assertEqual(before, random.random())
 
-    def test_visual_identity_recolors_outfit_and_background_but_preserves_skin_and_face(self):
+    def test_visual_identity_preserves_real_outfit_background_and_skin(self):
         helpers = self.visual_helpers()
         frame, track, (cx, cy) = self.visual_fixture()
         identity = helpers["build_visual_identity"](seed="reel-abc", account_id="account_1")
         result = helpers["_apply_visual_identity"](frame, identity, [track])
-        graded_only = helpers["_grade_background"](frame, None, identity)
         self.assertEqual(result.shape, frame.shape)
         self.assertEqual(result.dtype, np.uint8)
-        # Face contour (including non-skin eye makeup), neck and bare arm/hand
-        # receive zero outfit hue shift.  They still receive the same uniform
-        # global grade as every other pixel, so there is no ungraded patch or
-        # hard skin/hair/background colour step.
-        self.assertTrue(np.array_equal(result[cy - 8:cy + 9, cx - 14:cx + 15],
-                                       graded_only[cy - 8:cy + 9, cx - 14:cx + 15]))
-        self.assertTrue(np.array_equal(result[cy - 30:cy + 30, cx - 30:cx + 30],
-                                       graded_only[cy - 30:cy + 30, cx - 30:cx + 30]))
-        self.assertTrue(np.array_equal(result[155:175, 100:141], graded_only[155:175, 100:141]))
-        self.assertTrue(np.array_equal(result[180:321, 200:226], graded_only[180:321, 200:226]))
-        # Non-skin outfit and the outer background get the account-specific look.
-        outfit_pixels = np.any(result[230:350, 70:180] != frame[230:350, 70:180], axis=2)
-        background_pixels = np.any(result[5:70, 5:235] != frame[5:70, 5:235], axis=2)
-        self.assertGreater(float(outfit_pixels.mean()), 0.95)
-        self.assertGreater(float(background_pixels.mean()), 0.90)
-        # Deterministic and account-specific on the same input frame.
+        # Post-swap outfit hue shifts and global LUT/vignette grading are
+        # intentionally disabled: real scene lighting and skin stay untouched.
+        self.assertTrue(np.array_equal(result, frame))
+        self.assertTrue(np.array_equal(
+            helpers["_grade_background"](frame, None, identity), frame))
+        self.assertTrue(np.array_equal(
+            helpers["_shift_outfit_colors"](
+                frame, np.ones(frame.shape[:2], dtype=np.float32), identity),
+            frame))
+        # Deterministic and identical across accounts: no synthetic account LUT.
         repeat = helpers["_apply_visual_identity"](
             frame, helpers["build_visual_identity"](seed="reel-abc", account_id="account_1"), [track])
         self.assertTrue(np.array_equal(result, repeat))
         account_two = helpers["_apply_visual_identity"](
             frame, helpers["build_visual_identity"](seed="reel-abc", account_id="account_2"), [track])
-        self.assertFalse(np.array_equal(result[230:350, 70:180], account_two[230:350, 70:180]))
-        self.assertFalse(np.array_equal(result[5:70, 5:235], account_two[5:70, 5:235]))
-        # Without tracker metadata the YCrCb + HSV skin detector still protects
-        # any visible skin (e.g. arms/hands on a detection dropout frame).
+        self.assertTrue(np.array_equal(result, account_two))
         untracked = helpers["_apply_visual_identity"](frame, identity, [])
-        untracked_graded = helpers["_grade_background"](frame, None, identity)
-        self.assertTrue(np.array_equal(untracked[180:321, 200:226],
-                                       untracked_graded[180:321, 200:226]))
-        self.assertTrue(np.array_equal(untracked[cy - 30:cy + 30, cx - 30:cx - 20],
-                                       untracked_graded[cy - 30:cy + 30, cx - 30:cx - 20]))
-        self.assertFalse(np.array_equal(untracked[230:350, 70:180], frame[230:350, 70:180]))
-        self.assertFalse(np.array_equal(untracked[5:70, 5:235], frame[5:70, 5:235]))
-        # Never blur or resize the frame: protected skin stays crisp, not softened.
+        self.assertTrue(np.array_equal(untracked, frame))
+        # Never blur or resize the frame.
         source = (ROOT / "server.py").read_text(encoding="utf-8")
         visual_body = source[source.index("def _apply_visual_identity("):
                              source.index("\ndef _swap_frame(")]
         self.assertNotIn("resize(", visual_body)
         self.assertNotIn("GaussianBlur(frame", visual_body)
 
-    def test_visual_identity_has_no_rectangular_subject_mask_and_grades_globally(self):
+    def test_visual_identity_has_no_rectangular_subject_mask_and_no_synthetic_grade(self):
         helpers = self.visual_helpers()
         source = (ROOT / "server.py").read_text(encoding="utf-8")
         self.assertNotIn("_subject_region_mask", source)
@@ -1261,19 +1276,16 @@ class OutputQualityTests(unittest.TestCase):
             frame, np.zeros(frame.shape[:2], dtype=np.float32), identity)
         full = helpers["_grade_background"](
             frame, np.ones(frame.shape[:2], dtype=np.float32), identity)
-        # The old subject mask input is ignored: grading is mask-free and global.
         self.assertTrue(np.array_equal(zero, full))
+        self.assertTrue(np.array_equal(zero, frame))
         uniform = np.full((360, 240, 3), (110, 120, 130), dtype=np.uint8)
         graded = helpers["_grade_background"](uniform, None, identity)
-        self.assertFalse(np.array_equal(graded, uniform))
-        # A smooth global LUT + vignette has no rectangular edge discontinuity.
-        self.assertLessEqual(int(np.abs(np.diff(graded.astype(np.int16), axis=1)).max()), 4)
-        self.assertLessEqual(int(np.abs(np.diff(graded.astype(np.int16), axis=0)).max()), 4)
+        self.assertTrue(np.array_equal(graded, uniform))
         # Optional MediaPipe path degrades safely to the morphological fallback.
         helpers["_MEDIAPIPE_CACHE"] = None
         self.assertIsNone(helpers["_selfie_segmentation_mask"](frame))
 
-    def test_visual_identity_outfit_palettes_are_gentle_and_dark_hair_gets_zero_shift(self):
+    def test_visual_identity_outfit_shift_disabled_and_masks_still_work(self):
         helpers = self.visual_helpers()
         identities = [helpers["build_visual_identity"](seed="same-reel", account_id=f"account_{i}")
                       for i in range(1, 11)]
@@ -1284,8 +1296,6 @@ class OutputQualityTests(unittest.TestCase):
             self.assertGreaterEqual(identity["outfit_saturation"], 0.98)
             self.assertLessEqual(identity["outfit_saturation"], 1.06)
 
-        # Bright natural cloth everywhere; dark V<80, dark L*<38 (even with V=80)
-        # and bright head-region pixels must receive zero outfit hue shift.
         frame = np.full((120, 120, 3), (220, 120, 80), dtype=np.uint8)
         frame[8:28, 8:50] = (20, 30, 40)       # V < 80 dark shadow/hair
         frame[36:56, 8:50] = (80, 0, 0)        # V == 80 but L* < 38
@@ -1294,15 +1304,8 @@ class OutputQualityTests(unittest.TestCase):
         alpha = np.ones((120, 120), dtype=np.float32)
         identity = identities[0]
         shifted = helpers["_shift_outfit_colors"](frame, alpha, identity, head_mask=head_mask)
-        self.assertTrue(np.array_equal(shifted[8:28, 8:50], frame[8:28, 8:50]))
-        self.assertTrue(np.array_equal(shifted[36:56, 8:50], frame[36:56, 8:50]))
-        self.assertTrue(np.array_equal(shifted[68:102, 70:116], frame[68:102, 70:116]))
-        cloth = np.s_[68:105, 8:56]
-        self.assertFalse(np.array_equal(shifted[cloth], frame[cloth]))
-        old_hue = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)[75, 20, 0]
-        new_hue = cv2.cvtColor(shifted, cv2.COLOR_BGR2HSV)[75, 20, 0]
-        hue_delta = abs(((int(new_hue) - int(old_hue) + 90) % 180) - 90)
-        self.assertLessEqual(hue_delta, 10)
+        # Disabled outfit shift: every pixel (cloth, hair, head) is untouched.
+        self.assertTrue(np.array_equal(shifted, frame))
 
         # Torso-only cloth mask: zero on the head region and on dark hair pixels,
         # active over the outfit torso.
@@ -1348,8 +1351,9 @@ class OutputQualityTests(unittest.TestCase):
                                        graded_only[cy - 30:cy + 30, cx - 30:cx + 30]))
         self.assertTrue(np.array_equal(result[180:321, 200:226],
                                        graded_only[180:321, 200:226]))
-        self.assertFalse(np.array_equal(result[230:350, 70:180], restored[230:350, 70:180]))
-        self.assertFalse(np.array_equal(result[5:70, 5:235], restored[5:70, 5:235]))
+        # No post-swap grade/recolor: restored composited frame passes through.
+        self.assertTrue(np.array_equal(result, restored))
+        self.assertTrue(np.array_equal(graded_only, restored))
 
     def test_face_alpha_and_feature_locks_stay_inside_contour_without_old_brow_ghosting(self):
         helpers = self.blend_helpers()

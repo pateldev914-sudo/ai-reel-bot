@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlparse
 import cv2, imageio_ffmpeg, insightface, numpy as np, requests
+import discover
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.staticfiles import StaticFiles
 from insightface.app import FaceAnalysis
@@ -24,11 +25,12 @@ RESTORE_FILE = MODELS / 'GFPGANv1.4.onnx'
 RESTORE_URL = 'https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/gfpgan_1.4.onnx'
 RESTORE_SHA = 'accc4757b26bdb89b32b4d3500d4f79c9dff97c1dd7c7104bf9dcb95e3311385'
 RESTORE_MIN_BYTES, RESTORE_MAX_BYTES = 300*1024**2, 400*1024**2
-GFPGAN_FACE_WEIGHT = 0.60
-# Natural detail-preserving restoration: 60% GFPGAN restored crop blended with
-# 40% of the pre-GFPGAN aligned swapped crop so pores, lips and lighting survive.
-GFPGAN_RESTORED_BLEND = 0.60
-GFPGAN_PRE_DETAIL_BLEND = 0.40
+GFPGAN_FACE_WEIGHT = 0.28
+# Natural detail-preserving restoration: only 28% GFPGAN restored crop blended
+# with 72% of the INTER_LANCZOS4-upscaled aligned swap so pores, lips, skin
+# texture and scene lighting survive without the waxy GFPGAN look.
+GFPGAN_RESTORED_BLEND = 0.28
+GFPGAN_PRE_DETAIL_BLEND = 0.72
 RESTORE_UNSHARP_AMOUNT = 0.22
 RESTORE_UNSHARP_RADIUS = 1.0
 RESTORE_DETAIL_SIGMA = 1.2
@@ -36,7 +38,13 @@ RESTORE_TEXTURE_SCALE_MIN = 0.25
 RESTORE_TEXTURE_SCALE_MAX = 1.05
 RESTORE_NOISE_SIGMA_MAX = 4.5
 RESTORE_NOISE_MIN_SIGMA = 0.35
-RESTORE_TEXTURE_BLEND_AMOUNT = 0.14
+RESTORE_TEXTURE_BLEND_AMOUNT = 0.18
+LAPLACIAN_PYRAMID_LEVELS = 4
+TIGHT_MATTE_ERODE_RATIO = 0.035
+TIGHT_MATTE_MIN_ERODE_PX = 2
+TARGET_MICRO_DETAIL_BLEND = 0.18
+TARGET_MICRO_DETAIL_SIGMA = 3.0
+REFERENCE_AVERAGING_ENABLED_DEFAULT = False
 MAX_VIDEO_BYTES, MAX_IMAGE_BYTES, MAX_SECONDS, MAX_LONG_EDGE = 400*1024**2, 30*1024**2, 90, 1920
 lock, face_app, swapper, restorer = threading.Lock(), None, None, None
 
@@ -264,31 +272,36 @@ def _decode_reference_image(image):
         return None
 
 
-def _build_source_face(analysis, primary_image, reference_images=None):
-    """Build the averaged identity source face from primary + extra references.
+def _build_source_face(analysis, primary_image, reference_images=None,
+                       allow_references=REFERENCE_AVERAGING_ENABLED_DEFAULT):
+    """Build the identity source face from the clean real primary image.
 
-    ``reference_images`` may contain decoded arrays, file paths or encoded
-    image bytes. Unreadable images and images without a detected face are
-    skipped; the primary face is always required.
+    Synthetic/GFPGAN reference sheets must never be averaged into the identity:
+    they flatten skin texture and shift the embedding toward the generator's
+    average face. Extra ``reference_images`` (arrays, paths or encoded bytes)
+    are therefore ignored by default and only averaged when the caller
+    explicitly opts in (``allow_references=True``) with genuine unedited
+    multi-angle photos of the same person.
     """
     primary_refs = analysis.get(primary_image) or []
     if not primary_refs:
         raise ValueError('No face found in the character image.')
     primary_face = _largest_face(primary_refs)
     reference_faces = [primary_face]
-    extra_sources = list(reference_images or ())[:MAX_REFERENCE_IMAGES]
-    for extra in extra_sources:
-        decoded = _decode_reference_image(extra)
-        if decoded is None:
-            continue
-        try:
-            extra_refs = analysis.get(decoded) or []
-        except Exception:
-            extra_refs = []
-        extra_face = _largest_face(extra_refs)
-        if extra_face is not None:
-            reference_faces.append(extra_face)
-    averaged = _average_reference_embedding(reference_faces)
+    if allow_references:
+        extra_sources = list(reference_images or ())[:MAX_REFERENCE_IMAGES]
+        for extra in extra_sources:
+            decoded = _decode_reference_image(extra)
+            if decoded is None:
+                continue
+            try:
+                extra_refs = analysis.get(decoded) or []
+            except Exception:
+                extra_refs = []
+            extra_face = _largest_face(extra_refs)
+            if extra_face is not None:
+                reference_faces.append(extra_face)
+    averaged = _average_reference_embedding(reference_faces) if len(reference_faces) > 1 else None
     fallback = _normalized_reference_embedding(primary_face)
     embedding = averaged if averaged is not None else fallback
     if embedding is None:
@@ -733,6 +746,17 @@ def _camera_texture_stats(image, sample_mask=None):
     return detail, noise
 
 
+def _laplacian_sharpness(image, sample_mask=None):
+    """RMS Laplacian edge sharpness used to match target face-region detail."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    laplacian = cv2.Laplacian(gray, cv2.CV_32F, ksize=3)
+    if sample_mask is not None and int(np.count_nonzero(sample_mask)) >= 32:
+        values = laplacian[sample_mask]
+    else:
+        values = laplacian.reshape(-1)
+    return float(np.sqrt(np.mean(values * values)))
+
+
 def _blend_target_microtexture(matched, target, amount=RESTORE_TEXTURE_BLEND_AMOUNT):
     """Blend subtle target high-frequency luminance grain into a restored crop.
 
@@ -747,27 +771,33 @@ def _blend_target_microtexture(matched, target, amount=RESTORE_TEXTURE_BLEND_AMO
 
 
 def _match_camera_texture(restored, target, sample_mask=None):
-    """Match restored sharpness, micro-texture and sensor noise to the target patch.
+    """Match restored Laplacian sharpness, micro-texture and sensor grain.
 
     GFPGAN output is crisp but synthetic; real phone cameras add subtle sensor
-    noise and softer high-frequency detail. The unsharp pass runs first, then
-    the high-frequency band is scaled toward the target patch's detail level,
-    subtle target luminance micro-texture is blended in, and finally luminance/
-    chroma noise is added when the target is still noisier than the restored crop.
+    noise and softer high-frequency detail. A gentle unsharp pass runs first,
+    then the high-frequency band is scaled until the face-region Laplacian
+    sharpness reaches the target patch, subtle target luminance micro-texture
+    is blended in (15-20%), and finally luminance/chroma grain is added when
+    the target is still noisier than the matched crop.
     """
-    target_detail, target_noise = _camera_texture_stats(target, sample_mask)
+    _, target_noise = _camera_texture_stats(target, sample_mask)
+    target_sharpness = _laplacian_sharpness(target, sample_mask)
     softened = cv2.GaussianBlur(restored, (0, 0), RESTORE_UNSHARP_RADIUS)
     sharpened = cv2.addWeighted(restored.astype(np.float32), 1.0 + RESTORE_UNSHARP_AMOUNT,
                                 softened.astype(np.float32), -RESTORE_UNSHARP_AMOUNT, 0)
     sharpened = np.clip(sharpened, 0, 255)
-    restored_detail, _ = _camera_texture_stats(sharpened.astype(np.uint8), sample_mask)
-    if restored_detail > 1e-3 and target_detail > 1e-3:
-        scale = float(np.clip(target_detail / restored_detail,
-                              RESTORE_TEXTURE_SCALE_MIN, RESTORE_TEXTURE_SCALE_MAX))
-    else:
-        scale = 1.0
     low_frequency = cv2.GaussianBlur(sharpened, (0, 0), RESTORE_DETAIL_SIGMA)
-    matched = np.clip(low_frequency + (sharpened - low_frequency) * scale, 0, 255)
+    high_frequency = sharpened - low_frequency
+    if target_sharpness > 1e-3:
+        for _ in range(2):
+            restored_sharpness = _laplacian_sharpness(
+                np.clip(low_frequency + high_frequency, 0, 255), sample_mask)
+            if restored_sharpness <= 1e-3:
+                break
+            gain = float(np.clip(target_sharpness / restored_sharpness,
+                                 RESTORE_TEXTURE_SCALE_MIN, RESTORE_TEXTURE_SCALE_MAX))
+            high_frequency = high_frequency * gain
+    matched = np.clip(low_frequency + high_frequency, 0, 255)
     matched = _blend_target_microtexture(matched, target)
     _, matched_noise = _camera_texture_stats(
         np.clip(matched, 0, 255).astype(np.uint8), sample_mask)
@@ -795,7 +825,10 @@ def _restore_face(frame, face, session):
     matrix, _ = cv2.estimateAffinePartial2D(points, FFHQ_512, method=cv2.LMEDS)
     if matrix is None:
         return frame
-    crop = cv2.warpAffine(frame, matrix, (512, 512), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+    # INTER_LANCZOS4 keeps the aligned swap crisp so the 72% swap contribution
+    # carries real pore/lip/lash detail instead of a soft bilinear upscale.
+    crop = cv2.warpAffine(frame, matrix, (512, 512), flags=cv2.INTER_LANCZOS4,
+                          borderMode=cv2.BORDER_REFLECT_101)
     tensor = ((crop[:, :, ::-1].astype(np.float32) / 127.5) - 1).transpose(2, 0, 1)[None].copy()
     inputs = {}
     for spec in session.get_inputs():
@@ -810,19 +843,17 @@ def _restore_face(frame, face, session):
     if output.shape != (3, 512, 512) or not np.isfinite(output).all():
         raise RuntimeError('Invalid GFPGAN output tensor.')
     restored = np.clip((output.transpose(1, 2, 0)[:, :, ::-1] + 1) * 127.5, 0, 255).astype(np.uint8)
-    # Camera-matched restoration: reuse the aligned target face patch to match
-    # its subtle sharpness, high-frequency micro-texture and sensor noise, then
-    # run the inverse warp and feather blend into the native frame.
     target_crop = crop
     yy, xx = np.ogrid[:512, :512]
     texture_mask = ((((xx - 256) / 165) ** 2 + ((yy - 307) / 199) ** 2) <= 1)
-    restored = _match_camera_texture(restored, target_crop, sample_mask=texture_mask)
-    # Detail-preserving blend: keep 40% of the pre-GFPGAN aligned swapped crop
-    # so natural skin pores and scene lighting survive restoration.
+    # Photorealism blend: 28% GFPGAN + 72% INTER_LANCZOS4-upscaled swap.
     restored = np.clip(
         GFPGAN_RESTORED_BLEND * restored.astype(np.float32)
         + GFPGAN_PRE_DETAIL_BLEND * target_crop.astype(np.float32),
         0.0, 255.0).astype(np.uint8)
+    # Match the target face-region Laplacian sharpness and high-frequency
+    # luminance grain before inverse-warp compositing into the frame.
+    restored = _match_camera_texture(restored, target_crop, sample_mask=texture_mask)
     mask = cv2.GaussianBlur(texture_mask.astype(np.float32), (0, 0), 12)
     inverse = cv2.invertAffineTransform(matrix)
     patch = cv2.warpAffine(restored, inverse, size, flags=cv2.INTER_LANCZOS4,
@@ -1412,8 +1443,102 @@ def _dual_zone_face_alpha(contour, dist, feature_lock, edge_band, sigma,
     return np.clip(alpha, 0.0, 1.0).astype(np.float32)
 
 
+def _laplacian_pyramid_blend(target, swapped, mask, levels=LAPLACIAN_PYRAMID_LEVELS):
+    """Blend two same-size BGR patches with a multi-level Laplacian pyramid.
+
+    ``mask`` is 1 where the swapped face appears and 0 where the original
+    target frame is kept. Laplacian pyramid blending matches low-frequency
+    lighting across bands while preserving target/frame texture detail.
+    """
+    levels = max(1, int(levels))
+    target_image = target.astype(np.float32)
+    swapped_image = swapped.astype(np.float32)
+    mask_image = np.clip(np.asarray(mask, dtype=np.float32), 0.0, 1.0)
+    if mask_image.ndim == 3:
+        mask_image = mask_image[:, :, 0]
+    gp_target = [target_image]
+    gp_swapped = [swapped_image]
+    gp_mask = [mask_image]
+    for _ in range(levels):
+        if min(gp_target[-1].shape[:2]) < 4:
+            break
+        gp_target.append(cv2.pyrDown(gp_target[-1]))
+        gp_swapped.append(cv2.pyrDown(gp_swapped[-1]))
+        gp_mask.append(cv2.pyrDown(gp_mask[-1]))
+    depth = len(gp_target) - 1
+    lp_target, lp_swapped = [], []
+    for index in range(depth):
+        size = (gp_target[index].shape[1], gp_target[index].shape[0])
+        lp_target.append(gp_target[index] - cv2.pyrUp(gp_target[index + 1], dstsize=size))
+        lp_swapped.append(gp_swapped[index] - cv2.pyrUp(gp_swapped[index + 1], dstsize=size))
+    lp_target.append(gp_target[-1])
+    lp_swapped.append(gp_swapped[-1])
+    fused = []
+    for index in range(depth + 1):
+        weight = gp_mask[index]
+        if weight.ndim == 2:
+            weight = weight[:, :, None]
+        fused.append(lp_swapped[index] * weight + lp_target[index] * (1.0 - weight))
+    blended = fused[-1]
+    for index in range(depth - 1, -1, -1):
+        size = (fused[index].shape[1], fused[index].shape[0])
+        blended = cv2.pyrUp(blended, dstsize=size) + fused[index]
+    return np.clip(blended, 0.0, 255.0).astype(np.float32)
+
+
+def _tight_inner_face_matte(contour, feature_lock=None):
+    """Landmark-eroded inner-face matte: 1 inside the core, 0 on contour rim."""
+    binary = (np.asarray(contour) > 0.5).astype(np.uint8)
+    ys, xs = np.nonzero(binary)
+    if not ys.size:
+        return np.zeros(binary.shape, dtype=np.float32)
+    width = int(xs.max() - xs.min() + 1)
+    height = int(ys.max() - ys.min() + 1)
+    radius = max(TIGHT_MATTE_MIN_ERODE_PX,
+                 int(round(min(width, height) * TIGHT_MATTE_ERODE_RATIO)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                       (radius * 2 + 1, radius * 2 + 1))
+    eroded = cv2.erode(binary, kernel, iterations=1)
+    soft = cv2.GaussianBlur(eroded.astype(np.float32), (0, 0), max(1.0, radius * 0.5))
+    if feature_lock is not None:
+        lock = np.asarray(feature_lock, dtype=bool)
+        if lock.shape == binary.shape:
+            # Locked eye/brow/lip/nose polygons stay solid inside the contour.
+            soft = np.maximum(soft, (lock & (binary > 0)).astype(np.float32))
+    return np.clip(soft, 0.0, 1.0).astype(np.float32)
+
+
+def _blend_target_micro_detail(target, patch, amount=TARGET_MICRO_DETAIL_BLEND,
+                               sigma=TARGET_MICRO_DETAIL_SIGMA, mask=None):
+    """Blend subtle target micro-detail (eye-socket shadow, eyelid crease,
+    lip-corner shading) into the swapped face as luminance-only detail.
+
+    ``mask`` (optional 0..1) restricts the pass to open skin so old target
+    eyes/brows/bindis and foreground hands never ghost through the feature
+    locks as a dark/bright halo.
+    """
+    if amount <= 0.0:
+        return patch
+    gray = cv2.cvtColor(target, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    detail = gray - cv2.GaussianBlur(gray, (0, 0), float(sigma))
+    if mask is not None:
+        weight = np.clip(np.asarray(mask, dtype=np.float32), 0.0, 1.0)
+        if weight.ndim == 3:
+            weight = weight[:, :, 0]
+        detail = detail * weight
+    return patch.astype(np.float32) + float(amount) * detail[:, :, None]
+
+
 def _protect_face_blend(original, swapped, face, previous_stats=None, return_stats=False, debug=None):
-    """Blend the face contour with asymmetric upper-tight / lower-soft feathering."""
+    """Composite the swapped face inside a tight landmark-eroded inner-face matte.
+
+    The matched swapped patch receives a subtle target micro-detail pass
+    (eye-socket shadow, eyelid crease, lip-corner shading) and is fused with
+    the original frame through a 4-level Laplacian pyramid, so low-frequency
+    lighting gradients blend seamlessly while only the tight inner-face core
+    is replaced. Locked eye/brow/lip/nose polygons stay solid and foreground
+    hands/arms/hair remain in front.
+    """
     mask = _face_contour_mask(face, original.shape)
     x, y, w, h = cv2.boundingRect(mask)
     if w < 4 or h < 4:
@@ -1423,11 +1548,7 @@ def _protect_face_blend(original, swapped, face, previous_stats=None, return_sta
     pose_yaw_degrees, pose_pitch_degrees = _estimate_head_pose_degrees(face)
     pose_multiplier = _head_pose_blend_multiplier(pose_yaw_degrees, pose_pitch_degrees)
     blend_multiplier = float(np.clip(yaw_multiplier * pose_multiplier, 0.0, 1.0))
-    # Wide feather only along the lower jawline/chin; the upper brow/forehead
-    # side of _dual_zone_face_alpha uses its tight 2.5 sigma instead.
     sigma = float(FACE_LOWER_FEATHER_SIGMA)
-    # Extra-wide feathering as the head turns toward an extreme side profile,
-    # avoiding a half-cut floating jawline or mismatched ear/cheek seam.
     sigma *= 1.0 + YAW_PROFILE_FEATHER_BOOST * (1.0 - yaw_multiplier)
     pad = int(np.ceil(3.0 * sigma))
     height, width = original.shape[:2]
@@ -1449,34 +1570,62 @@ def _protect_face_blend(original, swapped, face, previous_stats=None, return_sta
     reference = _tracked_cheek_reference(target, sample_mask, previous_stats)
     if reference is not None and isinstance(stats, dict):
         stats['cheek_mean'], stats['cheek_std'] = reference
-    # Asymmetric dual-zone alpha: upper brow/forehead stays tight and every
-    # locked feature is alpha 1.0, while the lower jaw/chin keeps the wider
-    # soft feather for a seamless neck transition.
-    alpha = _dual_zone_face_alpha(contour, dist, feature_lock, edge_band, sigma)
     # Large hands, arms or hair crossing the cheek/jaw stay in front; locked
     # feature polygons never get occluder holes.
     foreground = _foreground_occluder_mask(original, face, feature_mask=locked_full,
                                            reference=reference)
     foreground = np.where(feature_lock, 0.0, foreground[top:bottom, left:right])
-    alpha = np.where(feature_lock, 1.0, alpha * (1.0 - foreground))
+    # Tight landmark-eroded inner-face matte: the face contour rim keeps the
+    # target frame and only the eroded core receives the swapped face.
+    matte = _tight_inner_face_matte(contour, feature_lock)
+    matte = np.where(feature_lock, matte, matte * (1.0 - np.clip(foreground, 0.0, 1.0)))
     # Smoothly attenuate the entire swapped face (including locked features)
     # on extreme yaw/pitch turns (>55 deg) so side profiles blend naturally
     # without stretched cheek/jaw seams.
-    alpha = np.clip(alpha * blend_multiplier, 0.0, 1.0)
+    matte = np.clip(matte * blend_multiplier, 0.0, 1.0)
+    # Subtle target micro-detail pass (eye-socket shadow, eyelid crease,
+    # lip-corner shading) before pyramid compositing. Restrict it to open
+    # skin: locked features stay pure swapped pixels (no old eye/brow/bindi
+    # ghosting) and a dilated occluder halo suppresses hand-edge ringing.
+    detail_mask = (~feature_lock).astype(np.float32)
+    if float(foreground.max()) > 1e-4:
+        halo = int(max(3, round(TARGET_MICRO_DETAIL_SIGMA * 3.0)))
+        occluder = (foreground > 0.02).astype(np.uint8)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                           (halo * 2 + 1, halo * 2 + 1))
+        near_occluder = cv2.dilate(occluder, kernel) > 0
+        detail_mask[near_occluder] = 0.0
+    detail_mask *= (matte > 0.5).astype(np.float32)
+    detailed = _blend_target_micro_detail(target, matched,
+                                          amount=TARGET_MICRO_DETAIL_BLEND,
+                                          sigma=TARGET_MICRO_DETAIL_SIGMA,
+                                          mask=detail_mask)
+    detailed = np.clip(detailed, 0.0, 255.0)
+    pyramid = _laplacian_pyramid_blend(target, detailed, matte,
+                                       levels=LAPLACIAN_PYRAMID_LEVELS)
+    # Keep the solid core byte-exact on the swapped patch and pixels outside
+    # the matte byte-identical to the target frame. The pyramid is used only
+    # for the soft matte transition band, so coarse pyramid levels cannot
+    # bleed target cheek/occluder color across a solid core or locked feature.
+    solid = matte >= 0.99
+    empty = matte <= 0.005
+    # Gate the pyramid's low-frequency bands by the full-resolution tight matte
+    # so coarse levels cannot spill swapped skin past the matte rim.
+    gated = (target.astype(np.float32)
+             + matte[:, :, None] * (pyramid - target.astype(np.float32)))
+    blended = np.where(solid[:, :, None], detailed,
+                       np.where(empty[:, :, None], target.astype(np.float32), gated))
+    blended = np.clip(np.rint(blended), 0.0, 255.0).astype(np.uint8)
+    result = original.copy()
+    result[top:bottom, left:right] = blended
     if debug is not None:
         full_alpha = np.zeros(original.shape[:2], dtype=np.float32)
-        full_alpha[top:bottom, left:right] = alpha
+        full_alpha[top:bottom, left:right] = matte
         debug['face_alpha'] = full_alpha
         debug['face_contour_mask'] = mask.copy()
         debug['feature_lock_mask'] = locked_full.copy()
         debug['foreground_alpha'] = np.zeros(original.shape[:2], dtype=np.float32)
         debug['foreground_alpha'][top:bottom, left:right] = foreground
-    alpha = alpha[:, :, None]
-    blended = np.clip(np.rint(target.astype(np.float32) * (1.0 - alpha)
-                              + matched.astype(np.float32) * alpha),
-                      0.0, 255.0).astype(np.uint8)
-    result = original.copy()
-    result[top:bottom, left:right] = blended
     if isinstance(stats, dict):
         stats['yaw_ratio'] = yaw_ratio
         stats['yaw_blend'] = yaw_multiplier
@@ -1484,6 +1633,7 @@ def _protect_face_blend(original, swapped, face, previous_stats=None, return_sta
         stats['pose_pitch_degrees'] = pose_pitch_degrees
         stats['pose_blend'] = pose_multiplier
         stats['blend_multiplier'] = blend_multiplier
+        stats['matte_area'] = int(np.count_nonzero(matte > 0.5))
     return (result, stats) if return_stats else result
 
 def _leading_black_trim_frames(cap, fps, max_seconds=0.2, threshold=8.0):
@@ -1853,63 +2003,21 @@ def _torso_cloth_mask(frame, protected, tracks=None, head_mask=None):
 
 
 def _shift_outfit_colors(frame, outfit_alpha, identity, head_mask=None):
-    """Apply the gentle per-account HSV outfit shift inside the clothing mask."""
-    if outfit_alpha is None:
-        return frame
-    alpha = np.clip(np.asarray(outfit_alpha, dtype=np.float32), 0.0, 1.0)
-    if float(alpha.max()) <= 1e-4:
-        return frame
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV).astype(np.float32)
-    lstar = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)[:, :, 0].astype(np.float32) * (100.0 / 255.0)
-    dark_gate = np.clip((hsv[:, :, 2] - float(VISUAL_OUTFIT_DARK_V_MIN)) / 32.0, 0.0, 1.0)
-    dark_gate *= np.clip((lstar - float(VISUAL_OUTFIT_DARK_L_MAX)) / 8.0, 0.0, 1.0)
-    dark_gate = dark_gate * dark_gate * (3.0 - 2.0 * dark_gate)
-    alpha = alpha * dark_gate
-    if head_mask is not None:
-        alpha = alpha * (1.0 - np.clip(np.asarray(head_mask, dtype=np.float32), 0.0, 1.0))
-    if float(alpha.max()) <= 1e-4:
-        return frame
-    hsv[:, :, 0] = np.mod(hsv[:, :, 0] + float(identity['outfit_hue']), 180.0)
-    hsv[:, :, 1] = np.clip(hsv[:, :, 1] * float(identity['outfit_saturation']), 0.0, 255.0)
-    value = hsv[:, :, 2]
-    value = ((value - 128.0) * float(identity['outfit_contrast'])
-             + 128.0 + float(identity['outfit_lift']))
-    hsv[:, :, 2] = np.clip(value, 0.0, 255.0)
-    shifted = cv2.cvtColor(np.clip(hsv, 0.0, 255.0).astype(np.uint8),
-                           cv2.COLOR_HSV2BGR).astype(np.float32)
-    weight = alpha[:, :, None]
-    blended = frame.astype(np.float32) * (1.0 - weight) + shifted * weight
-    return np.clip(np.rint(blended), 0.0, 255.0).astype(np.uint8)
+    """Disabled: preserve real source clothing colours and scene lighting.
+
+    The old per-account HSV outfit shift tinted fabric independently of the
+    face and produced an artificial pasted/synthetic skin-to-outfit boundary.
+    """
+    return frame
 
 
 def _grade_background(frame, background_alpha=None, identity=None):
-    """Mask-free global cinematic LUT (temperature/tint/contrast) + vignette.
+    """Disabled: no artificial LUT/vignette grade after face swap.
 
-    The whole frame gets the same smooth grade so no rectangular subject mask
-    can ever leave a halo. ``background_alpha`` is accepted for backwards
-    compatibility and intentionally ignored.
+    Keeping the original exposure, white balance and lighting continuity is
+    what makes the swapped face sit naturally in the real smartphone frame.
     """
-    if identity is None:
-        if isinstance(background_alpha, dict):
-            identity = background_alpha
-        else:
-            identity = build_visual_identity()
-    height, width = frame.shape[:2]
-    graded = frame.astype(np.float32)
-    temperature = float(identity['background_temperature'])
-    tint = float(identity['background_tint'])
-    graded[:, :, 0] *= 1.0 + 0.65 * tint - 0.55 * temperature
-    graded[:, :, 1] *= 1.0 - 0.35 * tint
-    graded[:, :, 2] *= 1.0 + 0.65 * tint + 0.80 * temperature
-    graded = ((graded - 127.5) * float(identity['background_contrast'])
-              + 127.5 + float(identity['background_lift']))
-    yy, xx = np.ogrid[:height, :width]
-    nx = (xx.astype(np.float32) - (width - 1) * 0.5) / max(width * 0.5, 1.0)
-    ny = (yy.astype(np.float32) - (height - 1) * 0.5) / max(height * 0.5, 1.0)
-    radius = np.sqrt(nx * nx + ny * ny)
-    falloff = np.clip((radius - 0.45) / 0.80, 0.0, 1.0)
-    graded *= (1.0 - float(identity['vignette']) * (falloff ** 1.5))[:, :, None]
-    return np.clip(graded, 0.0, 255.0).astype(np.uint8)
+    return frame
 
 
 def _restore_track_coordinates(tracks, shape):
@@ -1950,12 +2058,12 @@ def _restore_track_coordinates(tracks, shape):
 
 
 def _apply_visual_identity(frame, identity=None, tracks=None, debug=None):
-    """Shift torso clothing and apply one consistent global grade.
+    """Preserve the real frame's clothing colours, skin tone and lighting.
 
-    The frame itself is never blurred or resized. ``protected`` skin/face is
-    excluded only from the outfit hue shift; the global cinematic LUT and
-    vignette are applied uniformly to every pixel afterwards, so there is no
-    ungraded skin/background step at hair, skin, or clothing boundaries.
+    Post-swap LUT grading and outfit hue shifting are intentionally disabled:
+    they were the main source of synthetic-looking skin/lighting.  The debug
+    mattes are still computed so the diagnostic stage frames remain available,
+    but the returned image is the untouched composited frame.
     """
     if identity is None:
         identity = build_visual_identity()
@@ -1967,8 +2075,7 @@ def _apply_visual_identity(frame, identity=None, tracks=None, debug=None):
         debug['outfit_alpha'] = outfit_alpha.copy()
         debug['protected_alpha'] = protected.copy()
         debug['head_mask'] = head.copy()
-    result = _shift_outfit_colors(frame, outfit_alpha, identity, head_mask=head)
-    return _grade_background(result, None, identity)
+    return frame.copy()
 
 
 def _swap_frame(frame, timestamp, width, previous_tracks, analysis, model,
@@ -2155,6 +2262,34 @@ def _write_debug_stage_frames(directory, captured, final_path):
     return saved
 
 
+def _source_face_occlusion_ratio(frame, face):
+    """Fraction of the face contour covered by hand/hair foreground occluders."""
+    contour = _face_contour_mask(face, frame.shape) > 0
+    area = int(np.count_nonzero(contour))
+    if area < 16:
+        return 0.0
+    locked = _feature_lock_mask(face, frame.shape)
+    foreground = _foreground_occluder_mask(frame, face, feature_mask=locked)
+    covered = np.clip(foreground, 0.0, 1.0)[contour]
+    return float(covered.mean()) if covered.size else 0.0
+
+
+def _enforce_source_quality_gate(source, analysis):
+    """Reject source Reels with extreme yaw, tiny/blurred/occluded faces.
+
+    The gate runs on sampled source frames before any swap/GFPGAN render work
+    so an unwatchable Reel never consumes CPU minutes or produces a plastic
+    half-swapped output.
+    """
+    verdict = discover.assess_video_quality(
+        source, analysis, sample_count=discover.QUALITY_SAMPLE_FRAMES,
+        occlusion_fn=_source_face_occlusion_ratio)
+    if not verdict.get('accepted', True):
+        raise ValueError(verdict.get('message') or discover.source_rejection_message(
+            verdict.get('reason')))
+    return verdict
+
+
 def swap_video(source, image_file, silent, final, audio_source=None, seed='', account_id='',
                reference_files=None):
     audio_source = audio_source or source
@@ -2169,9 +2304,24 @@ def swap_video(source, image_file, silent, final, audio_source=None, seed='', ac
     image = cv2.imread(str(image_file))
     if image is None: raise ValueError('Character image could not be decoded.')
     analysis, model = load_models()
-    source_face = _build_source_face(analysis, image, reference_files)
+    # Reference averaging stays off unless genuine multi-angle photos are
+    # explicitly supplied by the caller (main.py filters out the synthetic
+    # assets/reference_faces sheets). FACE_REFERENCE_AVERAGING=0 is a hard
+    # kill switch; =1 forces averaging when files are present.
+    reference_mode = os.environ.get('FACE_REFERENCE_AVERAGING', '').strip().lower()
+    if reference_mode in ('0', 'false', 'no', 'off'):
+        allow_references = False
+    elif reference_mode in ('1', 'true', 'yes', 'on'):
+        allow_references = True
+    else:
+        allow_references = bool(reference_files)
+    source_face = _build_source_face(analysis, image, reference_files,
+                                     allow_references=allow_references)
     cap = cv2.VideoCapture(str(source))
     if not cap.isOpened(): raise ValueError('Source video could not be decoded.')
+    # Pre-render face quality gate: extreme yaw, tiny faces, motion blur or
+    # hand/hair occlusion reject the whole Reel before any frame is rendered.
+    _enforce_source_quality_gate(source, analysis)
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
     reported = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     width, height = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)

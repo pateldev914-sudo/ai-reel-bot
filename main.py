@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 import reel_selection
 import hf_pipeline
 import account_config
+import discover
 from swap_quality import INSUFFICIENT_FACE_MESSAGE
 
 # GitHub API helper constants
@@ -86,8 +87,10 @@ def activate_account_environment(account_id: str | None = None) -> tuple[str, di
         os.environ[base_name] = value
     if account.get("face_reference_urls"):
         os.environ["FACE_REFERENCE_URLS"] = ",".join(account["face_reference_urls"])
-    if account.get("face_reference_dir"):
-        os.environ["FACE_REFERENCE_DIR"] = str(account["face_reference_dir"])
+    account_reference_dir = account.get("face_reference_dir")
+    if account_reference_dir and not _is_synthetic_reference_path(
+            BASE_DIR / str(account_reference_dir)):
+        os.environ["FACE_REFERENCE_DIR"] = str(account_reference_dir)
     os.environ["REEL_USERNAMES"] = ",".join(account["creators"])
     os.environ["ACCOUNT_HISTORY_FILE"] = account["history_file"]
     os.environ["ACCOUNT_QUEUE_TAG"] = account["queue_tag"]
@@ -2660,7 +2663,12 @@ def _record_swap_skip(history: dict[str, Any], reel: dict[str, Any], error: Exce
     if rid in _history_source_ids(history):
         return
     message = str(error).lower()
-    if "audible audio" in message:
+    quality_reason = None
+    if discover.is_source_quality_rejection(error):
+        quality_reason = discover.classify_rejection_reason(error)
+    if quality_reason:
+        reason = f"source_quality_{quality_reason}"
+    elif "audible audio" in message:
         reason = "no_audible_audio"
     elif "insufficient human face detection" in message:
         reason = "insufficient_face_detection"
@@ -2680,6 +2688,8 @@ def _is_permanent_content_rejection(error: Exception) -> bool:
     if INSUFFICIENT_FACE_MESSAGE.casefold() in message:
         return True
     if "no audible audio track" in message:
+        return True
+    if discover.is_source_quality_rejection(message):
         return True
     return "no human face" in message and any(word in message for word in ("reel", "video", "frames"))
 
@@ -2850,20 +2860,34 @@ def _account_reference_dir(account_id: str = "", assets_dir: Path | None = None)
     return folder / safe_account if safe_account else folder
 
 
+def _is_synthetic_reference_path(path: Path) -> bool:
+    """True when a reference folder is the committed synthetic/GFPGAN sheet."""
+    try:
+        resolved = Path(path).resolve()
+        synthetic_root = (BASE_DIR / "assets" / "reference_faces").resolve()
+        return resolved == synthetic_root or synthetic_root in resolved.parents
+    except OSError:
+        return False
+
+
 def _discover_local_reference_images(primary_path: Path | None = None, account_id: str = "",
                                      assets_dir: Path | None = None) -> list[Path]:
-    """List local multi-angle reference images for the account reference folder."""
+    """List explicitly configured genuine multi-angle reference photos.
+
+    Synthetic/GFPGAN reference sheets under ``assets/reference_faces`` are
+    intentionally ignored: averaging them into the identity embedding makes
+    the face look generic and plastic.  Each account uses its clean real
+    primary face unless genuine unedited multi-angle photos are explicitly
+    provided through ``FACE_REFERENCE_DIR``.
+    """
     directories: list[Path] = []
     configured_dir = os.getenv("FACE_REFERENCE_DIR", "").strip()
     if configured_dir:
         candidate = Path(configured_dir).expanduser()
         if not candidate.is_absolute():
             candidate = BASE_DIR / candidate
-        if candidate.is_dir():
+        if candidate.is_dir() and not _is_synthetic_reference_path(candidate):
             directories.append(candidate)
-    account_dir = _account_reference_dir(account_id, assets_dir)
-    if account_dir.is_dir() and account_dir not in directories:
-        directories.append(account_dir)
     primary_resolved = None
     if primary_path is not None:
         try:
@@ -2893,6 +2917,72 @@ def _discover_local_reference_images(primary_path: Path | None = None, account_i
             if len(references) >= MAX_REFERENCE_IMAGES:
                 return references
     return references
+
+
+_REEL_FACE_ANALYZER_CACHE: Any = "unloaded"
+
+
+def _load_reel_face_analyzer():
+    """Lazily load the CPU InsightFace analyzer for the pre-render gate.
+
+    Returns ``None`` (so the server-side gate remains the final authority)
+    when opencv/insightface or the cached model directory are unavailable,
+    e.g. in the lightweight shared-discovery job.
+    """
+    global _REEL_FACE_ANALYZER_CACHE
+    if _REEL_FACE_ANALYZER_CACHE != "unloaded":
+        return _REEL_FACE_ANALYZER_CACHE
+    analyzer = None
+    try:
+        import cv2  # noqa: F401
+        from insightface.app import FaceAnalysis
+        if not (BASE_DIR / "models").is_dir():
+            raise RuntimeError("models directory is missing")
+        analyzer = FaceAnalysis(
+            name="buffalo_l", root=str(BASE_DIR),
+            providers=["CPUExecutionProvider"],
+        )
+        analyzer.prepare(ctx_id=-1, det_size=(640, 640))
+    except Exception as exc:
+        log.info("Pre-render face quality gate unavailable in this job: %s", exc)
+        analyzer = None
+    _REEL_FACE_ANALYZER_CACHE = analyzer
+    return analyzer
+
+
+def _source_reel_quality_gate(source: Path | str) -> dict[str, Any] | None:
+    """Run the shared pre-render face quality gate on a local video or URL.
+
+    Rejects source Reels with extreme head yaw > 32 degrees, tiny distant
+    faces < 110 px wide, heavy motion blur or hand/hair face occlusion before
+    any face-swap/GFPGAN rendering begins.  Returns ``None`` when vision
+    dependencies are not installed in the current job.
+    """
+    analyzer = _load_reel_face_analyzer()
+    if analyzer is None:
+        return None
+    occlusion_fn = None
+    temporary_key = None
+    if not os.environ.get("REEL_API_KEY", "").strip():
+        temporary_key = os.environ.get("SWAP_API_KEY", "").strip() or "quality-gate"
+        os.environ["REEL_API_KEY"] = temporary_key
+    try:
+        import server as swap_server
+        occlusion_fn = swap_server._source_face_occlusion_ratio
+    except Exception:
+        occlusion_fn = None
+    finally:
+        if temporary_key is not None:
+            os.environ.pop("REEL_API_KEY", None)
+    try:
+        return discover.assess_video_quality(
+            source, analyzer,
+            sample_count=discover.QUALITY_SAMPLE_FRAMES,
+            occlusion_fn=occlusion_fn,
+        )
+    except Exception as exc:
+        log.warning("Source Reel face quality gate could not run (%s); deferring to worker gate.", exc)
+        return None
 
 
 def _parse_reference_urls(raw: str | None = None) -> list[str]:
@@ -2995,6 +3085,13 @@ def swap_face(video_url: str, face_image_url: str, c: Config | None = None,
         work_dir = Path(work)
         source_video = _download_hf_input(video_url, work_dir / "source.mp4", 400 * 1024**2, "Source Reel")
         _require_audible_audio(source_video, "Source Reel")
+        quality = _source_reel_quality_gate(source_video)
+        if quality is not None and not quality.get("accepted", True):
+            reason = quality.get("reason")
+            message = quality.get("message") or discover.source_rejection_message(reason)
+            log.warning("Skipping source Reel before rendering (%s): ratio=%.2f reason=%s",
+                        video_url, float(quality.get("accepted_ratio", 0.0)), reason)
+            raise PipelineError(message)
         identity_image = identity_image_path or _prepare_identity_image(face_image_url, work_dir)
         if reference_image_paths is None:
             reference_images = _prepare_reference_images(identity_image, work_dir, account_id=account_id)

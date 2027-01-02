@@ -56,7 +56,8 @@ class MultiReferenceEmbeddingTests(unittest.TestCase):
         self.h = load_server_helpers(
             {"_normalized_reference_embedding", "_average_reference_embedding",
              "_largest_face", "_decode_reference_image", "_build_source_face"},
-            {"REFERENCE_EMBEDDING_MIN_NORM", "MAX_REFERENCE_IMAGES"})
+            {"REFERENCE_EMBEDDING_MIN_NORM", "MAX_REFERENCE_IMAGES",
+             "REFERENCE_AVERAGING_ENABLED_DEFAULT"})
 
     def test_individual_embeddings_are_l2_normalized_and_invalid_ones_rejected(self):
         norm = self.h["_normalized_reference_embedding"]
@@ -100,13 +101,23 @@ class MultiReferenceEmbeddingTests(unittest.TestCase):
         primary = np.full((8, 8, 3), 1, dtype=np.uint8)
         extra = np.full((8, 8, 3), 2, dtype=np.uint8)
         no_face = np.full((8, 8, 3), 3, dtype=np.uint8)
-        source = self.h["_build_source_face"](
-            FakeAnalysis(), primary, [extra, no_face, "does-not-exist.png"])
-        self.assertEqual(source.reference_count, 2)
+        # Default: synthetic/extra references are ignored; only the clean real
+        # primary face embedding is used.
+        source = self.h["_build_source_face"](FakeAnalysis(), primary, [extra])
+        self.assertEqual(source.reference_count, 1)
         self.assertAlmostEqual(float(np.linalg.norm(source.normed_embedding)), 1.0, places=6)
-        self.assertTrue(np.allclose(source.normed_embedding,
-                                    [1 / math.sqrt(2), 1 / math.sqrt(2)], atol=1e-6))
+        self.assertTrue(np.allclose(source.normed_embedding, [1.0, 0.0], atol=1e-6))
         self.assertEqual(source.det_score, 0.9)
+
+        # Explicit opt-in still supports genuine multi-angle photos.
+        opted_in = self.h["_build_source_face"](
+            FakeAnalysis(), primary, [extra, no_face, "does-not-exist.png"],
+            allow_references=True)
+        self.assertEqual(opted_in.reference_count, 2)
+        self.assertAlmostEqual(float(np.linalg.norm(opted_in.normed_embedding)), 1.0, places=6)
+        self.assertTrue(np.allclose(opted_in.normed_embedding,
+                                    [1 / math.sqrt(2), 1 / math.sqrt(2)], atol=1e-6))
+        self.assertEqual(opted_in.det_score, 0.9)
 
         class NoFaceAnalysis:
             def get(self, image):
